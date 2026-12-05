@@ -14,8 +14,8 @@ const WEAKER = "\u0000weaker";     // the selectable row that folds and unfolds 
 // Wayland: the window fills the screen and this page places the panel (the shell's wayland.rs).
 const fillsScreen = new URLSearchParams(location.search).has("fills");
 // A group's name in the window's kind filters.
-const FILTER_OF = { Screenshots: "screenshots", Images: "images", Documents: "documents", Video: "video",
-                    Audio: "audio" };
+const FILTER_OF = { Apps: "apps", "Windows Settings": "settings", Screenshots: "screenshots", Images: "images",
+                    Documents: "documents", Video: "video", Audio: "audio" };
 
 const $ = (id) => document.getElementById(id);
 const $panel = $("panel"), $query = $("query"), $body = $("body"), $list = $("list"), $preview = $("preview");
@@ -146,7 +146,7 @@ function openSelected() {
 
 function revealSelected() {
   const hit = selectedHit();
-  if (hit) invoke("reveal", { path: hit.path }).catch(failed);
+  if (hit && hit.kind !== "setting") invoke("reveal", { path: hit.path }).catch(failed);
 }
 
 /// The same search in the window, for a bigger look (only one kind, if given).
@@ -223,7 +223,7 @@ function row(hit) {
   item.append(thumbnail(hit));
   const text = element("div", "row-text");
   const title = element("div", "row-title");
-  title.append(element("span", "name", nameOf(hit.path)));
+  title.append(element("span", "name", titleOf(hit)));
   const place = placeOf(hit);
   if (place) title.append(element("span", "badge", place));
   const sub = element("div", "row-sub");
@@ -244,6 +244,13 @@ function row(hit) {
 /// A picture of the file for its row: the picture itself, a video's frame at the moment, a PDF's page; else its
 /// kind's icon. All come small from the helper (a full-size photo per row would cost the web view hundreds of MB).
 function thumbnail(hit) {
+  if (hit.kind === "app" && hit.info?.icon) {
+    const image = element("img", "thumb");
+    image.alt = "";
+    image.src = fileURL(hit.info.icon);
+    image.onerror = () => image.replaceWith(kindIcon("app"));
+    return image;
+  }
   const pixels = Math.round(36 * (window.devicePixelRatio || 1));
   const what = renderOf(hit);
   if (!what) return kindIcon(hit.kind);
@@ -298,6 +305,26 @@ function picture(hit) {
   image.alt = "";
   frame.append(image);
   switch (hit.kind) {
+    case "app": {
+      if (hit.info?.icon) {
+        image.src = fileURL(hit.info.icon);
+        image.style.width = "64px";
+        image.style.height = "64px";
+        image.style.objectFit = "contain";
+        image.onerror = () => frame.replaceChildren(kindIcon("app"));
+        return frame;
+      }
+      const icon = element("div", "audio-picture");
+      icon.innerHTML = ICONS.app;
+      frame.replaceChildren(icon);
+      return frame;
+    }
+    case "setting": {
+      const icon = element("div", "audio-picture");
+      icon.innerHTML = ICONS.setting;
+      frame.replaceChildren(icon);
+      return frame;
+    }
     case "image":
     case "screenshot":
       if (SHOWN_AS_IS.has(extensionOf(hit.path))) image.src = fileURL(hit.path);
@@ -348,7 +375,7 @@ function picture(hit) {
 
 function facts(hit) {
   const box = element("div", "facts");
-  box.append(element("div", "title", nameOf(hit.path)), element("div", "line", folderOf(hit)),
+  box.append(element("div", "title", titleOf(hit)), element("div", "line", folderOf(hit)),
              element("div", "line", details(hit)));
   const reason = element("div", "reason");
   reason.innerHTML = ICONS.found;
@@ -362,9 +389,12 @@ function facts(hit) {
   const buttons = element("div", "buttons");
   const open = element("button", "", "Open");
   open.onclick = openSelected;
-  const reveal = element("button", "", `Show in ${FILE_MANAGER}`);
-  reveal.onclick = revealSelected;
-  buttons.append(open, reveal);
+  buttons.append(open);
+  if (hit.kind !== "setting") {
+    const reveal = element("button", "", `Show in ${FILE_MANAGER}`);
+    reveal.onclick = revealSelected;
+    buttons.append(reveal);
+  }
   box.append(buttons);
   return box;
 }
@@ -410,7 +440,7 @@ function renderBig() {
   const hit = selectedHit();
   if (!hit) return closeBig();
   const head = element("div", "head");
-  head.append(element("span", "name", nameOf(hit.path)));
+  head.append(element("span", "name", titleOf(hit)));
   const place = placeOf(hit);
   if (place) head.append(element("span", "place", place));
   let view;

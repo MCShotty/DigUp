@@ -20,6 +20,8 @@ mod tray_icon;
 mod updates;
 mod watcher;
 mod wayland;
+mod windows_apps;
+mod windows_settings;
 
 use helper::{IndexService, Launch, ModelDownload, SearchService};
 use hotkey::Method;
@@ -62,6 +64,8 @@ struct Shell {
     search: SearchService,
     index: IndexService,
     model: ModelDownload,
+    /// Instant Windows `.exe` / Start Menu / Registry app catalog (background-refreshed on Windows).
+    apps: Arc<windows_apps::AppCatalog>,
     /// The model for the setup window and the tray: {"state": "checking|downloading|waiting|ready|failed", …}.
     model_state: Mutex<Value>,
     /// What indexing is doing, from the index helper's events (status.rs).
@@ -256,14 +260,88 @@ fn folder_arguments(settings: &Settings, code_folders: &[String]) -> Vec<String>
 
 // MARK: Commands
 
-/// The panel's and the window's questions for `search-service`.
+/// The panel's and the window's questions for `search-service` (merged with instant Windows Apps & Settings on Windows).
 #[tauri::command]
 async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
     let op = request.get("op").and_then(Value::as_str).unwrap_or_default();
     if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op) {
         return Err(format!("not a question the panel asks: {op}"));
     }
+    if op == "search" && request.get("code").and_then(Value::as_bool) != Some(true) {
+        let query = request.get("q").and_then(Value::as_str).unwrap_or_default().to_string();
+        let kinds: Option<Vec<String>> = request
+            .get("kinds")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect());
+        let want_apps = cfg!(windows) && kinds.as_ref().map_or(true, |k| k.iter().any(|x| x == "app"));
+        let want_settings = cfg!(windows) && kinds.as_ref().map_or(true, |k| k.iter().any(|x| x == "setting"));
+        let want_files = kinds
+            .as_ref()
+            .map_or(true, |k| k.iter().any(|x| x != "app" && x != "setting"));
+
+        let mut local_hits = Vec::new();
+        if want_apps {
+            let cap = if want_files { 6 } else { 40 };
+            local_hits.extend(shell.apps.search(&query, cap));
+        }
+        if want_settings {
+            let cap = if want_files { 6 } else { 40 };
+            local_hits.extend(windows_settings::search(&query, cap));
+        }
+
+        if !want_files {
+            local_hits.sort_by(|a, b| {
+                let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let count = local_hits.len();
+            return Ok(json!({ "hits": local_hits, "strong": count, "meaning": true }));
+        }
+
+        let file_reply = shell.search.ask(request).await;
+        if local_hits.is_empty() {
+            return file_reply;
+        }
+        return Ok(merge_local_hits(file_reply, local_hits));
+    }
     shell.search.ask(request).await
+}
+
+fn merge_local_hits(file_reply: Result<Value, String>, mut local_hits: Vec<Value>) -> Value {
+    local_hits.sort_by(|a, b| {
+        let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    match file_reply {
+        Ok(mut reply) => {
+            let file_hits = reply.get("hits").and_then(Value::as_array).cloned().unwrap_or_default();
+            let file_strong = reply
+                .get("strong")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(file_hits.len())
+                .min(file_hits.len());
+            let (strong_files, weaker_files) = file_hits.split_at(file_strong);
+            let (top_local, rest_local): (Vec<Value>, Vec<Value>) = local_hits
+                .into_iter()
+                .partition(|hit| hit.get("score").and_then(Value::as_f64).unwrap_or(0.0) >= 0.84);
+            let strong_total = top_local.len() + strong_files.len() + rest_local.len();
+            let mut merged = Vec::with_capacity(strong_total + weaker_files.len());
+            merged.extend(top_local);
+            merged.extend_from_slice(strong_files);
+            merged.extend(rest_local);
+            merged.extend_from_slice(weaker_files);
+            reply["hits"] = Value::Array(merged);
+            reply["strong"] = json!(strong_total);
+            reply
+        }
+        Err(_) => {
+            let count = local_hits.len();
+            json!({ "hits": local_hits, "strong": count, "meaning": false })
+        }
+    }
 }
 
 /// What indexing these folders would take, one answer per folder (`digup estimate --json`): files by kind, the first
@@ -522,9 +600,11 @@ fn debug_report(app: AppHandle, shell: State<'_, Arc<Shell>>, report: Value) {
 #[tauri::command]
 fn window_info(shell: State<'_, Arc<Shell>>) -> Value {
     let search = shell.window_search.lock().unwrap().take();
+    let copilot_key = cfg!(windows) && shell.settings.lock().unwrap().copilot_key;
     json!({
         "folders": shell.folders(),
         "hotkey": (shell.shortcut != Method::ByHand).then(|| shell.hotkey_text()),
+        "copilotKey": copilot_key,
         "state": shell.snapshot(),
         "search": search.map(|(query, kind)| json!({"query": query, "kind": kind})),
         "hasCode": !shell.code_folders().is_empty(),
@@ -654,13 +734,15 @@ fn main() {
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
-            set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses
+            set_copilot_key, set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses
         ])
         .build(tauri::generate_context!())
         .expect("DigUp couldn't start");
     app.run(|app, event| match event {
         tauri::RunEvent::Exit => {
             stop_helpers(app);
+            #[cfg(windows)]
+            hotkey::copilot::stop();
             #[cfg(target_os = "linux")]
             if app.state::<Arc<Shell>>().shortcut == Method::Kde {
                 hotkey::kde::stop();
@@ -679,6 +761,12 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     let handle = app.handle().clone();
     let logs = app.path().app_log_dir()?;
     std::fs::create_dir_all(&logs)?;
+    let icon_cache = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| logs.clone())
+        .join("app-icons");
+    let apps = windows_apps::AppCatalog::new(icon_cache);
     let settings_path = match &options.settings {
         Some(path) => path.clone(),
         None => app.path().app_config_dir()?.join("settings.json"),
@@ -731,6 +819,8 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     for root in &options.roots {
         let _ = app.asset_protocol_scope().allow_directory(root, true);
     }
+    let _ = app.asset_protocol_scope().allow_directory(apps.icon_cache_dir(), false);
+    let initial_copilot = settings.copilot_key;
     let shell = Arc::new(Shell {
         options,
         settings: Mutex::new(settings),
@@ -741,6 +831,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         search,
         index,
         model,
+        apps,
         model_state: Mutex::new(json!({"state": "checking"})),
         watcher: Mutex::new(None),
         code_watcher: Mutex::new(None),
@@ -766,6 +857,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         logs,
     });
     app.manage(shell.clone());
+    shell.apps.refresh_async(shell.folders(), shell.settings.lock().unwrap().skipped.clone());
     if shell.settings.lock().unwrap().delete_code_index {
         delete_code_index(&shell);
     }
@@ -797,6 +889,15 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         }
         _ => {}
     }
+    #[cfg(windows)]
+    if initial_copilot {
+        let pressed = handle.clone();
+        if let Err(error) = hotkey::copilot::start(move || toggle_panel(&pressed)) {
+            eprintln!("digup-shell: can't listen for the Copilot key: {error}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = initial_copilot;
 
     // The search service starts now (the first search is then quick); the model is checked (and fetched if it's
     // missing: on first launch that runs while setup is open, as on the Mac); indexing waits for both.
@@ -861,6 +962,7 @@ fn apply_folders(app: &AppHandle) {
     for folder in &folders {
         let _ = app.asset_protocol_scope().allow_directory(folder, true);
     }
+    shell.apps.refresh_async(folders, shell.settings.lock().unwrap().skipped.clone());
     let request = folders_request(&shell);
     let search = shell.clone();
     tauri::async_runtime::spawn(async move {
@@ -1236,6 +1338,8 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
         "canCenter": shell.wayland,
         "hotkey": shell.hotkey_text(),
         "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
+        "canUseCopilotKey": cfg!(windows),
+        "copilotKey": cfg!(windows) && settings.copilot_key,
         "folders": shell.folders(),
         "skipped": settings.skipped,
         "skipTypes": settings.skip_types,
@@ -1320,6 +1424,30 @@ fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> R
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
     Ok(shell.hotkey_text())
+}
+
+/// Settings → General (Windows): listen for the dedicated Copilot key (`Win+Shift+F23`) alongside the regular shortcut.
+#[tauri::command]
+fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if on {
+            let pressed = app.clone();
+            hotkey::copilot::start(move || toggle_panel(&pressed))?;
+        } else {
+            hotkey::copilot::stop();
+        }
+        let mut settings = shell.settings.lock().unwrap();
+        settings.copilot_key = on;
+        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        let _ = app.emit("copilot-key", on);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, shell, on);
+        Err("The Copilot key option is available on Windows only.".into())
+    }
 }
 
 /// Settings → Folders: stops searching a folder (and what's skipped inside it); its files leave the index.

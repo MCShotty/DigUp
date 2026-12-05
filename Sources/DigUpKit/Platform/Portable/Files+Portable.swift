@@ -174,9 +174,19 @@ enum FileSystem {
 /// A depth-first walk with FileManager's enumerator's shape (`nextObject`, `skipDescendants`), where skipping leaves out
 /// exactly the folder just returned. Hidden files (the attribute, or a name starting with a dot, as on a Mac) are left
 /// out, and folders that can't be read are passed over.
+///
+/// Uses batched `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` (64 KB buffer, zero admin privileges) to fetch
+/// names, sizes, mtimes, attributes and 64-bit NTFS `FileId`s in ~2 kernel calls per directory, falling back to
+/// `FindFirstFileExW(..., FIND_FIRST_EX_LARGE_FETCH)` on filesystems that don't support `FileIdBothDirectoryInfo`.
 final class DirectoryWalk {
-    private var pending: [URL]   // what's next, last first
-    private var opened: URL?     // the folder just returned: its contents come next, unless skipped
+    private struct Entry {
+        let url: URL
+        let info: FileInfo?
+    }
+
+    private var pending: [Entry]   // what's next, last first
+    private var opened: URL?       // the folder just returned: its contents come next, unless skipped
+    private(set) var currentInfo: FileInfo?
 
     init(_ root: URL) {
         pending = []
@@ -188,24 +198,118 @@ final class DirectoryWalk {
             pending += contents(of: folder).reversed()
             opened = nil
         }
-        guard let next = pending.popLast() else { return nil }
-        if next.hasDirectoryPath { opened = next }
-        return next
+        guard let next = pending.popLast() else {
+            currentInfo = nil
+            return nil
+        }
+        if next.url.hasDirectoryPath { opened = next.url }
+        currentInfo = next.info
+        return next.url
     }
 
     func skipDescendants() { opened = nil }
 
-    private func contents(of folder: URL) -> [URL] {
+    private func contents(of folder: URL) -> [Entry] {
+        if let batched = contentsBatched(of: folder) {
+            return batched
+        }
+        return contentsFindFirst(of: folder)
+    }
+
+    private func contentsBatched(of folder: URL) -> [Entry]? {
+        let native = folder.path.replacingOccurrences(of: "/", with: "\\")
+        let handle = native.withCString(encodedAs: UTF16.self) {
+            CreateFileW(
+                $0,
+                DWORD(0x0001), // FILE_LIST_DIRECTORY
+                DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+                nil,
+                DWORD(OPEN_EXISTING),
+                DWORD(FILE_FLAG_BACKUP_SEMANTICS),
+                nil
+            )
+        }
+        guard let handle, handle != INVALID_HANDLE_VALUE else { return nil }
+        defer { CloseHandle(handle) }
+
+        var volInfo = BY_HANDLE_FILE_INFORMATION()
+        let device: UInt64 = GetFileInformationByHandle(handle, &volInfo) ? UInt64(volInfo.dwVolumeSerialNumber) : 0
+
+        let bufferSize = 64 * 1024
+        let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { rawBuffer.deallocate() }
+        guard let nameOffset = MemoryLayout<FILE_ID_BOTH_DIR_INFO>.offset(of: \.FileName) else { return nil }
+
+        var entries: [Entry] = []
+        var gotAnyBatch = false
+        let symlink: DWORD = 0xA000_000C, junction: DWORD = 0xA000_0003
+        let datalessMask: DWORD = 0x0040_0000 | 0x0004_0000 | DWORD(FILE_ATTRIBUTE_OFFLINE)
+
+        while true {
+            let ok = GetFileInformationByHandleEx(handle, FileIdBothDirectoryInfo, rawBuffer, DWORD(bufferSize))
+            if !ok {
+                if gotAnyBatch || GetLastError() == DWORD(18) { // ERROR_NO_MORE_FILES
+                    return entries
+                }
+                return nil
+            }
+            gotAnyBatch = true
+            var offset = 0
+            while true {
+                let ptr = rawBuffer.advanced(by: offset)
+                let rec = ptr.bindMemory(to: FILE_ID_BOTH_DIR_INFO.self, capacity: 1).pointee
+                let nameUnits = Int(rec.FileNameLength) / MemoryLayout<WCHAR>.stride
+                if nameUnits > 0 && offset + nameOffset + Int(rec.FileNameLength) <= bufferSize {
+                    let namePtr = ptr.advanced(by: nameOffset).bindMemory(to: WCHAR.self, capacity: nameUnits)
+                    let name = String(decoding: UnsafeBufferPointer(start: namePtr, count: nameUnits), as: UTF16.self)
+                    let attributes = rec.FileAttributes
+                    if !name.hasPrefix(".") && (attributes & DWORD(FILE_ATTRIBUTE_HIDDEN)) == 0 {
+                        let link = (attributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+                            && (rec.EaSize == symlink || rec.EaSize == junction)
+                        let directory = (attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY)) != 0
+                        if !(directory && link) {
+                            let url = folder.appendingPathComponent(name, isDirectory: directory)
+                            let info: FileInfo?
+                            if directory {
+                                info = nil
+                            } else {
+                                let isRegular = (attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0 && !link
+                                let dataless = (attributes & datalessMask) != 0
+                                let ticks = UInt64(bitPattern: rec.LastWriteTime.QuadPart)
+                                let mtime = (Double(ticks) - 116_444_736_000_000_000) / 10_000_000
+                                let inode = UInt64(bitPattern: rec.FileId.QuadPart)
+                                info = FileInfo(
+                                    isRegular: isRegular,
+                                    size: rec.EndOfFile.QuadPart,
+                                    mtime: mtime,
+                                    inode: inode,
+                                    device: device,
+                                    dataless: dataless
+                                )
+                            }
+                            entries.append(Entry(url: url, info: info))
+                        }
+                    }
+                }
+                if rec.NextEntryOffset == 0 { break }
+                offset += Int(rec.NextEntryOffset)
+                if offset >= bufferSize { break }
+            }
+        }
+    }
+
+    private func contentsFindFirst(of folder: URL) -> [Entry] {
         // Even asking Foundation only for directory/hidden flags reads the file size internally and can
         // trap when its low DWORD does not fit Int32 (swift-foundation#2096). Keep the whole walk native.
         let pattern = folder.path.replacingOccurrences(of: "/", with: "\\") + "\\*"
         var found = WIN32_FIND_DATAW()
+        let largeFetch: DWORD = 0x0000_0002 // FIND_FIRST_EX_LARGE_FETCH
         let search = pattern.withCString(encodedAs: UTF16.self) {
-            FindFirstFileExW($0, FindExInfoBasic, &found, FindExSearchNameMatch, nil, 0)
+            FindFirstFileExW($0, FindExInfoBasic, &found, FindExSearchNameMatch, nil, largeFetch)
         }
         guard let search, search != INVALID_HANDLE_VALUE else { return [] }
         defer { FindClose(search) }
-        var entries: [URL] = []
+        var entries: [Entry] = []
         repeat {
             let name = withUnsafePointer(to: &found.cFileName) {
                 $0.withMemoryRebound(to: WCHAR.self, capacity: Int(MAX_PATH)) {
@@ -219,7 +323,7 @@ final class DirectoryWalk {
                 && (found.dwReserved0 == 0xA000_000C || found.dwReserved0 == 0xA000_0003)
             let directory = attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY) != 0
             if directory && link { continue }
-            entries.append(folder.appendingPathComponent(name, isDirectory: directory))
+            entries.append(Entry(url: folder.appendingPathComponent(name, isDirectory: directory), info: nil))
         } while FindNextFileW(search, &found)
         return entries
     }

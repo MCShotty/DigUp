@@ -8,14 +8,18 @@
 const TYPING_PAUSE = 120;   // ms after the last keystroke until the search runs (the query was embedded meanwhile)
 const LIMIT = 120;
 const FILTERS = [
+  ...(isWindows ? [
+    { key: "apps", title: "Apps", kinds: ["app"], icon: "app" },
+    { key: "settings", title: "Settings", kinds: ["setting"], icon: "setting" },
+  ] : []),
   { key: "screenshots", title: "Screenshots", kinds: ["screenshot"], icon: "screenshot" },
   { key: "images", title: "Images", kinds: ["image"], icon: "image" },
   { key: "documents", title: "Documents", kinds: ["pdf", "doc"], icon: "doc" },
   { key: "video", title: "Video", kinds: ["video"], icon: "video" },
   { key: "audio", title: "Audio", kinds: ["audio"], icon: "audio" },
 ];
-const FILTER_OF_KIND = { screenshot: "screenshots", image: "images", pdf: "documents", doc: "documents", video: "video",
-                         audio: "audio" };
+const FILTER_OF_KIND = { app: "apps", setting: "settings", screenshot: "screenshots", image: "images",
+                         pdf: "documents", doc: "documents", video: "video", audio: "audio" };
 const EXAMPLES = [
   ["a screenshot of an error message", "screenshots"], ["receipt", "documents"], ["whiteboard notes", "images"],
   ["someone laughing", "audio"], ["a dog on the beach", "video"], ["slides about the budget", "documents"],
@@ -169,7 +173,7 @@ function renderBar() {
   if (state.info.hasCode) {
     $kinds.append(element("span", "divider"));
     $kinds.append(chip("Code", "code", code ? state.counts.code : null, code,
-                       () => setFilter(state.filter === "code" ? null : "code"), 7));
+                       () => setFilter(state.filter === "code" ? null : "code"), FILTERS.length + 2));
   }
 }
 
@@ -220,7 +224,7 @@ function cell(hit) {
   const item = element("div", "cell" + (hit.path === state.selection ? " selected" : ""));
   item.dataset.path = hit.path;
   item.setAttribute("role", "option");
-  item.setAttribute("aria-label", `${KIND_TITLE[hit.kind] || "File"}, ${nameOf(hit.path)}, ${reasonOf(hit)}`);
+  item.setAttribute("aria-label", `${KIND_TITLE[hit.kind] || "File"}, ${titleOf(hit)}, ${reasonOf(hit)}`);
   const picture = element("div", "picture");
   picture.append(cellPicture(hit));
   if (hit.kind !== "image" && hit.kind !== "screenshot") {
@@ -230,7 +234,7 @@ function cell(hit) {
   }
   const place = placeOf(hit);
   if (place) picture.append(element("span", "place on-image", place));
-  item.append(picture, element("div", "name", "‎" + nameOf(hit.path)), folderLine(folderOf(hit)));
+  item.append(picture, element("div", "name", "‎" + titleOf(hit)), folderLine(folderOf(hit)));
   wire(item, hit);
   return item;
 }
@@ -238,6 +242,16 @@ function cell(hit) {
 /// The picture of a cell: the photo or screenshot, the frame or page that matched (from the helper, once the cell
 /// scrolls into view), a document's passage in small print, or the kind's icon.
 function cellPicture(hit) {
+  if (hit.kind === "app" && hit.info?.icon) {
+    const image = element("img");
+    image.alt = "";
+    image.src = fileURL(hit.info.icon);
+    image.style.width = "48px";
+    image.style.height = "48px";
+    image.style.objectFit = "contain";
+    image.onerror = () => image.replaceWith(bigIcon("app", true));
+    return image;
+  }
   if (hit.kind === "audio") return bigIcon("audio");
   const what = renderOf(hit);
   if (what) {
@@ -342,9 +356,10 @@ function codeRow(hit, weaker) {
 /// A result's clicks: one selects it, two open it, the other button offers what to do with the file. The field keeps
 /// the keyboard (as on the Mac: ← → move the selection once you've picked a result).
 function wire(item, hit) {
+  const isSetting = hit.kind === "setting";
   // Dragged out of the window, the file goes along (to a file manager, a mail, a chat). On Linux, WebKit's own drag with
   // the file's address: GTK starts it from the press, as Wayland wants (a drag started later is refused).
-  if (isLinux) {
+  if (isLinux && !isSetting) {
     item.draggable = true;
     item.ondragstart = (event) => {
       const address = "file://" + hit.path.split("/").map(encodeURIComponent).join("/");
@@ -355,7 +370,7 @@ function wire(item, hit) {
   }
   // Elsewhere: pressed and moved a little, the system's drag (which needs the button down).
   item.onmousedown = (event) => {
-    if (event.button !== 0 || isLinux) return;
+    if (event.button !== 0 || isLinux || isSetting) return;
     event.preventDefault();
     const [x, y] = [event.clientX, event.clientY];
     const moved = (move) => {
@@ -375,13 +390,16 @@ function wire(item, hit) {
   item.oncontextmenu = (event) => {
     event.preventDefault();
     select(hit.path);
-    showMenu(event.clientX, event.clientY, [
-      ["Open", () => open(hit)],
-      [`Show in ${FILE_MANAGER}`, () => reveal(hit)],
-      null,
-      ["Copy", () => invoke("copy_file", { path: hit.path }).catch(failed)],
-      ["Copy Path", () => navigator.clipboard.writeText(hit.path).catch(() => {})],
-    ]);
+    const items = isSetting
+      ? [["Open", () => open(hit)], null, ["Copy URI", () => navigator.clipboard.writeText(hit.path).catch(() => {})]]
+      : [
+          ["Open", () => open(hit)],
+          [`Show in ${FILE_MANAGER}`, () => reveal(hit)],
+          null,
+          ["Copy", () => invoke("copy_file", { path: hit.path }).catch(failed)],
+          ["Copy Path", () => navigator.clipboard.writeText(hit.path).catch(() => {})],
+        ];
+    showMenu(event.clientX, event.clientY, items);
   };
 }
 
@@ -413,7 +431,7 @@ function open(hit) {
 }
 
 function reveal(hit) {
-  invoke("reveal", { path: hit.path }).catch(failed);
+  if (hit && hit.kind !== "setting") invoke("reveal", { path: hit.path }).catch(failed);
 }
 
 function failed(error) {
@@ -470,7 +488,12 @@ function about() {
     const line = element("div", "line");
     const caps = element("span", "keycaps");
     for (const key of keysOf(state.info.hotkey)) caps.append(element("span", "keycap", key));
-    line.append(caps, element("span", "", "opens DigUp from any app"));
+    if (state.info.copilotKey) {
+      line.append(caps, element("span", "", "or"), element("span", "keycap", "Copilot"),
+                  element("span", "", "opens DigUp from any app"));
+    } else {
+      line.append(caps, element("span", "", "opens DigUp from any app"));
+    }
     box.append(line);
   }
   return box;
@@ -575,6 +598,20 @@ function previewPicture(hit) {
     if (hit.loc != null && parts > 1) addPlace(box, `Part ${Math.trunc(hit.loc)} of ${parts}`);
     return box;
   }
+  if (hit.kind === "app" && hit.info?.icon) {
+    const placeholder = element("div", "placeholder");
+    const img = element("img");
+    img.alt = "";
+    img.src = fileURL(hit.info.icon);
+    img.style.width = "64px";
+    img.style.height = "64px";
+    img.style.objectFit = "contain";
+    img.onerror = () => { placeholder.innerHTML = ICONS.app; };
+    placeholder.append(img);
+    placeholder.ondblclick = () => open(hit);
+    box.append(placeholder);
+    return box;
+  }
   const what = renderOf(hit);
   if (!what) {
     const placeholder = element("div", "placeholder");
@@ -649,7 +686,7 @@ function renderBig() {
   const sheet = element("div", "sheet");
   const head = element("div", "head");
   const title = element("div", "title");
-  title.append(element("span", "name", nameOf(hit.path)));
+  title.append(element("span", "name", titleOf(hit)));
   const place = placeOf(hit);
   if (place) title.append(element("span", "place", place));
   const opening = element("button", "primary", "Open");
@@ -666,6 +703,19 @@ function renderBig() {
 /// passage or the lines of code.
 function bigView(hit) {
   const view = element("div", "view");
+  if (hit.kind === "app" && hit.info?.icon) {
+    const placeholder = element("div", "placeholder");
+    const img = element("img");
+    img.alt = "";
+    img.src = fileURL(hit.info.icon);
+    img.style.width = "96px";
+    img.style.height = "96px";
+    img.style.objectFit = "contain";
+    img.onerror = () => { placeholder.innerHTML = ICONS.app; };
+    placeholder.append(img);
+    view.append(placeholder);
+    return view;
+  }
   if (hit.kind === "code" || hit.segment === "chunk") {
     view.classList.add("text");
     view.append(hit.kind === "code" ? codeLines(hit) : passage(hit));
@@ -824,12 +874,17 @@ function codeLines(hit) {
 
 function facts(hit) {
   const box = element("div", "facts");
-  const title = element("div", "title", "‎" + nameOf(hit.path));
-  title.title = nameOf(hit.path);
-  const folder = folderLine(folderOf(hit), "button");
-  folder.title = `Show in ${FILE_MANAGER}`;
-  folder.onclick = () => reveal(hit);
-  box.append(title, folder, element("div", "details", details(hit)));
+  const name = titleOf(hit);
+  const title = element("div", "title", "‎" + name);
+  title.title = name;
+  if (hit.kind === "setting") {
+    box.append(title, folderLine(folderOf(hit), "div"), element("div", "details", details(hit)));
+  } else {
+    const folder = folderLine(folderOf(hit), "button");
+    folder.title = `Show in ${FILE_MANAGER}`;
+    folder.onclick = () => reveal(hit);
+    box.append(title, folder, element("div", "details", details(hit)));
+  }
   return box;
 }
 
@@ -854,9 +909,12 @@ function actions(hit) {
   const box = element("div", "actions");
   const openButton = element("button", "primary", "Open");
   openButton.onclick = () => open(hit);
-  const revealButton = element("button", "", `Show in ${FILE_MANAGER}`);
-  revealButton.onclick = () => reveal(hit);
-  box.append(openButton, revealButton);
+  box.append(openButton);
+  if (hit.kind !== "setting") {
+    const revealButton = element("button", "", `Show in ${FILE_MANAGER}`);
+    revealButton.onclick = () => reveal(hit);
+    box.append(revealButton);
+  }
   return box;
 }
 
@@ -1004,12 +1062,12 @@ document.addEventListener("keydown", (event) => {
   }
   if (modifier && !event.altKey && !event.shiftKey) {
     const number = Number(event.key);
-    if (number >= 1 && number <= 6) {
+    if (number >= 1 && number <= FILTERS.length + 1) {
       event.preventDefault();
       setFilter(number === 1 ? null : FILTERS[number - 2].key);
       return;
     }
-    if (number === 7 && state.info.hasCode) {
+    if (number === FILTERS.length + 2 && state.info.hasCode) {
       event.preventDefault();
       setFilter("code");
       return;

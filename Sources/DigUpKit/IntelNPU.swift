@@ -257,7 +257,7 @@ public enum IntelNPU {
         let subkey = "SYSTEM\\CurrentControlSet\\Enum\\PCI"
         var hKey: HKEY?
         let openStatus = subkey.withCString(encodedAs: UTF16.self) { path in
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, REGSAM(KEY_READ), &hKey)
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, REGSAM(0x0002_0019), &hKey) // KEY_READ
         }
         guard openStatus == LSTATUS(ERROR_SUCCESS), let key = hKey else { return nil }
         defer { RegCloseKey(key) }

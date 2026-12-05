@@ -66,6 +66,8 @@ function renderGeneral() {
   $("shortcut-command").textContent = info.shortcut.command;
   $("change-shortcut").hidden = info.shortcut.method !== "grab" || recording;
   $("recording").hidden = !recording;
+  $("copilot-key-option").hidden = !info.canUseCopilotKey;
+  $("copilot-key").checked = Boolean(info.copilotKey);
   renderUpdates();
 }
 
@@ -115,6 +117,7 @@ function wire(box, command) {
 wire($("login"), "set_open_at_login");
 wire($("center"), "set_center_panel");
 wire($("processor"), "set_processor_only");
+wire($("copilot-key"), "set_copilot_key");
 wire($("update-checks"), "set_update_checks");
 $("device-select").addEventListener("change", async () => {
   $("problem").hidden = true;

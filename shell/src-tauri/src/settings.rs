@@ -43,6 +43,8 @@ pub struct Settings {
     /// Preferred compute device for the embedding model: "" (automatic — fastest measured), "npu" (Intel NPU via
     /// LiteRT-LM + OpenVINO), "gpu", or "cpu". Supersedes `processor_only` when set.
     pub device_preference: String,
+    /// Windows: also toggle the search panel when pressing the dedicated hardware Copilot key (Win+Shift+F23).
+    pub copilot_key: bool,
     /// When DigUp last checked for updates (seconds since 1970).
     pub update_checked: u64,
 }
@@ -114,6 +116,10 @@ mod tests {
         let parsed: Settings = serde_json::from_str(raw).unwrap();
         assert!(parsed.processor_only);
         assert!(parsed.device_preference.is_empty());
+        assert!(!parsed.copilot_key);
         assert_eq!(parsed.effective_device(), Some("cpu"));
+
+        let with_copilot: Settings = serde_json::from_str(r#"{"copilotKey": true}"#).unwrap();
+        assert!(with_copilot.copilot_key);
     }
 }
