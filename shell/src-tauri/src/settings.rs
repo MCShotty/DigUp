@@ -40,6 +40,9 @@ pub struct Settings {
     /// The model runs on the processor even where the graphics card measured faster (Settings → General): for a card
     /// whose results come back wrong or empty. The helpers get `DIGUP_DEVICE=cpu`.
     pub processor_only: bool,
+    /// Preferred compute device for the embedding model: "" (automatic — fastest measured), "npu" (Intel NPU via
+    /// LiteRT-LM + OpenVINO), "gpu", or "cpu". Supersedes `processor_only` when set.
+    pub device_preference: String,
     /// When DigUp last checked for updates (seconds since 1970).
     pub update_checked: u64,
 }
@@ -57,6 +60,15 @@ pub struct WindowPlace {
 }
 
 impl Settings {
+    /// Explicit device override to pass in `DIGUP_DEVICE` ("npu", "gpu", or "cpu"), or None for automatic selection.
+    pub fn effective_device(&self) -> Option<&str> {
+        match self.device_preference.as_str() {
+            "npu" | "gpu" | "cpu" => Some(self.device_preference.as_str()),
+            _ if self.processor_only => Some("cpu"),
+            _ => None,
+        }
+    }
+
     /// The file's settings, or the defaults when there's none (or it can't be read).
     pub fn load(path: &Path) -> Settings {
         std::fs::read(path).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
@@ -70,5 +82,38 @@ impl Settings {
         let temporary = path.with_extension("json.new");
         std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(temporary, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn effective_device_honors_preference_and_legacy_processor_only() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.effective_device(), None);
+
+        settings.processor_only = true;
+        assert_eq!(settings.effective_device(), Some("cpu"));
+
+        settings.device_preference = "npu".into();
+        assert_eq!(settings.effective_device(), Some("npu"));
+
+        settings.processor_only = false;
+        settings.device_preference = "gpu".into();
+        assert_eq!(settings.effective_device(), Some("gpu"));
+
+        settings.device_preference = "auto".into();
+        assert_eq!(settings.effective_device(), None);
+    }
+
+    #[test]
+    fn deserializes_legacy_settings_without_device_preference() {
+        let raw = r#"{"processorOnly": true, "setUp": true}"#;
+        let parsed: Settings = serde_json::from_str(raw).unwrap();
+        assert!(parsed.processor_only);
+        assert!(parsed.device_preference.is_empty());
+        assert_eq!(parsed.effective_device(), Some("cpu"));
     }
 }

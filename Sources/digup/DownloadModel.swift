@@ -16,8 +16,49 @@ import Foundation
 func downloadModel(_ args: Arguments) throws -> Int32 {
     let folder = args.values["--to"].map(Arguments.folderURL) ?? ModelFiles.installed
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let missing = ModelFiles.missing(in: folder)
-    var done = ModelFiles.totalBytes - missing.reduce(0) { $0 + $1.bytes }
+
+    let env = ProcessInfo.processInfo.environment
+    let forcedDevice = env["DIGUP_DEVICE"]?.lowercased()
+    let npuOnly = args.flags.contains("--npu-only")
+    let explicitNPU = npuOnly || args.flags.contains("--npu") || forcedDevice == "npu"
+    let autoNPU = !args.flags.contains("--no-npu") && forcedDevice != "cpu" && forcedDevice != "gpu"
+        && IntelNPU.detect(environment: env) != nil
+
+    var required: [ModelFiles.File] = npuOnly ? [] : ModelFiles.all
+    if !args.flags.contains("--no-npu"), explicitNPU || autoNPU {
+        do {
+            let workerDir = try IntelNPUBootstrap.ensureReady(environment: env) { stage in
+                emit(["event": "npu_setup", "stage": stage])
+            }
+            emit(["event": "npu_setup", "stage": "probing"])
+            let probe = IntelNPU.probe(workerDir: workerDir, environment: env)
+            if probe.available || explicitNPU {
+                let npuFile: ModelFiles.File
+                if probe.recommendedModel == "ptl", env["DIGUP_NPU_MODEL"] == nil {
+                    npuFile = ModelFiles.IntelNPU.pantherLake
+                } else {
+                    let generation = IntelNPU.detect(environment: env)?.generation ?? .generic
+                    npuFile = ModelFiles.IntelNPU.file(for: generation, environment: env)
+                }
+                required.append(npuFile)
+            } else {
+                let reason = probe.error ?? "Intel NPU is not ready"
+                FileHandle.standardError.write(Data("intel npu skipped: \(reason)\n".utf8))
+                emit(["event": "npu_unavailable", "reason": reason])
+            }
+        } catch {
+            if explicitNPU {
+                emit(["event": "error", "message": "Intel NPU setup failed: \(error)"])
+                return 1
+            }
+            FileHandle.standardError.write(Data("intel npu setup skipped: \(error)\n".utf8))
+            emit(["event": "npu_unavailable", "reason": "\(error)"])
+        }
+    }
+
+    let totalBytes = required.reduce(Int64(0)) { $0 + $1.bytes }
+    let missing = ModelFiles.missing(in: folder, files: required)
+    var done = totalBytes - missing.reduce(0) { $0 + $1.bytes }
     for file in missing {
         let final = folder.appendingPathComponent(file.name)
         if let cached = ModelFiles.cachedCopy(of: file), (try? ModelFiles.sha256(of: cached)) == file.sha256 {
@@ -32,7 +73,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
         emit(["event": "file", "name": file.name, "bytes": file.bytes, "from": "download"])
         var failures = 0
         while true {
-            switch fetch(file, into: folder, before: done) {
+            switch fetch(file, into: folder, before: done, totalBytes: totalBytes) {
             case .downloaded(let partial):
                 emit(["event": "verifying", "name": file.name])
                 guard try ModelFiles.sha256(of: partial) == file.sha256 else {
@@ -67,12 +108,12 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
 }
 
 /// One try at one file: blocks until `FileFetcher` is through with it.
-private func fetch(_ file: ModelFiles.File, into folder: URL, before done: Int64) -> FileFetcher.Outcome {
+private func fetch(_ file: ModelFiles.File, into folder: URL, before done: Int64, totalBytes: Int64) -> FileFetcher.Outcome {
     let finished = DispatchSemaphore(value: 0)
     let result = OutcomeBox()
     let fetcher = FileFetcher(file: file, folder: folder, progress: { written in
         emit(["event": "progress", "name": file.name, "bytes": written, "total": file.bytes,
-              "all_bytes": done + written, "all_total": ModelFiles.totalBytes])
+              "all_bytes": done + written, "all_total": totalBytes])
     }, waiting: {
         emit(["event": "waiting"])
     }, done: { outcome in

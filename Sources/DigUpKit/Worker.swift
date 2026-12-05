@@ -73,6 +73,29 @@ public struct WorkerConfig: Sendable {
         return config
     }
 
+    /// The LiteRT-LM + OpenVINO Intel NPU Python worker in `folder` (`worker/intel-npu` or bundled `npu-worker`).
+    public static func intelNPU(_ folder: URL, model: URL, cacheDir: URL? = nil,
+                                dispatchLibDir: String? = nil) throws -> WorkerConfig {
+        guard let python = IntelNPU.pythonExecutable(in: folder) else {
+            throw WorkerError.notFound("Intel NPU worker Python environment missing in \(folder.path); "
+                + "run: scripts/setup-intel-npu.sh")
+        }
+        let script = folder.appendingPathComponent("digup_npu_worker.py")
+        guard FileManager.default.fileExists(atPath: script.path) else {
+            throw WorkerError.notFound("Intel NPU worker script missing: \(script.path)")
+        }
+        var arguments = ["-I", script.path, "--model", model.path]
+        if let cacheDir {
+            arguments += ["--cache-dir", cacheDir.path]
+        }
+        if let dispatchLibDir, !dispatchLibDir.isEmpty {
+            arguments += ["--dispatch-lib-dir", dispatchLibDir]
+        }
+        var config = WorkerConfig(executable: python, arguments: arguments)
+        config.environment["PYTHONUNBUFFERED"] = "1"
+        return config
+    }
+
     /// $DIGUP_WORKER_DIR: a worker folder to use instead of the built-in runtime (mlx-vlm for evals: `worker`).
     public static func fromEnvironment() throws -> WorkerConfig? {
         try ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"].map { try python(URL(fileURLWithPath: $0)) }

@@ -162,12 +162,13 @@ impl Shell {
         self.launch(download, "model.log")
     }
 
-    /// What every helper gets: where the model is, and `DIGUP_DEVICE=cpu` when the person chose the processor.
+    /// What every helper gets: where the model is, and `DIGUP_DEVICE` when the person picked a specific device.
     fn helper_env(&self) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> =
             self.options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
-        if self.settings.lock().unwrap().processor_only {
-            env.push(("DIGUP_DEVICE".to_string(), "cpu".to_string()));
+        let settings = self.settings.lock().unwrap();
+        if let Some(device) = settings.effective_device() {
+            env.push(("DIGUP_DEVICE".to_string(), device.to_string()));
         }
         env
     }
@@ -649,7 +650,7 @@ fn main() {
         .setup(move |app| setup(app, options))
         .invoke_handler(tauri::generate_handler![
             ask, estimate, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
-            panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
+            panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, set_device_preference, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
@@ -697,11 +698,16 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     search_args.extend(options.index.iter().flat_map(|index| ["--index".to_string(), index.display().to_string()]));
     search_args.extend(folder_arguments(&settings, &code_folders));
     search_args.extend(roots);
+    let mut search_env: Vec<(String, String)> =
+        options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
+    if let Some(device) = settings.effective_device() {
+        search_env.push(("DIGUP_DEVICE".to_string(), device.to_string()));
+    }
     let search = SearchService::new(
         Launch {
             program: options.helper.clone(),
             args: search_args,
-            env: options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect(),
+            env: search_env,
             log: Some(logs.join("search.log")),
             background: false,   // it answers typing
         },
@@ -1215,11 +1221,15 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
 #[tauri::command]
 fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
     let settings = shell.settings.lock().unwrap().clone();
+    let device_pref = settings.effective_device().unwrap_or("auto");
     json!({
         "openAtLogin": shell.opens_at_login() && app.autolaunch().is_enabled().unwrap_or(false),
         "canOpenAtLogin": shell.opens_at_login(),
         "centered": shell.settings.lock().unwrap().center_panel,
-        "processorOnly": settings.processor_only,
+        "processorOnly": settings.processor_only || device_pref == "cpu",
+        "devicePreference": device_pref,
+        "hasIntelNpu": has_intel_npu(),
+        "activeDevice": active_device(&shell),
         // Windows' tray reports clicks (Linux's open the menu, a Mac's too).
         "canChooseTrayClick": cfg!(windows),
         "trayClick": if settings.tray_click == "panel" { "panel" } else { "window" },
@@ -1563,15 +1573,117 @@ fn with_exec(text: &str, exec: &str) -> String {
 /// again with the new environment when next needed).
 #[tauri::command]
 fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    set_device_preference(app, shell, if on { "cpu".into() } else { "auto".into() })
+}
+
+/// Preferred compute device ("auto", "npu", "gpu", or "cpu"): updates settings, refreshes helper env, restarts
+/// running helpers, and ensures the model & speed check match when switching to or from the Intel NPU.
+#[tauri::command]
+fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: String) -> Result<(), String> {
+    let normalized = match device.as_str() {
+        "npu" | "gpu" | "cpu" => device,
+        "" | "auto" => String::new(),
+        other => return Err(format!("unknown device preference: {other}")),
+    };
     {
         let mut settings = shell.settings.lock().unwrap();
-        settings.processor_only = on;
+        settings.device_preference = normalized.clone();
+        settings.processor_only = normalized == "cpu";
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
+    shell.search.set_env(shell.helper_env());
     shell.search.stop();
     shell.index.stop();
-    later(&app, run_index);
+    if normalized == "npu" {
+        let _ = shell.model.run(&shell.download_launch());
+    } else {
+        later(&app, run_index);
+    }
     Ok(())
+}
+
+/// Active device recorded by `digup speed --model` in `costs.json` (or overridden in settings).
+fn active_device(shell: &Shell) -> Option<String> {
+    if let Some(forced) = shell.settings.lock().unwrap().effective_device() {
+        return Some(forced.to_string());
+    }
+    let index = shell.options.index_folder()?;
+    let data = std::fs::read(index.join("costs.json")).ok()?;
+    let json: Value = serde_json::from_slice(&data).ok()?;
+    json.get("speed")?.get("device")?.as_str().map(String::from)
+}
+
+/// Whether this computer has an Intel NPU (Intel AI Boost) on Linux or Windows.
+fn has_intel_npu() -> bool {
+    if let Ok(value) = std::env::var("DIGUP_INTEL_NPU") {
+        let trimmed = value.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return !matches!(trimmed.as_str(), "0" | "false" | "off" | "no");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/accel") {
+            for entry in entries.flatten() {
+                let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).unwrap_or_default();
+                if vendor.trim().eq_ignore_ascii_case("0x8086") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        };
+        let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\PCI\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if opened != ERROR_SUCCESS || hkey.is_null() {
+            return false;
+        }
+        let mut found = false;
+        let mut index = 0u32;
+        let mut buf = [0u16; 256];
+        loop {
+            let mut len = buf.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    hkey,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            index += 1;
+            if status != ERROR_SUCCESS {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_uppercase();
+            if let Some(rest) = name.strip_prefix("VEN_8086&DEV_") {
+                if matches!(&rest[..rest.len().min(4)], "7D1D" | "AD1D" | "643E" | "B03E" | "B03F") {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        unsafe { RegCloseKey(hkey) };
+        found
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
 }
 
 #[tauri::command]
@@ -1902,6 +2014,7 @@ fn model_event(app: &AppHandle, event: Value) {
             json!({"state": "downloading", "bytes": bytes, "total": total})
         }
         "file" => json!({"state": "downloading", "from": event["from"]}),
+        "npu_setup" => json!({"state": "npu_setup", "stage": event["stage"]}),
         "verifying" => json!({"state": "checking"}),
         "waiting" => json!({"state": "waiting"}),
         // Where it got to stays shown while it waits to try again.
@@ -1956,9 +2069,7 @@ fn measure_then_index(app: &AppHandle) {
         // virus scanner reads the new files, and at a login everything starts at once.
         let mut command = std::process::Command::new(&shell.options.helper);
         command.args(["speed", "--model", "--if-needed", "--when-quiet", "60", "--json"]).args(shell.index_arguments());
-        if let Some(models) = &shell.options.models {
-            command.env("DIGUP_MODELS", models);
-        }
+        command.envs(shell.helper_env());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
         let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();
         if let Some(log) = log.as_ref().and_then(|log| log.try_clone().ok()) {

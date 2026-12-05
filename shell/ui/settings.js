@@ -47,7 +47,17 @@ function renderGeneral() {
   for (const choice of document.querySelectorAll('input[name="tray-click"]')) choice.checked = choice.value === info.trayClick;
   $("center-option").hidden = !info.canCenter;
   $("center").checked = info.centered;
+  const hasNpu = Boolean(info.hasIntelNpu);
+  $("device-option").hidden = !hasNpu;
+  $("processor-option").hidden = hasNpu;
   $("processor").checked = info.processorOnly;
+  if (hasNpu) {
+    $("device-select").value = info.devicePreference || "auto";
+    const labels = { npu: "Intel NPU", gpu: "graphics card", cpu: "processor" };
+    const current = info.activeDevice ? ` Currently using: ${labels[info.activeDevice] || info.activeDevice}.` : "";
+    $("device-info").textContent = "DigUp times the Intel NPU, graphics card and processor and uses whichever is "
+      + "fastest. Switching between the Intel NPU and GPU/CPU reindexes once." + current;
+  }
   $("keys").replaceChildren(...info.hotkey.split("+").filter(Boolean).map((key) => element("span", "key", key)));
   const note = notes[info.shortcut.method];
   $("shortcut-note").hidden = !note;
@@ -106,6 +116,19 @@ wire($("login"), "set_open_at_login");
 wire($("center"), "set_center_panel");
 wire($("processor"), "set_processor_only");
 wire($("update-checks"), "set_update_checks");
+$("device-select").addEventListener("change", async () => {
+  $("problem").hidden = true;
+  const previous = info.devicePreference || "auto";
+  const chosen = $("device-select").value;
+  try {
+    await invoke("set_device_preference", { device: chosen });
+    info.devicePreference = chosen;
+    info.processorOnly = chosen === "cpu";
+  } catch (error) {
+    $("device-select").value = previous;
+    fail(error);
+  }
+});
 for (const choice of document.querySelectorAll('input[name="tray-click"]')) {
   choice.addEventListener("change", () => {
     $("problem").hidden = true;

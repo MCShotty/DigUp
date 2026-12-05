@@ -43,6 +43,20 @@
         </span>
       </label>
 
+      <div class="option" id="device-option" hidden>
+        <span class="text">
+          <span class="name">Where the model runs</span>
+          <select class="field" id="device-select">
+            <option value="auto">Automatic (fastest measured)</option>
+            <option value="npu">Intel NPU (LiteRT-LM + OpenVINO)</option>
+            <option value="gpu">Graphics card (GPU)</option>
+            <option value="cpu">Processor only (CPU)</option>
+          </select>
+          <span class="info" id="device-info">DigUp times the Intel NPU, graphics card and processor and uses whichever
+            is fastest. Switching between the Intel NPU and GPU/CPU reindexes once.</span>
+        </span>
+      </div>
+
       <label class="option" id="processor-option">
         <input type="checkbox" id="processor">
         <span class="text">

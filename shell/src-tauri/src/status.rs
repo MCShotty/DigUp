@@ -142,6 +142,9 @@ impl Status {
         if model["state"] == "downloading" {
             return Some(format!("Downloading model · {}%", (fraction(model) * 100.0) as u64));
         }
+        if model["state"] == "npu_setup" {
+            return Some("Setting up Intel NPU…".into());
+        }
         if self.paused && self.pending > 0 {
             return Some("Indexing paused".into());
         }
@@ -176,6 +179,7 @@ impl Status {
             Some("downloading") => {
                 return Some(format!("Matching words only until the model has downloaded ({}%)", (fraction(model) * 100.0) as u64))
             }
+            Some("npu_setup") => return Some("Matching words only while Intel NPU is being set up".into()),
             Some("waiting" | "failed") => return Some("Matching words only: the model isn't downloaded".into()),
             _ => {}
         }
@@ -227,6 +231,7 @@ impl Status {
 fn download_line(model: &Value) -> Option<String> {
     match model["state"].as_str()? {
         "downloading" => Some(format!("Downloading the model · {}%", (fraction(model) * 100.0) as u64)),
+        "npu_setup" => Some("Setting up Intel NPU…".into()),
         "checking" => Some("Checking the model download…".into()),
         "waiting" => Some("Model download: waiting for the network".into()),
         "failed" => Some("⚠︎ The model download stopped".into()),
@@ -273,6 +278,11 @@ mod tests {
         assert_eq!(status.line(true, &ready), "Starting…");
         assert_eq!(status.line(true, &json!({"state": "downloading", "bytes": 432.0, "total": 865.0})),
                    "Downloading the model · 49%");
+        let npu_setup = json!({"state": "npu_setup", "message": "Installing Intel NPU runtime…"});
+        assert_eq!(status.line(true, &npu_setup), "Setting up Intel NPU…");
+        assert_eq!(status.badge(&npu_setup).as_deref(), Some("Setting up Intel NPU…"));
+        assert!(status.busy(&npu_setup));
+        assert!(status.caveat(&npu_setup).is_some());
         status.apply(&json!({"event": "sync", "new": 306, "files": 306, "searchable": 0, "pending": 306}));
         assert_eq!(status.line(true, &ready), "Indexing 0% · 0 of 306");
         status.apply(&json!({"event": "file", "done": 129, "total": 306}));
