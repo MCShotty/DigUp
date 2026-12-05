@@ -9,6 +9,7 @@
 name: Packages
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       ref:
@@ -21,6 +22,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux:
