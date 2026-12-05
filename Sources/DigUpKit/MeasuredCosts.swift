@@ -29,6 +29,7 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         public var device: String?
         public var checks: Int?
         public var doubtful: Bool?
+        public var npuChecked: Bool?
 
         public init(embedding: Double, ocr: Double, kinds: [String: Double]? = nil, device: String? = nil) {
             self.embedding = embedding

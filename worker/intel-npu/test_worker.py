@@ -252,6 +252,7 @@ class IntelNPUWorkerTests(unittest.TestCase):
             )
             self.assertTrue(cache_dir.is_dir())
             self.assertEqual(_FakeEmbeddingEngine.last_init_kwargs["vision_tokens_per_image"], 140)
+            self.assertEqual(_FakeEmbeddingEngine.last_init_kwargs["max_input_length"], 1024)
             self.assertEqual(embedder.info["runtime"], worker.RUNTIME_TAG)
             self.assertEqual(embedder.info["dim"], 768)
 
@@ -316,6 +317,23 @@ class IntelNPUWorkerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 embedder.audio(["a.wav"])
             embedder.close()
+
+    def test_create_embedding_engine_clamps_signature_limit(self):
+        attempts: list[int] = []
+
+        class _CappedLitert:
+            @staticmethod
+            def EmbeddingEngine(**kwargs):
+                attempts.append(kwargs["max_input_length"])
+                if kwargs["max_input_length"] > 512:
+                    raise RuntimeError(
+                        "Requested target capacity (1024) exceeds maximum available signature length (512)."
+                    )
+                return kwargs
+
+        created = worker._create_embedding_engine(_CappedLitert, {"max_input_length": 1024})
+        self.assertEqual(attempts, [1024, 512])
+        self.assertEqual(created["max_input_length"], 512)
 
 
 if __name__ == "__main__":

@@ -593,8 +593,9 @@ func modelSpeed(_ args: Arguments) throws {
     let checks = speed.kinds == nil ? 0 : speed.checks ?? 1
     let again = checks < 3 && (speed.doubtful == true || saved.pace.map { $0 < 0.25 } == true)
     let forcedMismatch = forcedDevice != nil && speed.device != forcedDevice
+    let needsNPUCheck = npuCandidate && speed.npuChecked != true
     if args.flags.contains("--if-needed"), let kinds = speed.kinds,
-       (speed.device != nil || !compares), !again, !forcedMismatch {
+       (speed.device != nil || !compares), !again, !forcedMismatch, !needsNPUCheck {
         if json { emit(["event": "speed", "kinds": kinds, "measured": false]) }
         return
     }
@@ -638,12 +639,20 @@ func modelSpeed(_ args: Arguments) throws {
         }
 
         if npuCandidate {
-            if let npu = try? measureInSubprocess(device: "npu", folder: folder, tries: tries) {
+            do {
+                let npu = try measureInSubprocess(device: "npu", folder: folder, tries: tries)
                 let npuAgreement = ModelSpeed.agreement(npu.measured.vectors, cpu.measured.vectors)
-                let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.95
+                // Cross-runtime comparison (LiteRT-LM QAT int4+int8 vs llama.cpp Q8_0): verify valid unit vectors
+                // and directional agreement rather than bit-identical float outputs.
+                let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.70
                 compared["npu"] = fields(npu.measured, load: npu.load)
                 compared["npu_agreement"] = npuAgreement
-                if valid && npu.measured.total <= kept.total {
+                speed.npuChecked = true
+                // Prefer the dedicated Intel NPU when it beats CPU and is competitive with (within 1.5x of) an iGPU,
+                // keeping the GPU free and saving power; much faster discrete GPUs still win in Automatic mode.
+                let beatsRival = npu.measured.total <= cpu.measured.total
+                    && (bestDevice != "gpu" || npu.measured.total <= kept.total * 1.5)
+                if valid && beatsRival {
                     runnersUp.append(kept)
                     bestDevice = "npu"
                     kept = npu.measured
@@ -651,6 +660,8 @@ func modelSpeed(_ args: Arguments) throws {
                 } else {
                     runnersUp.append(npu.measured)
                 }
+            } catch {
+                compared["npu_error"] = "\(error)"
             }
         }
         speed.device = bestDevice

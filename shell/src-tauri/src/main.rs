@@ -1799,7 +1799,7 @@ fn has_intel_npu() -> bool {
             }
             let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_uppercase();
             if let Some(rest) = name.strip_prefix("VEN_8086&DEV_") {
-                if matches!(&rest[..rest.len().min(4)], "7D1D" | "AD1D" | "643E" | "B03E" | "B03F") {
+                if matches!(&rest[..rest.len().min(4)], "7D1D" | "AD1D" | "643E" | "B03E" | "B03F" | "FD3E" | "D71D") {
                     found = true;
                     break;
                 }

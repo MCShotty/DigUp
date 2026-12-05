@@ -82,6 +82,7 @@ public enum IntelNPU {
         case "ad1d": return .arrowLake
         case "643e": return .lunarLake
         case "b03e", "b03f": return .pantherLake
+        case "fd3e", "d71d": return .generic
         default: return nil
         }
     }

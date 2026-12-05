@@ -27,6 +27,7 @@ import io
 import json
 import os
 import platform
+import re
 import sys
 import time
 import wave
@@ -327,6 +328,23 @@ def _l2_normalize(vector: np.ndarray) -> np.ndarray:
     return np.zeros(vector.shape, dtype=np.float32)
 
 
+def _create_embedding_engine(litert_lm: Any, engine_kwargs: dict[str, Any]) -> Any:
+    """Create a LiteRT-LM EmbeddingEngine, clamping max_input_length if the model's signature is shorter."""
+    try:
+        return litert_lm.EmbeddingEngine(**engine_kwargs)
+    except Exception as error:
+        match = re.search(r"maximum available signature length \((\d+)\)", str(error))
+        requested = engine_kwargs.get("max_input_length")
+        if match and isinstance(requested, int):
+            cap = int(match.group(1))
+            if 0 < cap < requested:
+                log(f"clamping max_input_length from {requested} to model signature limit {cap}")
+                clamped = dict(engine_kwargs)
+                clamped["max_input_length"] = cap
+                return litert_lm.EmbeddingEngine(**clamped)
+        raise
+
+
 class IntelNPUEmbedder:
     """EmbeddingGemma 2 running on Intel NPU via LiteRT-LM + OpenVINO."""
 
@@ -369,18 +387,19 @@ class IntelNPUEmbedder:
 
         # Initialize with the largest vision budget supported by EmbeddingGemma 2 .litertlm (140),
         # so per-request budgets of both 70 (video frames) and 140 (photos/screenshots/pages) work.
+        # Official EmbeddingGemma 2 Intel NPU .litertlm bundles expose a maximum signature length of 1024.
         engine_kwargs: dict[str, Any] = {
             "model_path": str(resolved_model),
             "backend": npu_backend,
             "vision_backend": vision_backend,
             "audio_backend": audio_backend,
             "cache_dir": cache_dir,
-            "max_input_length": 512 if text_only else 2048,
+            "max_input_length": 512 if text_only else 1024,
         }
         if not text_only:
             engine_kwargs["vision_tokens_per_image"] = max(SUPPORTED_VISION_BUDGETS)
 
-        self.engine = litert_lm.EmbeddingEngine(**engine_kwargs)
+        self.engine = _create_embedding_engine(litert_lm, engine_kwargs)
 
         # Warm up NPU pipelines at load time (matches LlamaEmbedder & digup_worker.py).
         warmup_opts = self._text_options()
