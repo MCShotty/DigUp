@@ -1,23 +1,11 @@
 [project]
 name = "digup-intel-npu-worker"
-version = "0.1.0"
-description = "DigUp's Intel NPU embedding worker: EmbeddingGemma 2 on LiteRT-LM with OpenVINO, spoken to over stdin/stdout"
+version = "0.2.0"
+description = "EmbeddingGemma 2 Intel NPU worker (OpenVINO) for DigUp"
 requires-python = ">=3.11,<3.14"
 dependencies = [
-    "litert-lm-api>=0.20.1",
-    "openvino>=2026.5.0",
-    "ai-edge-litert>=2.4.1; sys_platform == 'linux'",
+    "openvino>=2026.4.0",
+    "tokenizers>=0.20",
     "numpy>=2.0",
     "pillow>=10.0",
-    "huggingface-hub>=0.25",
 ]
-
-[project.optional-dependencies]
-# On Linux x64, ai-edge-litert[npu-intel] additionally fetches the OpenVINO NPU
-# compiler plugin libraries for on-device compilation of uncompiled .litertlm bundles.
-linux-sdk = [
-    "ai-edge-litert[npu-intel]>=2.4.1",
-]
-
-[tool.uv]
-package = false

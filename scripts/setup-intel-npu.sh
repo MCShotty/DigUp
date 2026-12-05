@@ -42,19 +42,11 @@ if command -v uv > /dev/null 2>&1; then
   fi
   uv venv --python 3.12 ${STAGE:+--relocatable} "$VENV"
   PKGS=(
-    "litert-lm-api>=0.20.1"
-    "openvino>=2026.5.0"
+    "openvino>=2026.4.0"
+    "tokenizers>=0.20"
     "numpy>=2.0"
     "pillow>=10.0"
-    "huggingface-hub>=0.25"
   )
-  if [[ $OS == Linux ]]; then
-    if [[ $LINUX_SDK -eq 1 ]]; then
-      PKGS+=("ai-edge-litert[npu-intel]>=2.4.1")
-    else
-      PKGS+=("ai-edge-litert>=2.4.1")
-    fi
-  fi
   uv pip install --python "$PYTHON" "${PKGS[@]}"
 else
   PY_SYS=$(command -v python3 || command -v python || true)
@@ -64,18 +56,7 @@ else
   fi
   "$PY_SYS" -m venv "$VENV"
   "$PYTHON" -m pip install --upgrade pip
-  if [[ $OS == Linux ]]; then
-    if [[ $LINUX_SDK -eq 1 ]]; then
-      "$PYTHON" -m pip install "litert-lm-api>=0.20.1" "openvino>=2026.5.0" "numpy>=2.0" "pillow>=10.0" \
-        "huggingface-hub>=0.25" "ai-edge-litert[npu-intel]>=2.4.1"
-    else
-      "$PYTHON" -m pip install "litert-lm-api>=0.20.1" "openvino>=2026.5.0" "numpy>=2.0" "pillow>=10.0" \
-        "huggingface-hub>=0.25" "ai-edge-litert>=2.4.1"
-    fi
-  else
-    "$PYTHON" -m pip install "litert-lm-api>=0.20.1" "openvino>=2026.5.0" "numpy>=2.0" "pillow>=10.0" \
-      "huggingface-hub>=0.25"
-  fi
+  "$PYTHON" -m pip install "openvino>=2026.4.0" "tokenizers>=0.20" "numpy>=2.0" "pillow>=10.0"
 fi
 
 if [[ -n $STAGE ]]; then

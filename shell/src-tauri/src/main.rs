@@ -102,6 +102,8 @@ struct Shell {
     /// The speed check is running (`measure_then_index`): indexing waits for it, so that the two don't share the
     /// processor.
     measuring: AtomicBool,
+    /// User explicitly switched compute device in Settings: skip the 60 s quiet wait on the next speed check.
+    device_switch: AtomicBool,
     /// The model download was run once more after it ended without a final word (model_event).
     model_rerun: AtomicBool,
     /// Folder estimates running (setup's list): the speed check waits for them, for the same reason.
@@ -851,6 +853,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         debug_query_sent: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         measuring: AtomicBool::new(false),
+        device_switch: AtomicBool::new(false),
         model_rerun: AtomicBool::new(false),
         estimating: AtomicUsize::new(0),
         prune: AtomicBool::new(false),
@@ -1722,10 +1725,11 @@ fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: S
     shell.search.set_env(shell.helper_env());
     shell.search.stop();
     shell.index.stop();
+    shell.device_switch.store(true, Ordering::SeqCst);
     if normalized == "npu" {
         let _ = shell.model.run(&shell.download_launch());
     } else {
-        later(&app, run_index);
+        later(&app, |app| measure_then_index(app, false));
     }
     Ok(())
 }
@@ -2168,13 +2172,14 @@ fn model_event(app: &AppHandle, event: Value) {
     let _ = app.emit("model", state);
     changed(app);
     if ready {
-        measure_then_index(app);
+        let wait_quiet = !shell.device_switch.swap(false, Ordering::SeqCst);
+        measure_then_index(app, wait_quiet);
     }
 }
 
 /// Once the model is in: this computer's speed with the model (`digup speed --model --if-needed`: once, kept beside
 /// the index; estimates on Linux and Windows go by it until indexing has measured enough itself), then indexing.
-fn measure_then_index(app: &AppHandle) {
+fn measure_then_index(app: &AppHandle, wait_quiet: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     // A Mac times itself without the model (Metal, and Vision for the OCR that indexing runs there).
     if cfg!(target_os = "macos") {
@@ -2193,10 +2198,11 @@ fn measure_then_index(app: &AppHandle) {
         while shell.estimating.load(Ordering::SeqCst) > 0 && waiting.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(250));
         }
-        // The check itself waits (a minute at most) for other programs to settle: just after the model's download a
-        // virus scanner reads the new files, and at a login everything starts at once.
+        // At startup / first download, wait (a minute at most) for virus scanners and login noise to settle.
+        // When the user explicitly switches compute device in Settings, measure immediately instead of stalling 60 s.
+        let quiet_seconds = if wait_quiet { "60" } else { "0" };
         let mut command = std::process::Command::new(&shell.options.helper);
-        command.args(["speed", "--model", "--if-needed", "--when-quiet", "60", "--json"]).args(shell.index_arguments());
+        command.args(["speed", "--model", "--if-needed", "--when-quiet", quiet_seconds, "--json"]).args(shell.index_arguments());
         command.envs(shell.helper_env());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
         let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();

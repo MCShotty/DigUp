@@ -49,57 +49,159 @@ public enum ModelFiles {
     public static let all = [text, media]
     public static let totalBytes = all.reduce(0) { $0 + $1.bytes }
 
-    /// LiteRT-LM EmbeddingGemma 2 bundles for Intel NPU (OpenVINO backend).
+    /// Native OpenVINO static-shape ONNX EmbeddingGemma 2 files for Intel NPU (Windows & Linux).
     public enum IntelNPU {
-        public static let repository = "litert-community/embeddinggemma-2-740m-litert-lm"
-        public static let revision = "66011bd4f00a8b36a1d3c4ae7bf908b4891b4881"
+        public static let folderName = "intel-npu"
 
-        /// Pre-compiled AOT bundle for Intel Core Ultra Series 3 (Panther Lake) NPU (856 MB).
-        public static let pantherLake = File(
-            name: "embeddinggemma-2-740m_Intel_PTL.litertlm",
-            bytes: 856_410_804,
-            sha256: "7cdcd24f08947aa9ad46d6e4d43caa4ee8b146d3c37d7c51248302b56902ae51",
-            repository: repository,
-            revision: revision
-        )
+        public static let textRepository = "arankays/embeddinggemma-2-text-int8-cw-onnx"
+        public static let textRevision = "1e53edbfc9581825c13a0e057e098418dbab5196"
+        public static let visionRepository = "arankays/embeddinggemma-2-vision-static-onnx"
+        public static let visionRevision = "16414206c27ee4bc435a7c03467155063fee1d9f"
+        public static let audioRepository = "arankays/embeddinggemma-2-audio-static-onnx"
+        public static let audioRevision = "c6d60dee133087e72c58a9ac802ad7ef430e30cf"
 
-        /// Uncompiled NPU bundle compiled on-device via OpenVINO for Intel Core Ultra Series 1/2/3 NPUs (570 MB).
-        public static let uncompiled = File(
-            name: "embeddinggemma-2-740m_NPU_Uncompiled.litertlm",
-            bytes: 569_641_652,
-            sha256: "9cb5b084e34dc528f43c947eec81eff020be0dc79ce155f2497c3f2efa92e94f",
-            repository: repository,
-            revision: revision
-        )
+        /// Convenience alias matching `ModelFiles.revision` for index fingerprinting.
+        public static let revision = textRevision
 
-        /// Picks the right `.litertlm` bundle for the detected Intel NPU generation (or `$DIGUP_NPU_MODEL` override).
-        public static func file(for generation: DigUpKit.IntelNPU.Generation,
-                                environment: [String: String] = ProcessInfo.processInfo.environment) -> File {
-            if let chosen = environment["DIGUP_NPU_MODEL"]?.lowercased() {
-                if chosen == "ptl" || chosen == "pantherlake" { return pantherLake }
-                if chosen == "uncompiled" { return uncompiled }
-            }
-            return generation.usesPrecompiledPTL ? pantherLake : uncompiled
+        private static func pinned(localName: String, remotePath: String, bytes: Int64, sha256: String,
+                                   repository: String, revision: String) -> File {
+            File(
+                name: "\(folderName)/\(localName)",
+                bytes: bytes,
+                sha256: sha256,
+                repository: repository,
+                revision: revision,
+                directURL: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(remotePath)")!
+            )
         }
 
-        /// Locates an installed `.litertlm` bundle in `folders` (or an explicit file path in `$DIGUP_NPU_MODEL`).
+        /// Text backbone (INT8 symmetric per-channel, rotary fixed for OpenVINO) + fusion graphs + tokenizer.
+        public static let textFiles: [File] = [
+            pinned(
+                localName: "tokenizer.json",
+                remotePath: "tokenizer.json",
+                bytes: 32_170_510,
+                sha256: "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+                repository: textRepository,
+                revision: textRevision
+            ),
+            pinned(
+                localName: "model.onnx_data",
+                remotePath: "onnx/model.onnx_data",
+                bytes: 273_296_384,
+                sha256: "5fa7999279f92b8e97dd74dee5478b58b58c2c28bfdcfd343c7e4e4cb4103dd7",
+                repository: textRepository,
+                revision: textRevision
+            ),
+            pinned(
+                localName: "model_text_q32.onnx",
+                remotePath: "onnx/model_text_q32.onnx",
+                bytes: 713_465,
+                sha256: "8ecbd32473fce1d7805ab4ef8ab9be69d12b3b95639231001cd30054096245bc",
+                repository: textRepository,
+                revision: textRevision
+            ),
+            pinned(
+                localName: "model_text_d256.onnx",
+                remotePath: "onnx/model_text_d256.onnx",
+                bytes: 713_467,
+                sha256: "65e91c59827cfa791f090dab4b9091ff5a37e5393adb1fd77d6289ef89985049",
+                repository: textRepository,
+                revision: textRevision
+            ),
+            pinned(
+                localName: "model_image_70.onnx",
+                remotePath: "onnx/model_image_70.onnx",
+                bytes: 713_473,
+                sha256: "ace0ab08bc0a520a470999f1a2afee21e04e4661133d74554337f97737d6d1af",
+                repository: textRepository,
+                revision: textRevision
+            ),
+            pinned(
+                localName: "model_image_140.onnx",
+                remotePath: "onnx/model_image_140.onnx",
+                bytes: 713_476,
+                sha256: "e160498a7564bfa0f53b37bf648d0d72377206294acd0a4e48334fbea31cb144",
+                repository: textRepository,
+                revision: textRevision
+            ),
+            pinned(
+                localName: "model_audio_250.onnx",
+                remotePath: "onnx/model_audio_250.onnx",
+                bytes: 713_476,
+                sha256: "fe1196496d5e8db24d2621a2fdd090856a19984398e2d032ec46a38e2c6effb6",
+                repository: textRepository,
+                revision: textRevision
+            ),
+        ]
+
+        /// Static-shape vision encoder (70 & 140 soft tokens, shared fp32 weights).
+        public static let visionFiles: [File] = [
+            pinned(
+                localName: "vision_encoder.onnx_data",
+                remotePath: "onnx/vision_encoder.onnx_data",
+                bytes: 671_026_176,
+                sha256: "ca8d28c99feb8129618f141978a27adae25090e0dadb68a30c235e191c01e37e",
+                repository: visionRepository,
+                revision: visionRevision
+            ),
+            pinned(
+                localName: "vision_encoder_static_70.onnx",
+                remotePath: "onnx/vision_encoder_static_70.onnx",
+                bytes: 121_269,
+                sha256: "6e346989829cb7623878d90f84820be5ec974be391ddf15a0de5782cc925e397",
+                repository: visionRepository,
+                revision: visionRevision
+            ),
+            pinned(
+                localName: "vision_encoder_static_140.onnx",
+                remotePath: "onnx/vision_encoder_static_140.onnx",
+                bytes: 121_271,
+                sha256: "edfc29b9451ab3da75d8030b55285ec12006438b89d6aa8cd4f9729ffc35d813",
+                repository: visionRepository,
+                revision: visionRevision
+            ),
+        ]
+
+        /// Static-shape 10 s INT8 audio encoder.
+        public static let audioFiles: [File] = [
+            pinned(
+                localName: "audio_encoder_static_10s_int8.onnx_data",
+                remotePath: "onnx/audio_encoder_static_10s_int8.onnx_data",
+                bytes: 295_154_176,
+                sha256: "b70b84ac5b467e84e265cc44e0a117d623cdd7f6310e141aa580d03dcccd492e",
+                repository: audioRepository,
+                revision: audioRevision
+            ),
+            pinned(
+                localName: "audio_encoder_static_10s_int8.onnx",
+                remotePath: "onnx/audio_encoder_static_10s_int8.onnx",
+                bytes: 240_579,
+                sha256: "859067ce6112f3c56240cfb7e6d2db6031954ae5f342a3d1869ea5a06bed1e03",
+                repository: audioRepository,
+                revision: audioRevision
+            ),
+        ]
+
+        /// All 12 pinned OpenVINO ONNX files for full multimodal Intel NPU embedding.
+        public static let all: [File] = textFiles + visionFiles + audioFiles
+
+        /// Returns the `intel-npu` model directory once all required OpenVINO ONNX files are present on disk.
         public static func locate(in folders: [URL],
-                                  preferred generation: DigUpKit.IntelNPU.Generation = .generic,
+                                  textOnly: Bool = false,
                                   environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
-            if let explicit = environment["DIGUP_NPU_MODEL"], !explicit.isEmpty,
-               explicit.lowercased() != "ptl", explicit.lowercased() != "uncompiled",
-               explicit.lowercased() != "pantherlake" {
-                let url = URL(fileURLWithPath: explicit)
-                if FileManager.default.fileExists(atPath: url.path) { return url }
-            }
-            let preferred = file(for: generation, environment: environment)
-            let fallback = preferred == pantherLake ? uncompiled : pantherLake
-            for file in [preferred, fallback] {
-                for folder in folders {
-                    let url = folder.appendingPathComponent(file.name)
-                    if FileManager.default.fileExists(atPath: url.path) { return url }
+            let required = textOnly ? textFiles : all
+            if let explicit = environment["DIGUP_NPU_MODEL"], !explicit.isEmpty {
+                let dir = URL(fileURLWithPath: explicit)
+                let names = required.map { URL(fileURLWithPath: $0.name).lastPathComponent }
+                if names.allSatisfy({ FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
+                    return dir
                 }
-                if let cached = ModelFiles.cachedCopy(of: file) { return cached }
+            }
+            for folder in folders {
+                if ModelFiles.missing(in: folder, files: required).isEmpty {
+                    return folder.appendingPathComponent(folderName)
+                }
             }
             return nil
         }

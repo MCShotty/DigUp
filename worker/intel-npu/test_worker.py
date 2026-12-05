@@ -1,339 +1,345 @@
-"""Unit tests for the Intel NPU LiteRT-LM + OpenVINO worker (no NPU hardware required)."""
+"""Unit tests for the DigUp Intel NPU worker (OpenVINO static ONNX)."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
-import sys
+import math
 import tempfile
-import types
 import unittest
 import wave
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
+from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import digup_npu_worker as worker  # noqa: E402
-
-
-class _FakeContent:
-    class ImageFile:
-        def __init__(self, absolute_path: str):
-            self.absolute_path = absolute_path
-
-    class ImageBytes:
-        def __init__(self, data: bytes):
-            self.bytes = data
-
-    class AudioFile:
-        def __init__(self, absolute_path: str):
-            self.absolute_path = absolute_path
-
-    class AudioBytes:
-        def __init__(self, data: bytes):
-            self.bytes = data
+import digup_npu_worker as worker
 
 
-class _FakeEmbeddingResponse:
-    def __init__(self, values: list[float]):
-        self.embedding = values
+class _FakeEncoding:
+    def __init__(self, ids: list[int], attention_mask: list[int] | None = None) -> None:
+        self.ids = list(ids)
+        self.attention_mask = list(attention_mask) if attention_mask is not None else [1] * len(ids)
+
+    def truncate(self, max_length: int, stride: int = 0, direction: str = "right") -> None:
+        self.ids = self.ids[:max_length]
+        self.attention_mask = self.attention_mask[:max_length]
 
 
-class _FakeEmbeddingOptions:
-    def __init__(self, **kwargs):
-        self.__dict__.update(kwargs)
+class _FakePostProcessor:
+    def num_special_tokens_to_add(self, is_pair: bool) -> int:
+        return 2
 
 
-class _FakeInputOverflowStrategy:
-    CHUNK_AND_AVERAGE = 0
-    TRUNCATE = 1
-    ERROR = 2
+class _FakeTokenizer:
+    post_processor = _FakePostProcessor()
+    padding = {"pad_id": 0}
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> _FakeEncoding:
+        words = text.split()
+        ids = [100 + i for i in range(len(words))]
+        if add_special_tokens:
+            ids = [2] + ids + [1]
+        return _FakeEncoding(ids)
+
+    def post_process(self, enc: _FakeEncoding, add_special_tokens: bool = True) -> _FakeEncoding:
+        if add_special_tokens:
+            ids = [2] + list(enc.ids) + [1]
+        else:
+            ids = list(enc.ids)
+        return _FakeEncoding(ids)
+
+    def token_to_id(self, token: str) -> int | None:
+        return worker.DEFAULT_SPECIAL_IDS.get(token)
 
 
-class _FakeBackend:
-    class NPU:
-        def __init__(self, litert_dispatch_lib_dir: str | None = None):
-            self.litert_dispatch_lib_dir = litert_dispatch_lib_dir
+class _FakeEmbedder:
+    def __init__(self) -> None:
+        self.info = {
+            "model": "google/embeddinggemma-2",
+            "revision": worker.MODEL_REVISION,
+            "runtime": worker.RUNTIME_TAG,
+            "dtype": worker.DTYPE_TAG,
+            "dim": worker.DIM,
+            "text_only": False,
+            "load_seconds": 0.12,
+        }
+        self.seen_budgets: list[int | None] = []
 
+    def embed_texts(self, texts: list[str]) -> list[np.ndarray]:
+        out = []
+        for idx, _ in enumerate(texts):
+            v = np.zeros(worker.DIM, dtype=np.float32)
+            v[idx % worker.DIM] = 1.0
+            out.append(v)
+        return out
 
-class _FakeEmbeddingEngine:
-    last_init_kwargs = None
-    last_options = None
-    fail_on_input = None
+    def embed_images(self, paths: list[str], budget: int | None):
+        self.seen_budgets.append(budget)
+        vecs: list[np.ndarray | None] = []
+        errs: list[str | None] = []
+        for path in paths:
+            if path.endswith("missing.png"):
+                vecs.append(None)
+                errs.append("image not found")
+            else:
+                v = np.zeros(worker.DIM, dtype=np.float32)
+                v[0] = 1.0
+                vecs.append(v)
+                errs.append(None)
+        return vecs, errs
 
-    def __init__(self, **kwargs):
-        _FakeEmbeddingEngine.last_init_kwargs = kwargs
-        self.closed = False
-
-    def compute_embedding(self, contents, options=None):
-        _FakeEmbeddingEngine.last_options = options
-        if _FakeEmbeddingEngine.fail_on_input and contents == _FakeEmbeddingEngine.fail_on_input:
-            raise RuntimeError("boom on bad item")
-        vec = np.zeros(worker.DIM, dtype=np.float32)
-        vec[0] = 3.0
-        vec[1] = 4.0
-        return _FakeEmbeddingResponse(vec.tolist())
-
-    def compute_embedding_batch(self, contents_batch, options=None):
-        _FakeEmbeddingEngine.last_options = options
-        if _FakeEmbeddingEngine.fail_on_input in contents_batch:
-            raise RuntimeError("batch failure")
-        return [self.compute_embedding(item, options=options) for item in contents_batch]
-
-    def close(self):
-        self.closed = True
-
-
-def _make_fake_modules(available_devices: list[str], full_name: str = "Intel(R) AI Boost (Panther Lake)"):
-    fake_litert = types.ModuleType("litert_lm")
-    fake_litert.Backend = _FakeBackend
-    fake_litert.Content = _FakeContent
-    fake_litert.EmbeddingEngine = _FakeEmbeddingEngine
-    fake_litert.EmbeddingOptions = _FakeEmbeddingOptions
-    fake_litert.InputOverflowStrategy = _FakeInputOverflowStrategy
-
-    class _FakeCore:
-        @property
-        def available_devices(self):
-            return available_devices
-
-        def get_property(self, device, prop):
-            if device == "NPU" and prop == "FULL_DEVICE_NAME":
-                return full_name
-            raise KeyError(prop)
-
-    fake_ov = types.ModuleType("openvino")
-    fake_ov.__version__ = "2026.5.0"
-    fake_ov.Core = _FakeCore
-    return fake_litert, fake_ov
-
-
-def _write_wav(path: Path, seconds: float, rate: int = 16000) -> None:
-    frames = int(rate * seconds)
-    with wave.open(str(path), "wb") as writer:
-        writer.setnchannels(1)
-        writer.setsampwidth(2)
-        writer.setframerate(rate)
-        writer.writeframes(b"\x00\x00" * frames)
-
-
-def _write_bmp(path: Path, width: int = 8, height: int = 8) -> None:
-    row = (width * 3 + 3) // 4 * 4
-    pixel_bytes = bytes([128] * (row * height))
-    file_size = 54 + len(pixel_bytes)
-    header = (
-        b"BM"
-        + file_size.to_bytes(4, "little")
-        + (0).to_bytes(4, "little")
-        + (54).to_bytes(4, "little")
-        + (40).to_bytes(4, "little")
-        + width.to_bytes(4, "little")
-        + height.to_bytes(4, "little")
-        + (1).to_bytes(2, "little")
-        + (24).to_bytes(2, "little")
-        + (0).to_bytes(4, "little")
-        + len(pixel_bytes).to_bytes(4, "little")
-        + (2835).to_bytes(4, "little")
-        + (2835).to_bytes(4, "little")
-        + (0).to_bytes(4, "little")
-        + (0).to_bytes(4, "little")
-    )
-    path.write_bytes(header + pixel_bytes)
+    def embed_audio(self, paths: list[str]):
+        vecs: list[np.ndarray | None] = []
+        errs: list[str | None] = []
+        for _ in paths:
+            v = np.zeros(worker.DIM, dtype=np.float32)
+            v[1] = 1.0
+            vecs.append(v)
+            errs.append(None)
+        return vecs, errs
 
 
 class IntelNPUWorkerTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.dispatch_dir = self.root / "dispatch"
-        self.dispatch_dir.mkdir()
-        (self.dispatch_dir / "libLiteRtDispatch.so").write_bytes(b"stub")
-        self.model_file = self.root / worker.PTL_MODEL_FILE
-        self.model_file.write_bytes(b"fake-litertlm")
-        _FakeEmbeddingEngine.last_init_kwargs = None
-        _FakeEmbeddingEngine.last_options = None
-        _FakeEmbeddingEngine.fail_on_input = None
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_clamp_vision_budget(self):
+    def test_clamp_vision_budget(self) -> None:
+        self.assertEqual(worker.clamp_vision_budget(None), 140)
         self.assertEqual(worker.clamp_vision_budget(70), 70)
+        self.assertEqual(worker.clamp_vision_budget(50), 70)
         self.assertEqual(worker.clamp_vision_budget(140), 140)
         self.assertEqual(worker.clamp_vision_budget(280), 140)
-        self.assertEqual(worker.clamp_vision_budget(560), 140)
-        self.assertEqual(worker.clamp_vision_budget(None), 140)
+        self.assertEqual(worker.clamp_vision_budget(1120), 140)
 
-    def test_recommended_model_variant(self):
-        self.assertEqual(worker._recommended_model_variant("Intel(R) AI Boost NPU 5000 (Panther Lake)"), "ptl")
-        self.assertEqual(worker._recommended_model_variant("Intel(R) AI Boost"), "uncompiled")
-        self.assertEqual(worker._recommended_model_variant("Intel(R) NPU 4000 Lunar Lake"), "uncompiled")
+    def test_encode_fixed_text_preserves_bos_and_eos_when_truncating(self) -> None:
+        tok = _FakeTokenizer()
+        short_text = "hello world"
+        self.assertTrue(worker.text_fits(tok, short_text, 32))
+        ids, mask = worker.encode_fixed_text(tok, short_text, 32)
+        self.assertEqual(ids.shape, (1, 32))
+        self.assertEqual(mask.shape, (1, 32))
+        self.assertEqual(ids[0, 0], 2)
+        self.assertEqual(ids[0, 3], 1)
+        self.assertTrue(np.all(ids[0, 4:] == 0))
+        self.assertTrue(np.all(mask[0, :4] == 1))
+        self.assertTrue(np.all(mask[0, 4:] == 0))
 
-    def test_probe_with_npu_present(self):
-        fake_litert, fake_ov = _make_fake_modules(["CPU", "GPU", "NPU"], "Intel(R) AI Boost Panther Lake")
-        with mock.patch.dict(sys.modules, {"litert_lm": fake_litert, "openvino": fake_ov}):
-            result = worker.probe_npu(dispatch_lib_dir=str(self.dispatch_dir))
-        self.assertTrue(result["available"])
-        self.assertEqual(result["recommended_model"], "ptl")
-        self.assertEqual(result["dispatch_lib_dir"], str(self.dispatch_dir))
-        self.assertIsNone(result["error"])
+        long_text = " ".join(f"w{i}" for i in range(50))
+        self.assertFalse(worker.text_fits(tok, long_text, 32))
+        ids_t, mask_t = worker.encode_fixed_text(tok, long_text, 32)
+        self.assertEqual(ids_t[0, 0], 2)
+        self.assertEqual(ids_t[0, 31], 1)
+        self.assertTrue(np.all(mask_t[0] == 1))
 
-    def test_dispatch_lib_discovery_linux_and_windows_names(self):
-        linux_dir = self.root / "linux-dispatch"
-        linux_dir.mkdir()
-        (linux_dir / "libLiteRtDispatch_IntelOpenvino.so").write_bytes(b"elf")
-        self.assertEqual(worker.find_dispatch_lib_dir(str(linux_dir)), str(linux_dir))
+    def test_build_media_prompt_pads_with_zero_not_media_token(self) -> None:
+        specials = (2, 255999, 258880, 258882, 1)
+        ids, mask = worker.build_media_prompt(specials, media_tokens=10, length=80)
+        self.assertEqual(ids.shape, (1, 80))
+        self.assertEqual(ids[0, 0], 2)
+        self.assertEqual(ids[0, 1], 255999)
+        self.assertTrue(np.all(ids[0, 2:12] == 258880))
+        self.assertEqual(ids[0, 12], 258882)
+        self.assertEqual(ids[0, 13], 1)
+        self.assertTrue(np.all(ids[0, 14:] == 0))
+        self.assertTrue(np.all(mask[0, :14] == 1))
+        self.assertTrue(np.all(mask[0, 14:] == 0))
 
-        win_dir = self.root / "win-dispatch"
-        win_dir.mkdir()
-        (win_dir / "LiteRtDispatch.dll").write_bytes(b"mz")
-        self.assertEqual(worker.find_dispatch_lib_dir(str(win_dir)), str(win_dir))
+    def test_vision_target_size_and_preprocess_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bmp = Path(tmp) / "picture.bmp"
+            Image.new("RGB", (960, 720), color=(64, 128, 192)).save(bmp, format="BMP")
 
-        empty_dir = self.root / "empty-dispatch"
-        empty_dir.mkdir()
-        self.assertFalse(worker._dir_has_dispatch_lib(empty_dir))
+            for budget in (70, 140):
+                pv, pos, valid_tokens = worker.preprocess_image(str(bmp), budget)
+                expected_patches = budget * 9
+                self.assertEqual(pv.shape, (1, expected_patches, 768))
+                self.assertEqual(pos.shape, (1, expected_patches, 2))
+                self.assertEqual(pv.dtype, np.float32)
+                self.assertEqual(pos.dtype, np.int64)
+                self.assertGreater(valid_tokens, 0)
+                self.assertLessEqual(valid_tokens, budget)
+                real_mask = (pos[0] >= 0).all(axis=-1)
+                real_pos = pos[0][real_mask]
+                w_p, h_p = int(real_pos[:, 0].max() + 1), int(real_pos[:, 1].max() + 1)
+                self.assertEqual((h_p // 3) * (w_p // 3), valid_tokens)
 
-    def test_probe_without_npu(self):
-        fake_litert, fake_ov = _make_fake_modules(["CPU", "GPU"])
-        with mock.patch.dict(sys.modules, {"litert_lm": fake_litert, "openvino": fake_ov}):
-            result = worker.probe_npu(dispatch_lib_dir=str(self.dispatch_dir))
-        self.assertFalse(result["available"])
-        self.assertIn("no Intel NPU", result["error"])
+            # Extreme aspect ratio must stay within multiples of 48 and valid token limits.
+            th, tw = worker.vision_target_size(10, 5000, 140)
+            self.assertEqual(th % 48, 0)
+            self.assertEqual(tw % 48, 0)
+            self.assertLessEqual((th // 48) * (tw // 48), 140)
 
-    def test_resolve_model_from_directory(self):
-        self.assertEqual(worker.resolve_model_path(str(self.root)), self.model_file)
+    def test_read_wav_and_compute_log_mel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "tone.wav"
+            sr = 16000
+            seconds = 12
+            t = np.arange(sr * seconds, dtype=np.float64) / sr
+            wave_f32 = (0.5 * np.sin(2.0 * math.pi * 440.0 * t)).astype(np.float32)
+            pcm = (wave_f32 * 32767.0).astype("<i2")
+            with wave.open(str(wav_path), "wb") as writer:
+                writer.setnchannels(1)
+                writer.setsampwidth(2)
+                writer.setframerate(sr)
+                writer.writeframes(pcm.tobytes())
 
-    def test_load_image_passes_png_directly_and_transcodes_bmp(self):
-        png = self.root / "sample.png"
-        png.write_bytes(b"\x89PNG\r\n\x1a\n")
-        content = worker.load_image_content(str(png), _FakeContent)
-        self.assertIsInstance(content, _FakeContent.ImageFile)
+            samples = worker.read_wav_mono_16k(str(wav_path))
+            self.assertEqual(samples.size, sr * seconds)
+            self.assertEqual(samples.dtype, np.float32)
 
-        bmp = self.root / "sample.bmp"
-        _write_bmp(bmp)
-        try:
-            import PIL  # noqa: F401
-        except ImportError:
-            self.skipTest("Pillow not installed in test Python")
-        bmp_content = worker.load_image_content(str(bmp), _FakeContent)
-        self.assertIsInstance(bmp_content, _FakeContent.ImageBytes)
-        self.assertTrue(bmp_content.bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            feats, mask, tokens = worker.compute_log_mel(samples[: worker.AUDIO_WINDOW_SAMPLES])
+            self.assertEqual(feats.shape, (1, 999, 128))
+            self.assertEqual(mask.shape, (1, 999))
+            self.assertEqual(mask.dtype, np.dtype(bool))
+            self.assertEqual(int(mask.sum()), 999)
+            self.assertEqual(tokens, 250)
+            self.assertTrue(np.all(np.isfinite(feats)))
 
-    def test_load_audio_caps_wav_at_30s(self):
-        short_wav = self.root / "short.wav"
-        _write_wav(short_wav, seconds=5.0)
-        short_content = worker.load_audio_content(str(short_wav), _FakeContent)
-        self.assertIsInstance(short_content, _FakeContent.AudioFile)
+            # Short clip (0.5 s) produces padded frames with False mask and fewer tokens.
+            short_feats, short_mask, short_tokens = worker.compute_log_mel(samples[:8011])
+            self.assertEqual(int(short_mask.sum()), 50)
+            self.assertEqual(short_tokens, 13)
+            self.assertTrue(np.all(short_feats[0, 50:] == 0.0))
 
-        long_wav = self.root / "long.wav"
-        _write_wav(long_wav, seconds=35.0)
-        long_content = worker.load_audio_content(str(long_wav), _FakeContent)
-        self.assertIsInstance(long_content, _FakeContent.AudioBytes)
-        with wave.open(io.BytesIO(long_content.bytes), "rb") as reader:
-            self.assertEqual(reader.getnframes(), 16000 * 30)
+    def test_resolve_model_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "intel-npu"
+            nested.mkdir()
+            (nested / "tokenizer.json").write_text("{}")
+            (nested / "model_text_q32.onnx").write_bytes(b"onnx")
+            self.assertEqual(worker.resolve_model_dir(str(root)), nested)
+            self.assertEqual(worker.resolve_model_dir(str(nested)), nested)
 
-    def test_embedder_protocol_and_error_isolation(self):
-        fake_litert, fake_ov = _make_fake_modules(["CPU", "NPU"])
-        cache_dir = self.root / "cache"
-        png = self.root / "pic.png"
-        png.write_bytes(b"\x89PNG\r\n\x1a\n")
-        wav = self.root / "clip.wav"
-        _write_wav(wav, seconds=2.0)
-
-        with mock.patch.dict(sys.modules, {"litert_lm": fake_litert, "openvino": fake_ov}):
-            embedder = worker.IntelNPUEmbedder(
-                model_path=str(self.model_file),
-                text_only=False,
-                cache_dir=str(cache_dir),
-                dispatch_lib_dir=str(self.dispatch_dir),
-            )
-            self.assertTrue(cache_dir.is_dir())
-            self.assertEqual(_FakeEmbeddingEngine.last_init_kwargs["vision_tokens_per_image"], 140)
-            self.assertEqual(_FakeEmbeddingEngine.last_init_kwargs["max_input_length"], 1024)
-            self.assertEqual(embedder.info["runtime"], worker.RUNTIME_TAG)
-            self.assertEqual(embedder.info["dim"], 768)
-
-            _FakeEmbeddingEngine.fail_on_input = "bad-text"
-            requests = "\n".join(
-                [
-                    json.dumps({"id": 1, "op": "info"}),
-                    json.dumps({"id": 2, "op": "text", "inputs": ["good", "bad-text"]}),
-                    json.dumps({"id": 3, "op": "image", "inputs": [str(png), str(self.root / "missing.png")], "budget": 280}),
-                    json.dumps({"id": 4, "op": "audio", "inputs": [str(wav)]}),
-                    json.dumps({"id": 5, "op": "quit"}),
-                ]
-            ) + "\n"
-
-            captured = io.StringIO()
-            with mock.patch.object(sys, "stdout", captured):
-                code = worker.serve(embedder, stdin=io.StringIO(requests))
-
+    def test_serve_json_lines_protocol(self) -> None:
+        embedder = _FakeEmbedder()
+        requests = [
+            {"id": 1, "op": "info"},
+            {"id": 2, "op": "text", "inputs": ["hello", "world"]},
+            {"id": 3, "op": "image", "inputs": ["ok.png", "missing.png"], "budget": 280},
+            {"id": 4, "op": "audio", "inputs": ["clip.wav"]},
+            {"id": 5, "op": "quit"},
+        ]
+        stdin = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n")
+        stdout = io.StringIO()
+        with mock.patch.object(worker.sys, "stdin", stdin), mock.patch.object(worker.sys, "stdout", stdout):
+            code = worker.serve(embedder)
         self.assertEqual(code, 0)
-        lines = [json.loads(line) for line in captured.getvalue().splitlines() if line.strip()]
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
         self.assertEqual(len(lines), 6)
         self.assertTrue(lines[0]["ready"])
-        self.assertEqual(lines[1]["info"]["runtime"], worker.RUNTIME_TAG)
-
-        # Text batch isolated the failing item while normalizing the good one (3, 4 -> 0.6, 0.8).
-        text_reply = lines[2]
-        self.assertTrue(text_reply["ok"])
-        self.assertIsNone(text_reply["errors"][0])
-        self.assertIn("boom on bad item", text_reply["errors"][1])
-        arr = np.frombuffer(base64.b64decode(text_reply["vectors"]), dtype="<f4").reshape(2, worker.DIM)
-        self.assertAlmostEqual(float(arr[0, 0]), 0.6, places=5)
-        self.assertAlmostEqual(float(arr[0, 1]), 0.8, places=5)
-        self.assertEqual(float(np.linalg.norm(arr[1])), 0.0)
-
-        # Image request clamped budget 280 -> 140 and isolated missing file.
-        image_reply = lines[3]
-        self.assertTrue(image_reply["ok"])
-        self.assertIsNone(image_reply["errors"][0])
-        self.assertIn("image not found", image_reply["errors"][1])
-
-        # Audio request succeeded.
-        audio_reply = lines[4]
-        self.assertTrue(audio_reply["ok"])
-        self.assertEqual(audio_reply["errors"], [None])
-
-        # Quit closed engine cleanly.
+        self.assertEqual(lines[0]["info"]["runtime"], worker.RUNTIME_TAG)
+        self.assertEqual(lines[1]["id"], 1)
+        self.assertEqual(lines[2]["count"], 2)
+        decoded = np.frombuffer(base64.b64decode(lines[2]["vectors"]), dtype="<f4").reshape(2, worker.DIM)
+        self.assertAlmostEqual(float(decoded[0, 0]), 1.0)
+        self.assertAlmostEqual(float(decoded[1, 1]), 1.0)
+        self.assertEqual(lines[3]["errors"], [None, "image not found"])
+        self.assertEqual(embedder.seen_budgets, [280])
+        self.assertEqual(lines[4]["count"], 1)
         self.assertTrue(lines[5]["ok"])
-        self.assertTrue(embedder.engine.closed)
 
-    def test_text_only_rejects_media(self):
-        fake_litert, fake_ov = _make_fake_modules(["CPU", "NPU"])
-        with mock.patch.dict(sys.modules, {"litert_lm": fake_litert, "openvino": fake_ov}):
-            embedder = worker.IntelNPUEmbedder(
-                model_path=str(self.model_file),
-                text_only=True,
-                dispatch_lib_dir=str(self.dispatch_dir),
-            )
-            self.assertIsNone(_FakeEmbeddingEngine.last_init_kwargs["vision_backend"])
-            self.assertIsNone(_FakeEmbeddingEngine.last_init_kwargs["audio_backend"])
-            with self.assertRaises(RuntimeError):
-                embedder.image(["a.png"])
-            with self.assertRaises(RuntimeError):
-                embedder.audio(["a.wav"])
-            embedder.close()
+    def test_probe_npu_reports_device_and_arch(self) -> None:
+        fake_ov = mock.MagicMock()
+        fake_ov.__version__ = "2026.5.0"
+        fake_core = mock.MagicMock()
+        fake_core.available_devices = ["CPU", "GPU", "NPU"]
+        fake_core.get_property.side_effect = lambda dev, prop: (
+            "Intel(R) AI Boost" if prop == "FULL_DEVICE_NAME" else "4000"
+        )
+        fake_ov.Core.return_value = fake_core
+        fake_tok = mock.MagicMock()
 
-    def test_create_embedding_engine_clamps_signature_limit(self):
-        attempts: list[int] = []
+        with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok}):
+            res = worker.probe_npu()
+        self.assertTrue(res["available"])
+        self.assertEqual(res["npu_name"], "Intel(R) AI Boost")
+        self.assertEqual(res["npu_arch"], "4000")
+        self.assertEqual(res["openvino_version"], "2026.5.0")
 
-        class _CappedLitert:
-            @staticmethod
-            def EmbeddingEngine(**kwargs):
-                attempts.append(kwargs["max_input_length"])
-                if kwargs["max_input_length"] > 512:
-                    raise RuntimeError(
-                        "Requested target capacity (1024) exceeds maximum available signature length (512)."
-                    )
-                return kwargs
+        fake_core.available_devices = ["CPU", "GPU"]
+        with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok}):
+            res_missing = worker.probe_npu()
+        self.assertFalse(res_missing["available"])
+        self.assertIn("no Intel NPU", res_missing["error"])
 
-        created = worker._create_embedding_engine(_CappedLitert, {"max_input_length": 1024})
-        self.assertEqual(attempts, [1024, 512])
-        self.assertEqual(created["max_input_length"], 512)
+    def test_openvino_embedder_lazy_stages_and_cache(self) -> None:
+        class _FakeTensor:
+            def __init__(self, data: np.ndarray) -> None:
+                self.data = data
+
+        class _FakeReq:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.last_inputs = None
+
+            def infer(self, inputs):
+                self.last_inputs = inputs
+
+            def get_tensor(self, port):
+                if port == "sentence_embedding":
+                    v = np.zeros((1, worker.DIM), dtype=np.float32)
+                    v[0, 3] = 2.0
+                    return _FakeTensor(v)
+                if port == "audio_features":
+                    return _FakeTensor(np.ones((250, 512), dtype=np.float32))
+                return _FakeTensor(np.ones((140, 512), dtype=np.float32))
+
+        class _FakeCompiled:
+            def __init__(self, path: str) -> None:
+                self.path = path
+
+            def create_infer_request(self):
+                return _FakeReq(Path(self.path).name)
+
+            def output(self, key):
+                return key
+
+        compiled_calls: list[tuple[str, str, dict]] = []
+
+        class _FakeCore:
+            available_devices = ["CPU", "NPU"]
+
+            def compile_model(self, path, device, config):
+                compiled_calls.append((Path(path).name, device, dict(config)))
+                return _FakeCompiled(path)
+
+        fake_ov = mock.MagicMock()
+        fake_ov.Core.return_value = _FakeCore()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            model_dir.mkdir()
+            for name in worker.REQUIRED_TEXT_FILES + worker.REQUIRED_MULTIMODAL_FILES:
+                (model_dir / name).write_bytes(b"x")
+            cache_dir = root / "cache"
+            img_path = root / "pic.png"
+            Image.new("RGB", (300, 200), color=(10, 20, 30)).save(img_path, format="PNG")
+
+            with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False, cache_dir=str(cache_dir))
+                # Only text_q32 compiled at startup.
+                self.assertEqual([c[0] for c in compiled_calls], ["model_text_q32.onnx"])
+                self.assertEqual(compiled_calls[0][1], "NPU")
+                self.assertIn("CACHE_DIR", compiled_calls[0][2])
+
+                # Short text reuses q32; long text lazily compiles d256.
+                v_short = emb.embed_texts(["short query"])[0]
+                self.assertAlmostEqual(float(np.linalg.norm(v_short)), 1.0, places=5)
+                self.assertEqual(len(compiled_calls), 1)
+
+                _ = emb.embed_texts([" ".join(f"tok{i}" for i in range(40))])
+                self.assertEqual(compiled_calls[-1][0], "model_text_d256.onnx")
+
+                # Image budget 280 clamps to 140 and lazily compiles vision_140 + image_text_140.
+                vecs, errs = emb.embed_images([str(img_path)], budget=280)
+                self.assertEqual(errs, [None])
+                self.assertAlmostEqual(float(np.linalg.norm(vecs[0])), 1.0, places=5)
+                self.assertIn("vision_encoder_static_140.onnx", [c[0] for c in compiled_calls])
+                self.assertIn("model_image_140.onnx", [c[0] for c in compiled_calls])
 
 
 if __name__ == "__main__":

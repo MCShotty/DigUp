@@ -199,28 +199,24 @@ func skippedLine(_ skipped: [String: Int]) -> String {
 /// True when this process is running EmbeddingGemma 2 on an Intel NPU via the LiteRT-LM + OpenVINO worker.
 nonisolated(unsafe) var useIntelNPU = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased() == "npu"
 
-/// Whether the Intel NPU `.litertlm` bundle and worker environment are present on disk.
-func intelNPUReady() -> Bool {
+/// Whether the Intel NPU OpenVINO ONNX models and worker environment are present on disk.
+func intelNPUReady(textOnly: Bool = false) -> Bool {
     guard let folder = IntelNPU.workerDirectory(), IntelNPU.pythonExecutable(in: folder) != nil else { return false }
-    let generation = IntelNPU.detect()?.generation ?? .generic
-    return ModelFiles.IntelNPU.locate(in: LlamaModels.folders, preferred: generation) != nil
+    return ModelFiles.IntelNPU.locate(in: LlamaModels.folders, textOnly: textOnly) != nil
 }
 
-/// Starts the LiteRT-LM + OpenVINO Intel NPU worker process.
+/// Starts the OpenVINO Intel NPU worker process.
 func makeIntelNPUEmbedder(textOnly: Bool, log: URL, qos: QualityOfService) throws -> any Embedder {
     guard let workerDir = IntelNPU.workerDirectory() else {
         throw WorkerError.notFound("Intel NPU worker not found (set DIGUP_NPU_WORKER_DIR or run scripts/setup-intel-npu.sh)")
     }
-    let generation = IntelNPU.detect()?.generation ?? .generic
-    guard let model = ModelFiles.IntelNPU.locate(in: LlamaModels.folders, preferred: generation) else {
-        let wanted = ModelFiles.IntelNPU.file(for: generation).name
-        throw WorkerError.notFound("\(wanted) isn't downloaded yet; run: digup download-model --npu")
+    guard let modelDir = ModelFiles.IntelNPU.locate(in: LlamaModels.folders, textOnly: textOnly) else {
+        throw WorkerError.notFound("Intel NPU OpenVINO models aren't downloaded yet; run: digup download-model --npu")
     }
     var config = try WorkerConfig.intelNPU(
         workerDir,
-        model: model,
-        cacheDir: IntelNPU.cacheDirectory(in: log.deletingLastPathComponent()),
-        dispatchLibDir: ProcessInfo.processInfo.environment["DIGUP_LITERT_DISPATCH_DIR"]
+        model: modelDir,
+        cacheDir: IntelNPU.cacheDirectory(in: log.deletingLastPathComponent())
     )
     config.log = log
     config.qos = qos
@@ -593,7 +589,7 @@ func modelSpeed(_ args: Arguments) throws {
     let checks = speed.kinds == nil ? 0 : speed.checks ?? 1
     let again = checks < 3 && (speed.doubtful == true || saved.pace.map { $0 < 0.25 } == true)
     let forcedMismatch = forcedDevice != nil && speed.device != forcedDevice
-    let needsNPUCheck = npuCandidate && speed.npuChecked != true
+    let needsNPUCheck = npuCandidate && (speed.npuChecked != true || speed.npuRuntime != IntelNPU.modelInfo.runtime)
     if args.flags.contains("--if-needed"), let kinds = speed.kinds,
        (speed.device != nil || !compares), !again, !forcedMismatch, !needsNPUCheck {
         if json { emit(["event": "speed", "kinds": kinds, "measured": false]) }
@@ -642,12 +638,13 @@ func modelSpeed(_ args: Arguments) throws {
             do {
                 let npu = try measureInSubprocess(device: "npu", folder: folder, tries: tries)
                 let npuAgreement = ModelSpeed.agreement(npu.measured.vectors, cpu.measured.vectors)
-                // Cross-runtime comparison (LiteRT-LM QAT int4+int8 vs llama.cpp Q8_0): verify valid unit vectors
-                // and directional agreement rather than bit-identical float outputs.
-                let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.70
+                // Cross-runtime comparison (OpenVINO INT8/FP32 on NPU vs llama.cpp Q8_0 on CPU):
+                // both implement EmbeddingGemma 2 in the same vector space (typical cosine >= 0.99).
+                let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.95
                 compared["npu"] = fields(npu.measured, load: npu.load)
                 compared["npu_agreement"] = npuAgreement
                 speed.npuChecked = true
+                speed.npuRuntime = IntelNPU.modelInfo.runtime
                 // Prefer the dedicated Intel NPU when it beats CPU and is competitive with (within 1.5x of) an iGPU,
                 // keeping the GPU free and saving power; much faster discrete GPUs still win in Automatic mode.
                 let beatsRival = npu.measured.total <= cpu.measured.total
@@ -673,6 +670,10 @@ func modelSpeed(_ args: Arguments) throws {
         model.close()
         if let forced = forcedDevice, ["cpu", "gpu", "npu"].contains(forced) {
             speed.device = forced
+            if forced == "npu" {
+                speed.npuChecked = true
+                speed.npuRuntime = IntelNPU.modelInfo.runtime
+            }
         }
     }
 
@@ -702,7 +703,7 @@ func modelSpeed(_ args: Arguments) throws {
     }
     if let device = speed.device {
         let label = switch device {
-        case "npu": "Intel NPU (LiteRT-LM + OpenVINO)"
+        case "npu": "Intel NPU (OpenVINO)"
         case "gpu": "GPU"
         default: "processor (faster here than the accelerator)"
         }

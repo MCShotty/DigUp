@@ -33,14 +33,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
             emit(["event": "npu_setup", "stage": "probing"])
             let probe = IntelNPU.probe(workerDir: workerDir, environment: env)
             if probe.available || explicitNPU {
-                let npuFile: ModelFiles.File
-                if probe.recommendedModel == "ptl", env["DIGUP_NPU_MODEL"] == nil {
-                    npuFile = ModelFiles.IntelNPU.pantherLake
-                } else {
-                    let generation = IntelNPU.detect(environment: env)?.generation ?? .generic
-                    npuFile = ModelFiles.IntelNPU.file(for: generation, environment: env)
-                }
-                required.append(npuFile)
+                required.append(contentsOf: ModelFiles.IntelNPU.all)
             } else {
                 let reason = probe.error ?? "Intel NPU is not ready"
                 FileHandle.standardError.write(Data("intel npu skipped: \(reason)\n".utf8))
@@ -61,6 +54,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
     var done = totalBytes - missing.reduce(0) { $0 + $1.bytes }
     for file in missing {
         let final = folder.appendingPathComponent(file.name)
+        try FileManager.default.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let cached = ModelFiles.cachedCopy(of: file), (try? ModelFiles.sha256(of: cached)) == file.sha256 {
             emit(["event": "file", "name": file.name, "bytes": file.bytes, "from": "cache"])
             let partial = folder.appendingPathComponent(file.name + ".partial")
@@ -86,6 +80,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                     emit(["event": "retry", "message": "\(file.name) arrived damaged", "seconds": 0])
                     continue
                 }
+                try? FileManager.default.removeItem(at: final)
                 try FileManager.default.moveItem(at: partial, to: final)
                 done += file.bytes
             case .failed(let message, let retry):

@@ -171,9 +171,9 @@ your words   ─► the same model's text part (~250 MB, only while you search) 
 DigUp runs ggml-org's 8-bit build of EmbeddingGemma 2 through [llama.cpp](https://github.com/ggml-org/llama.cpp): on
 the Mac's GPU with Metal, and on Windows and Linux on the GPU with Vulkan when a quick check at setup finds it faster
 than the processor and getting the same results. On Windows and Linux PCs with an Intel NPU (Core Ultra / Intel AI
-Boost), DigUp automatically sets up Google AI Edge's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) with
-Intel's [OpenVINO](https://github.com/openvinotoolkit/openvino) backend during first launch, downloads the matching
-EmbeddingGemma 2 NPU bundle, and benchmarks the NPU alongside the GPU and processor (you can also switch devices in
+Boost), DigUp automatically sets up Intel's [OpenVINO](https://github.com/openvinotoolkit/openvino) runtime during
+first launch, downloads static-shape OpenVINO ONNX EmbeddingGemma 2 models with persistent NPU blob caching, and
+benchmarks the NPU alongside the GPU and processor (you can also switch devices in
 Settings → General or with `DIGUP_DEVICE=npu|gpu|cpu`). On Linux, this requires the Intel NPU driver (`intel_vpu` and
 `intel-level-zero-npu` with `render` group access); if missing, DigUp falls back to GPU or CPU automatically. Every
 vector lives in the same 768-dimensional space, which is why one query can rank a video frame against a PDF page. A

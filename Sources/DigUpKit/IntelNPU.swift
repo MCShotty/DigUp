@@ -37,26 +37,23 @@ public enum IntelNPU {
         public let available: Bool
         public let devices: [String]
         public let npuName: String?
-        public let recommendedModel: String?
-        public let dispatchLibDir: String?
+        public let npuArch: String?
         public let error: String?
 
         enum CodingKeys: String, CodingKey {
             case available
             case devices
             case npuName = "npu_name"
-            case recommendedModel = "recommended_model"
-            case dispatchLibDir = "dispatch_lib_dir"
+            case npuArch = "npu_arch"
             case error
         }
 
         public init(available: Bool, devices: [String] = [], npuName: String? = nil,
-                    recommendedModel: String? = nil, dispatchLibDir: String? = nil, error: String? = nil) {
+                    npuArch: String? = nil, error: String? = nil) {
             self.available = available
             self.devices = devices
             self.npuName = npuName
-            self.recommendedModel = recommendedModel
-            self.dispatchLibDir = dispatchLibDir
+            self.npuArch = npuArch
             self.error = error
         }
     }
@@ -65,8 +62,8 @@ public enum IntelNPU {
     public static let modelInfo = WorkerInfo(
         model: "google/embeddinggemma-2",
         revision: ModelFiles.IntelNPU.revision,
-        runtime: "litert-lm-intel-npu-v1",
-        dtype: "litert-qat-int4+int8",
+        runtime: "openvino-intel-npu-v2",
+        dtype: "ov-int8+fp32",
         dim: Vectors.dimension,
         textOnly: false,
         loadSeconds: nil
@@ -191,7 +188,7 @@ public enum IntelNPU {
 
     /// Persistent compilation cache folder for OpenVINO NPU blobs.
     public static func cacheDirectory(in indexFolder: URL) -> URL {
-        indexFolder.appendingPathComponent("litert-npu-cache")
+        indexFolder.appendingPathComponent("openvino-npu-cache")
     }
 
     /// Probes the Intel NPU worker (`--probe`) to verify OpenVINO sees an NPU and LiteRT dispatch is loadable.

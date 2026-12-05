@@ -34,24 +34,34 @@ import Testing
         #expect(IntelNPU.detect(environment: ["DIGUP_INTEL_NPU": "1"])?.generation == .generic)
     }
 
-    @Test func selectsAndLocatesLiteRTModelFiles() throws {
-        #expect(ModelFiles.IntelNPU.file(for: .pantherLake, environment: [:]) == ModelFiles.IntelNPU.pantherLake)
-        #expect(ModelFiles.IntelNPU.file(for: .lunarLake, environment: [:]) == ModelFiles.IntelNPU.uncompiled)
-        #expect(ModelFiles.IntelNPU.file(for: .lunarLake, environment: ["DIGUP_NPU_MODEL": "ptl"]) == ModelFiles.IntelNPU.pantherLake)
-        #expect(ModelFiles.IntelNPU.pantherLake.url.absoluteString.contains("litert-community/embeddinggemma-2-740m-litert-lm"))
+    @Test func selectsAndLocatesOpenVINOModelFiles() throws {
+        #expect(ModelFiles.IntelNPU.all.count == 12)
+        #expect(ModelFiles.IntelNPU.textFiles.count == 7)
+        #expect(ModelFiles.IntelNPU.visionFiles.count == 3)
+        #expect(ModelFiles.IntelNPU.audioFiles.count == 2)
+        for file in ModelFiles.IntelNPU.all {
+            #expect(file.sha256.count == 64)
+            #expect(file.name.hasPrefix("intel-npu/"))
+            #expect(file.url.absoluteString.hasPrefix("https://huggingface.co/arankays/embeddinggemma-2-"))
+        }
 
         let modelsDir = folder.appendingPathComponent("models")
         try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], preferred: .pantherLake, environment: [:]) == nil)
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], environment: [:]) == nil)
 
-        let uncompiled = modelsDir.appendingPathComponent(ModelFiles.IntelNPU.uncompiled.name)
-        try Data("stub".utf8).write(to: uncompiled)
-        // Falls back to the available bundle when the preferred one isn't present.
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], preferred: .pantherLake, environment: [:])?.path == uncompiled.path)
+        let npuDir = modelsDir.appendingPathComponent(ModelFiles.IntelNPU.folderName)
+        try FileManager.default.createDirectory(at: npuDir, withIntermediateDirectories: true)
+        for file in ModelFiles.IntelNPU.textFiles {
+            try Data("stub".utf8).write(to: modelsDir.appendingPathComponent(file.name))
+        }
+        // Text-only locate succeeds once text files exist, while full locate waits for vision+audio.
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: true, environment: [:])?.path == npuDir.path)
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: false, environment: [:]) == nil)
 
-        let ptl = modelsDir.appendingPathComponent(ModelFiles.IntelNPU.pantherLake.name)
-        try Data("stub-ptl".utf8).write(to: ptl)
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], preferred: .pantherLake, environment: [:])?.path == ptl.path)
+        for file in ModelFiles.IntelNPU.visionFiles + ModelFiles.IntelNPU.audioFiles {
+            try Data("stub".utf8).write(to: modelsDir.appendingPathComponent(file.name))
+        }
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: false, environment: [:])?.path == npuDir.path)
     }
 
     @Test func buildsIntelNPUWorkerConfig() throws {
@@ -71,32 +81,34 @@ import Testing
         #endif
         let script = workerDir.appendingPathComponent("digup_npu_worker.py")
         try Data("print('ok')\n".utf8).write(to: script)
-        let model = folder.appendingPathComponent("model.litertlm")
+        let model = folder.appendingPathComponent("intel-npu")
         let cache = folder.appendingPathComponent("cache")
 
-        let config = try WorkerConfig.intelNPU(workerDir, model: model, cacheDir: cache, dispatchLibDir: "/tmp/dispatch")
+        let config = try WorkerConfig.intelNPU(workerDir, model: model, cacheDir: cache)
         #expect(config.executable.path == python.path)
-        #expect(config.arguments == ["-I", script.path, "--model", model.path, "--cache-dir", cache.path,
-                                     "--dispatch-lib-dir", "/tmp/dispatch"])
+        #expect(config.arguments == ["-I", script.path, "--model", model.path, "--cache-dir", cache.path])
         #expect(IntelNPU.workerDirectory(environment: ["DIGUP_NPU_WORKER_DIR": workerDir.path])?.path == workerDir.path)
     }
 
-    @Test func measuredCostsPersistsNPUDevice() {
+    @Test func measuredCostsPersistsNPUDeviceAndRuntime() {
         var speed = MeasuredCosts.Speed(embedding: 1, ocr: 1, kinds: ["image": 0.4], device: "npu")
         speed.checks = 1
+        speed.npuChecked = true
+        speed.npuRuntime = IntelNPU.modelInfo.runtime
         MeasuredCosts.setSpeed(speed, in: folder, forgetTallies: true)
         let loaded = MeasuredCosts.load(from: folder)
         #expect(loaded.speed?.device == "npu")
+        #expect(loaded.speed?.npuRuntime == IntelNPU.modelInfo.runtime)
         #expect(loaded.speed?.kinds?["image"] == 0.4)
     }
 
-    @Test func bootstrapMetadataAndExistingWorkerFastPath() throws {
+    @Test func bootstrapMetadataAndStampUpgradeCheck() throws {
         #expect(IntelNPUBootstrap.UV.windowsX64.sha256.count == 64)
         #expect(IntelNPUBootstrap.UV.linuxX64.sha256.count == 64)
         #expect(IntelNPUBootstrap.UV.windowsX64.url.absoluteString.contains("astral-sh/uv"))
         #expect(IntelNPUBootstrap.UV.linuxX64.url.absoluteString.contains("astral-sh/uv"))
 
-        // An already-bootstrapped worker directory returns immediately without hitting the network.
+        // An already-bootstrapped worker directory with matching runtimeStamp returns immediately.
         let target = folder.appendingPathComponent("bootstrapped-worker")
         #if os(Windows)
         let binDir = target.appendingPathComponent(".venv/Scripts")
@@ -122,5 +134,14 @@ import Testing
         )
         #expect(resolved.path == target.path)
         #expect(stages.isEmpty)
+
+        // An outdated v1 stamp in `target` must NOT short-circuit; with auto-bootstrap disabled it throws.
+        try Data("litert-npu-runtime-v1\n".utf8).write(to: target.appendingPathComponent(".ready"))
+        #expect(throws: IntelNPUBootstrap.BootstrapError.self) {
+            _ = try IntelNPUBootstrap.ensureReady(
+                target: target,
+                environment: ["DIGUP_NPU_WORKER_DIR": target.path, "DIGUP_NPU_NO_BOOTSTRAP": "1"]
+            )
+        }
     }
 }

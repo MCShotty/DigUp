@@ -12,7 +12,7 @@ import Foundation
 ///   4. Syncs `digup_npu_worker.py` from the bundled `helper/npu-worker` folder and writes `.ready`.
 public enum IntelNPUBootstrap {
     /// Bump when the required Python packages or layout change so existing installs refresh automatically.
-    public static let runtimeStamp = "litert-npu-runtime-v1"
+    public static let runtimeStamp = "openvino-npu-runtime-v2"
 
     /// Pinned Astral `uv` standalone release archives (verified by SHA-256 before extraction).
     public enum UV {
@@ -46,18 +46,12 @@ public enum IntelNPUBootstrap {
 
     /// Python packages installed into the isolated Intel NPU worker environment.
     public static var packages: [String] {
-        var list = [
-            "litert-lm-api>=0.20.1",
-            "openvino>=2026.5.0",
+        [
+            "openvino>=2026.4.0",
+            "tokenizers>=0.20",
             "numpy>=2.0",
             "pillow>=10.0",
-            "huggingface-hub>=0.25",
         ]
-        #if os(Linux)
-        // Ships `ai_edge_litert/vendors/intel_openvino/dispatch/libLiteRtDispatch_IntelOpenvino.so`.
-        list.append("ai-edge-litert>=2.4.1")
-        #endif
-        return list
     }
 
     public struct BootstrapError: Error, CustomStringConvertible {
@@ -72,13 +66,22 @@ public enum IntelNPUBootstrap {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         onStage: (String) -> Void = { _ in }
     ) throws -> URL {
-        // If a pre-bundled or user-configured worker already has both script and Python, use it directly.
+        // If a pre-bundled or user-configured external worker directory already has both script and Python, use it
+        // directly. Managed installs under `target` fall through to validate `runtimeStamp` so upgrades refresh packages.
         if let existing = IntelNPU.workerDirectory(environment: environment),
+           existing.standardizedFileURL.path != target.standardizedFileURL.path,
            IntelNPU.pythonExecutable(in: existing, environment: environment) != nil {
-            if existing.standardizedFileURL == target.standardizedFileURL {
-                try syncWorkerScript(into: target, environment: environment)
-            }
             return existing
+        }
+
+        let fm = FileManager.default
+        let stampFile = target.appendingPathComponent(".ready")
+        if let existingStamp = try? String(contentsOf: stampFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           existingStamp == runtimeStamp,
+           IntelNPU.pythonExecutable(in: target, environment: environment) != nil {
+            try syncWorkerScript(into: target, environment: environment)
+            return target
         }
 
         if environment["DIGUP_NPU_NO_BOOTSTRAP"] == "1" {
@@ -89,17 +92,8 @@ public enum IntelNPUBootstrap {
             throw BootstrapError("Intel NPU auto-setup is supported on Windows x64 and Linux x64 only")
         }
 
-        let fm = FileManager.default
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
         try syncWorkerScript(into: target, environment: environment)
-
-        let stampFile = target.appendingPathComponent(".ready")
-        if let existingStamp = try? String(contentsOf: stampFile, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           existingStamp == runtimeStamp,
-           IntelNPU.pythonExecutable(in: target, environment: environment) != nil {
-            return target
-        }
 
         let uv = try ensureUV(in: target, archive: uvArchive, environment: environment, onStage: onStage)
 
@@ -142,7 +136,7 @@ public enum IntelNPUBootstrap {
         }
         let fm = FileManager.default
         let destScript = target.appendingPathComponent("digup_npu_worker.py")
-        if sourceScript.standardizedFileURL != destScript.standardizedFileURL {
+        if sourceScript.standardizedFileURL.path != destScript.standardizedFileURL.path {
             let sourceData = try Data(contentsOf: sourceScript)
             let destData = try? Data(contentsOf: destScript)
             if sourceData != destData {
