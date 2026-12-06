@@ -19,6 +19,17 @@ enum FFmpeg {
         return FileSystem.executable(name)
     }
 
+    private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var activeProcesses: [Process] = []
+
+    /// Terminates any in-flight ffmpeg/ffprobe child process (e.g. when Watchdog stops a runaway video).
+    static func terminateActive() {
+        let running = activeLock.withLock { activeProcesses }
+        for process in running where process.isRunning {
+            process.terminate()
+        }
+    }
+
     /// Runs a tool and hands its standard output to `read` as it comes (a long decode never sits in memory whole).
     /// Throws when the tool is missing or fails.
     static func run(_ tool: String?, _ arguments: [String], read: (Data) throws -> Void) throws {
@@ -31,6 +42,10 @@ enum FFmpeg {
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         try process.run()
+        activeLock.withLock { activeProcesses.append(process) }
+        defer {
+            activeLock.withLock { activeProcesses.removeAll { $0 === process } }
+        }
         let reader = output.fileHandleForReading
         while true {
             let data = reader.readData(ofLength: 1 << 16)

@@ -144,4 +144,47 @@ import Testing
             )
         }
     }
+
+    @Test func benchmarkRoundTripsAndCacheInspectionCountsBlobs() throws {
+        var speed = MeasuredCosts.Speed(embedding: 1, ocr: 1, kinds: ["docChunk": 1.1], device: "npu")
+        speed.benchmark = MeasuredCosts.Benchmark(
+            measuredAt: 1_750_000_000,
+            npu: .init(text: 0.031, picture: 0.732, frame: 0.399, screen: 1.577, sound: 0.267, load: 2.1),
+            gpu: .init(text: 0.080, picture: 0.285, frame: 0.155, screen: 0.613, sound: 0.475, load: 4.1),
+            cpu: .init(text: 0.560, picture: 2.450, frame: 1.334, screen: 5.278, sound: 4.024, load: 4.5),
+            npuAgreement: 0.992,
+            gpuAgreement: 0.9997
+        )
+        MeasuredCosts.setSpeed(speed, in: folder, forgetTallies: true)
+        let loaded = MeasuredCosts.load(from: folder)
+        #expect(loaded.speed?.benchmark?.npu?.text == 0.031)
+        #expect(loaded.speed?.benchmark?.cpu?.sound == 4.024)
+        #expect(loaded.speed?.benchmark?.npuAgreement == 0.992)
+
+        let cacheDir = IntelNPU.cacheDirectory(in: folder)
+        let rev = String(ModelFiles.IntelNPU.revision.prefix(12))
+        let q32Dir = cacheDir.appendingPathComponent("\(rev)-NPU-text_q32")
+        let visDir = cacheDir.appendingPathComponent("\(rev)-NPU-vision_140")
+        try FileManager.default.createDirectory(at: q32Dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: visDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 1024).write(to: q32Dir.appendingPathComponent("graph.blob"))
+        try Data(repeating: 0xBB, count: 2048).write(to: visDir.appendingPathComponent("graph.blob"))
+
+        let cached = IntelNPU.cachedStages(in: folder)
+        #expect(cached.stages == ["text_q32", "vision_140"])
+        #expect(cached.bytes == 3072)
+    }
+
+    @Test func indexStoreReportsFailedFilesWithDetails() throws {
+        let store = try IndexStore(directory: folder)
+        let id = try store.insert(Candidate(
+            path: "/tmp/broken.jpg", kind: .image, size: 123, mtime: 1000, inode: 1, device: 1
+        ))
+        try store.finish(id, state: "failed", detail: "corrupt jpeg header")
+        let failed = try store.failedFiles(limit: 5)
+        #expect(failed.count == 1)
+        #expect(failed[0].path == "/tmp/broken.jpg")
+        #expect(failed[0].kind == .image)
+        #expect(failed[0].detail == "corrupt jpeg header")
+    }
 }

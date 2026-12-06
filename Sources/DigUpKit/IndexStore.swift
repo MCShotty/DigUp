@@ -249,6 +249,20 @@ public final class IndexStore {
         return out
     }
 
+    /// Files that failed to index, most recently touched first, with their recorded error detail.
+    public func failedFiles(limit: Int = 20) throws -> [(path: String, kind: FileKind, detail: String?)] {
+        var out: [(path: String, kind: FileKind, detail: String?)] = []
+        try db.query("""
+            SELECT path, kind, detail FROM files WHERE state = 'failed'
+            ORDER BY COALESCE(indexed_at, mtime) DESC LIMIT ?
+            """, [.int(Int64(max(1, limit)))]) { row in
+            let path = row.text(0) ?? ""
+            let kind = FileKind(rawValue: row.text(1) ?? "") ?? .doc
+            out.append((path: path, kind: kind, detail: row.text(2)))
+        }
+        return out
+    }
+
     /// Adds a file (pending) and returns its id.
     @discardableResult
     public func insert(_ file: Candidate) throws -> Int64 {

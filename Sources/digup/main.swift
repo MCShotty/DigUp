@@ -17,6 +17,9 @@ let usage = """
       digup search <words>... [--kind K,K] [-n 10] [--json]
                                               "code: <words>" searches the code index
       digup status                            what's in the index
+      digup doctor [--json] [--models DIR] [--logs DIR]
+                                              one-shot diagnostics and performance report (NPU probe, models, cache,
+                                              failed files, benchmarks, measured speeds, and recent logs)
       digup speed [--model [--if-needed] [--when-quiet S] [--tries N]] [--json]
                                               this machine's speed next to the M4 Pro behind the estimates, and
                                               what indexing has measured here (costs.json in the index folder);
@@ -51,7 +54,7 @@ let usage = """
 
     The model: EmbeddingGemma 2 on llama.cpp, from $DIGUP_MODELS (only there, when set), else
     ~/Library/Application Support/DigUp/Models or the Hugging Face cache. On Windows and Linux with an Intel NPU
-    and the LiteRT-LM + OpenVINO worker (`scripts/setup-intel-npu.sh`), `digup speed --model` benchmarks the NPU
+    and the native OpenVINO worker (`scripts/setup-intel-npu.sh`), `digup speed --model` benchmarks the NPU
     against the GPU and processor (or force it with DIGUP_DEVICE=npu|gpu|cpu). DIGUP_WORKER_DIR=worker uses the
     mlx-vlm reference worker instead (evals).
     """
@@ -66,9 +69,10 @@ struct Arguments {
     var values: [String: String] = [:]
     var lists: [String: [String]] = [:]
     var flags: Set<String> = []
-    static let valued: Set<String> = ["--index", "--limit", "--kind", "-n", "--zgate", "--word-weight", "--new-limit",
-                                      "--linger", "--shot-tokens", "--code-stretch", "--encoder-idle", "--to",
-                                      "--memory-limit", "--time-limit", "--tries", "--when-quiet"]
+    static let valued: Set<String> = ["--index", "--models", "--logs", "--limit", "--kind", "-n", "--zgate",
+                                      "--word-weight", "--new-limit", "--linger", "--shot-tokens", "--code-stretch",
+                                      "--encoder-idle", "--to", "--memory-limit", "--time-limit", "--tries",
+                                      "--when-quiet"]
     static let repeated: Set<String> = ["--exclude", "--exclude-ext", "--code-root", "--code-exclude"]
 
     init(_ raw: ArraySlice<String>) throws {
@@ -603,14 +607,27 @@ func modelSpeed(_ args: Arguments) throws {
         ["seconds": run.times.fields, "load": load, "tries": run.tries, "steady": run.steady, "others": run.others]
     }
 
+    func deviceBenchmark(_ run: ModelSpeed.Measurement, load: Double) -> MeasuredCosts.DeviceBenchmark {
+        MeasuredCosts.DeviceBenchmark(
+            text: run.times.text,
+            picture: run.times.picture,
+            frame: run.times.frame,
+            screen: run.times.screen,
+            sound: run.times.sound,
+            load: load
+        )
+    }
+
     var kept: ModelSpeed.Measurement
     var runnersUp: [ModelSpeed.Measurement] = []
     var load: Double
     var compared: [String: Any] = [:]
+    var benchmark = MeasuredCosts.Benchmark(measuredAt: Date().timeIntervalSince1970)
 
     if compares {
         let cpu = try measureInSubprocess(device: "cpu", folder: folder, tries: tries)
         compared["cpu"] = fields(cpu.measured, load: cpu.load)
+        benchmark.cpu = deviceBenchmark(cpu.measured, load: cpu.load)
         var bestDevice = "cpu"
         kept = cpu.measured
         load = cpu.load
@@ -624,6 +641,8 @@ func modelSpeed(_ args: Arguments) throws {
             let agreement = ModelSpeed.agreement(gpuMeasured.vectors, cpu.measured.vectors)
             compared["gpu"] = fields(gpuMeasured, load: gpuLoad)
             compared["agreement"] = agreement
+            benchmark.gpu = deviceBenchmark(gpuMeasured, load: gpuLoad)
+            benchmark.gpuAgreement = agreement
             if agreement >= 0.999 && gpuMeasured.total <= kept.total {
                 runnersUp.append(kept)
                 bestDevice = "gpu"
@@ -643,6 +662,8 @@ func modelSpeed(_ args: Arguments) throws {
                 let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.95
                 compared["npu"] = fields(npu.measured, load: npu.load)
                 compared["npu_agreement"] = npuAgreement
+                benchmark.npu = deviceBenchmark(npu.measured, load: npu.load)
+                benchmark.npuAgreement = npuAgreement
                 speed.npuChecked = true
                 speed.npuRuntime = IntelNPU.modelInfo.runtime
                 // Prefer the dedicated Intel NPU when it beats CPU and is competitive with (within 1.5x of) an iGPU,
@@ -673,7 +694,18 @@ func modelSpeed(_ args: Arguments) throws {
             if forced == "npu" {
                 speed.npuChecked = true
                 speed.npuRuntime = IntelNPU.modelInfo.runtime
+                benchmark.npu = deviceBenchmark(kept, load: load)
+            } else if forced == "gpu" {
+                benchmark.gpu = deviceBenchmark(kept, load: load)
+            } else {
+                benchmark.cpu = deviceBenchmark(kept, load: load)
             }
+        } else if useIntelNPU {
+            benchmark.npu = deviceBenchmark(kept, load: load)
+        } else if LlamaEmbedder.cpuOnly {
+            benchmark.cpu = deviceBenchmark(kept, load: load)
+        } else {
+            benchmark.gpu = deviceBenchmark(kept, load: load)
         }
     }
 
@@ -684,6 +716,7 @@ func modelSpeed(_ args: Arguments) throws {
     speed.kinds = ModelSpeed.factors(kept.times)
     speed.checks = checks + 1
     speed.doubtful = !kept.steady || close ? true : nil
+    speed.benchmark = benchmark
     // What indexing measured on the other device doesn't hold on this one.
     MeasuredCosts.setSpeed(speed, in: folder, forgetTallies: saved.speed?.device.map { $0 != speed.device } ?? false)
     let total = Date().timeIntervalSince(started)
@@ -838,7 +871,7 @@ do {
     #if !os(macOS)
     // Queries are a few words: the processor encodes one in hundredths of a second, and starts sooner than a GPU (an RTX
     // 4050 laptop: a search from scratch 1.8 s on its i7, 3.0 s on the GPU under Vulkan). Indexing keeps the GPU.
-    // When running on an Intel NPU (LiteRT-LM), queries stay on the NPU so vectors live in the same space (~13 ms).
+    // When running on an Intel NPU (OpenVINO), queries stay on the NPU so vectors live in the same space (~30 ms).
     if command == "search-service", !useIntelNPU {
         LlamaEmbedder.cpuOnly = true
     }
@@ -848,6 +881,7 @@ do {
     case "index": try index(args)
     case "search": try search(args)
     case "status": try status(args)
+    case "doctor": try doctor(args)
     case "speed": try speed(args)
     case "eval": try evaluate(args)
     case "index-service":

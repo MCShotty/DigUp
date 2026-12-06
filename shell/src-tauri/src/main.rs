@@ -12,6 +12,7 @@ mod helper;
 mod hotkey;
 mod hours;
 mod launch;
+mod metrics;
 mod moments;
 mod options;
 mod settings;
@@ -70,6 +71,8 @@ struct Shell {
     model_state: Mutex<Value>,
     /// What indexing is doing, from the index helper's events (status.rs).
     status: Mutex<Status>,
+    /// Live search/indexing performance telemetry and recent errors (metrics.rs).
+    metrics: Mutex<metrics::Metrics>,
     watcher: Mutex<Option<FolderWatcher>>,
     /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
     code_watcher: Mutex<Option<FolderWatcher>>,
@@ -265,10 +268,11 @@ fn folder_arguments(settings: &Settings, code_folders: &[String]) -> Vec<String>
 /// The panel's and the window's questions for `search-service` (merged with instant Windows Apps & Settings on Windows).
 #[tauri::command]
 async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
-    let op = request.get("op").and_then(Value::as_str).unwrap_or_default();
-    if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op) {
+    let op = request.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op.as_str()) {
         return Err(format!("not a question the panel asks: {op}"));
     }
+    let started = Instant::now();
     if op == "search" && request.get("code").and_then(Value::as_bool) != Some(true) {
         let query = request.get("q").and_then(Value::as_str).unwrap_or_default().to_string();
         let kinds: Option<Vec<String>> = request
@@ -298,16 +302,31 @@ async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, Stri
                 sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
             });
             let count = local_hits.len();
-            return Ok(json!({ "hits": local_hits, "strong": count, "meaning": true }));
+            let reply = json!({ "hits": local_hits, "strong": count, "meaning": true });
+            if !query.is_empty() {
+                shell.metrics.lock().unwrap().record_search(&reply, started.elapsed().as_millis() as u64);
+            }
+            return Ok(reply);
         }
 
         let file_reply = shell.search.ask(request).await;
+        if let Ok(ref reply) = file_reply {
+            if !query.is_empty() {
+                shell.metrics.lock().unwrap().record_search(reply, started.elapsed().as_millis() as u64);
+            }
+        }
         if local_hits.is_empty() {
             return file_reply;
         }
         return Ok(merge_local_hits(file_reply, local_hits));
     }
-    shell.search.ask(request).await
+    let reply = shell.search.ask(request).await;
+    if op == "search" {
+        if let Ok(ref value) = reply {
+            shell.metrics.lock().unwrap().record_search(value, started.elapsed().as_millis() as u64);
+        }
+    }
+    reply
 }
 
 fn merge_local_hits(file_reply: Result<Value, String>, mut local_hits: Vec<Value>) -> Value {
@@ -736,7 +755,8 @@ fn main() {
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
-            set_copilot_key, set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses
+            set_copilot_key, set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses,
+            diagnostics_snapshot, copy_diagnostics, open_logs_folder, rerun_speed_check
         ])
         .build(tauri::generate_context!())
         .expect("DigUp couldn't start");
@@ -838,6 +858,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         watcher: Mutex::new(None),
         code_watcher: Mutex::new(None),
         status: Mutex::new(Status::default()),
+        metrics: Mutex::new(metrics::Metrics::default()),
         status_item: Mutex::new(None),
         index_item: Mutex::new(None),
         pause_item: Mutex::new(None),
@@ -1366,7 +1387,7 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
     })
 }
 
-/// Where the model and the index are, and how big the index is on disk (its database and write-ahead log).
+/// Where the model and the index are, and how big the index and models are on disk.
 fn storage(shell: &Shell) -> Value {
     let index = shell.options.index_folder();
     let size = |name: &str| -> u64 {
@@ -1382,12 +1403,109 @@ fn storage(shell: &Shell) -> Value {
             data.map(|data| data.join("digup").join("Models"))
         }
     });
+    let models_bytes = models.as_deref().map(dir_size).unwrap_or(0);
     json!({
         "index": index.as_ref().map(|folder| folder.display().to_string()),
         "indexBytes": size("index.sqlite"),
         "codeBytes": size("code.sqlite"),
         "models": models.map(|folder| folder.display().to_string()),
+        "modelsBytes": models_bytes,
+        "logs": shell.logs.display().to_string(),
     })
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size(&entry.path()));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Runs `digup doctor --json` off the UI thread and merges live shell metrics, status, and settings.
+fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>) -> Value {
+    let mut command = std::process::Command::new(&shell.options.helper);
+    command.arg("doctor").arg("--json");
+    command.args(shell.index_arguments());
+    if let Some(models) = &shell.options.models {
+        command.args(["--models", &models.display().to_string()]);
+    }
+    command.args(["--logs", &shell.logs.display().to_string()]);
+    command.envs(shell.helper_env());
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let doctor = match command.spawn().and_then(|child| {
+        helper::adopt(&child);
+        child.wait_with_output()
+    }) {
+        Ok(output) => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .last()
+            .unwrap_or_else(|| json!({"error": format!("digup doctor exited {}", output.status)})),
+        Err(error) => json!({"error": error.to_string()}),
+    };
+    let settings = shell.settings.lock().unwrap().clone();
+    let device_pref = settings.effective_device().unwrap_or("auto");
+    let metrics_snap = shell.metrics.lock().unwrap().snapshot();
+    json!({
+        "version": app.package_info().version.to_string(),
+        "activeDevice": active_device(shell),
+        "devicePreference": device_pref,
+        "hasIntelNpu": has_intel_npu(),
+        "status": shell.snapshot(),
+        "storage": storage(shell),
+        "metrics": metrics_snap,
+        "doctor": doctor,
+    })
+}
+
+#[tauri::command]
+async fn diagnostics_snapshot(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+    let shell = shell.inner().clone();
+    tokio::task::spawn_blocking(move || build_diagnostics(&app, &shell))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn copy_diagnostics(window: tauri::WebviewWindow, app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<String, String> {
+    let shell = shell.inner().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let snap = build_diagnostics(&app, &shell);
+        metrics::format_markdown_report(&snap)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    clipboard::copy_text(&window, &report)?;
+    Ok(report)
+}
+
+#[tauri::command]
+fn open_logs_folder(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(&shell.logs);
+    open_path(app, shell.logs.display().to_string(), None, None)
+}
+
+#[tauri::command]
+fn rerun_speed_check(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    if shell.measuring.load(Ordering::SeqCst) {
+        return Err("A benchmark is already running.".into());
+    }
+    shell.search.stop();
+    shell.index.stop();
+    later(&app, |app| run_speed_check(app, false, true));
+    Ok(())
 }
 
 /// Settings → General, recording a new shortcut: the current one is let go meanwhile (`held`), so that pressing it
@@ -2078,6 +2196,7 @@ fn search_event(app: &AppHandle, event: Value) {
     if cfg!(debug_assertions) {
         println!("search: {event}");
     }
+    app.state::<Arc<Shell>>().metrics.lock().unwrap().record_search_event(&event);
     if event["event"] == "ready" {
         if let Some(index) = event["index"].as_str() {
             let _ = app.asset_protocol_scope().allow_directory(Path::new(index).join("previews"), false);
@@ -2090,7 +2209,11 @@ fn index_event(app: &AppHandle, event: Value) {
     if cfg!(debug_assertions) {
         println!("index: {event}");
     }
-    app.state::<Arc<Shell>>().status.lock().unwrap().apply(&event);
+    {
+        let shell = app.state::<Arc<Shell>>();
+        shell.status.lock().unwrap().apply(&event);
+        shell.metrics.lock().unwrap().record_index_event(&event);
+    }
     match event["event"].as_str().unwrap_or_default() {
         "file" | "rest" => reload(app, false),
         "idle" => {
@@ -2139,6 +2262,7 @@ fn model_event(app: &AppHandle, event: Value) {
         println!("model: {event}");
     }
     let shell = app.state::<Arc<Shell>>().inner().clone();
+    shell.metrics.lock().unwrap().record_model_event(&event);
     let before = shell.model_state.lock().unwrap().clone();
     let state = match event["event"].as_str().unwrap_or_default() {
         "progress" => {
@@ -2180,9 +2304,13 @@ fn model_event(app: &AppHandle, event: Value) {
 /// Once the model is in: this computer's speed with the model (`digup speed --model --if-needed`: once, kept beside
 /// the index; estimates on Linux and Windows go by it until indexing has measured enough itself), then indexing.
 fn measure_then_index(app: &AppHandle, wait_quiet: bool) {
+    run_speed_check(app, wait_quiet, false);
+}
+
+fn run_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     // A Mac times itself without the model (Metal, and Vision for the OCR that indexing runs there).
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && !force {
         return run_index(app);
     }
     if shell.measuring.swap(true, Ordering::SeqCst) {
@@ -2199,10 +2327,15 @@ fn measure_then_index(app: &AppHandle, wait_quiet: bool) {
             std::thread::sleep(Duration::from_millis(250));
         }
         // At startup / first download, wait (a minute at most) for virus scanners and login noise to settle.
-        // When the user explicitly switches compute device in Settings, measure immediately instead of stalling 60 s.
+        // When the user explicitly switches compute device or clicks Re-run Benchmark, measure immediately.
         let quiet_seconds = if wait_quiet { "60" } else { "0" };
         let mut command = std::process::Command::new(&shell.options.helper);
-        command.args(["speed", "--model", "--if-needed", "--when-quiet", quiet_seconds, "--json"]).args(shell.index_arguments());
+        let mut args = vec!["speed", "--model"];
+        if !force {
+            args.push("--if-needed");
+        }
+        args.extend(["--when-quiet", quiet_seconds, "--json"]);
+        command.args(args).args(shell.index_arguments());
         command.envs(shell.helper_env());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
         let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();

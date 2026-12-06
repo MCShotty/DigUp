@@ -12,6 +12,7 @@
     <button role="tab" data-tab="folders">Folders</button>
     <button role="tab" data-tab="code">Code</button>
     <button role="tab" data-tab="storage">Storage</button>
+    <button role="tab" data-tab="diagnostics">Diagnostics</button>
   </nav>
   <main class="settings">
     <section class="tab" id="general" role="tabpanel">
@@ -48,7 +49,7 @@
           <span class="name">Where the model runs</span>
           <select class="field" id="device-select">
             <option value="auto">Automatic (fastest measured)</option>
-            <option value="npu">Intel NPU (LiteRT-LM + OpenVINO)</option>
+            <option value="npu">Intel NPU (OpenVINO)</option>
             <option value="gpu">Graphics card (GPU)</option>
             <option value="cpu">Processor only (CPU)</option>
           </select>
@@ -102,6 +103,7 @@
           <div class="status-line" id="status-line"></div>
           <div class="bar" id="status-bar" hidden><div class="fill" id="status-fill"></div></div>
           <div class="status-detail" id="status-detail"></div>
+          <div class="status-error" id="status-error" hidden></div>
         </div>
         <button id="pause" hidden>Pause</button>
       </div>
@@ -164,7 +166,7 @@
     <section class="tab" id="storage" role="tabpanel" hidden>
       <h3>Model</h3>
       <div class="card facts">
-        <div class="fact"><span>EmbeddingGemma 2</span><span>Google · Apache 2.0 · 865 MB</span></div>
+        <div class="fact"><span>EmbeddingGemma 2</span><span id="model-summary">Google · Apache 2.0</span></div>
         <div class="fact"><span>Status</span><span id="model-status"></span></div>
         <div class="fact"><span>Location</span><button class="path-button" id="model-path"></button></div>
       </div>
@@ -178,6 +180,50 @@
         computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
         about your files.</p>
       <p class="note"><span id="version"></span> <button class="link inline" id="licenses" hidden>Licenses</button></p>
+    </section>
+
+    <section class="tab" id="diagnostics" role="tabpanel" hidden>
+      <div class="diag-actions">
+        <button id="diag-copy" class="primary">Copy Diagnostics</button>
+        <button id="diag-open-logs">Open Logs Folder</button>
+        <button id="diag-rerun-speed">Re-run Benchmark</button>
+        <button id="diag-refresh">Refresh</button>
+        <span class="diag-feedback" id="diag-feedback"></span>
+      </div>
+
+      <div class="card diag-banner" id="diag-error" hidden></div>
+
+      <h3>Live Status &amp; Throughput</h3>
+      <div class="card facts" id="diag-live"></div>
+
+      <h3>Search Latency</h3>
+      <div class="card facts" id="diag-search"></div>
+
+      <h3>Hardware Benchmark</h3>
+      <div class="card" id="diag-benchmark"></div>
+
+      <h3>Real-World Indexing Speed</h3>
+      <div class="card facts" id="diag-indexing-speed"></div>
+
+      <h3>Runtime &amp; Health</h3>
+      <div class="card facts" id="diag-health"></div>
+
+      <div id="diag-failed-section" hidden>
+        <h3>Failed Files</h3>
+        <div class="card list" id="diag-failed"></div>
+      </div>
+
+      <div class="diag-log-header">
+        <h3>Logs</h3>
+        <select class="field diag-log-select" id="diag-log-select">
+          <option value="worker.log">worker.log (NPU / embedder)</option>
+          <option value="index.log">index.log (indexer)</option>
+          <option value="speed.log">speed.log (benchmark)</option>
+          <option value="model.log">model.log (downloads)</option>
+          <option value="worker-query.log">worker-query.log (search encoder)</option>
+        </select>
+      </div>
+      <pre class="card diag-log" id="diag-log-tail">Loading…</pre>
     </section>
 
     <p class="note problem" id="problem" hidden></p>

@@ -40,6 +40,12 @@ pub struct Status {
     pub paused: bool,
     /// Outside the set hours (Settings → Folders): when they begin ("01:00").
     pub held_until: Option<String>,
+    /// Most recent fatal or sync error message reported by `index-service`.
+    pub last_error: Option<String>,
+    /// Basename of the file currently being read (e.g. a slow video or large PDF).
+    pub current_file: Option<String>,
+    /// Kind of the file currently being read ("video", "pdf", ...).
+    pub current_kind: Option<String>,
 }
 
 impl Status {
@@ -57,14 +63,30 @@ impl Status {
         }
         match event["event"].as_str().unwrap_or_default() {
             "scanning" if !matches!(self.activity, Activity::Failed(_)) => self.activity = Activity::Scanning,
-            "sync" if count("new") > 0 => self.activity = Activity::Indexing { done: 0, total: count("new") },
+            "reading" => {
+                if let Some(path) = event["path"].as_str() {
+                    let name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path);
+                    self.current_file = Some(name.to_string());
+                    self.current_kind = event["kind"].as_str().map(String::from);
+                }
+            }
+            "sync" if count("new") > 0 => {
+                self.last_error = None;
+                self.activity = Activity::Indexing { done: 0, total: count("new") };
+            }
             "sync" if event["left_out"].is_object() => {
                 self.left_out = event["left_out"].clone();
                 if matches!(self.activity, Activity::Scanning) { self.activity = Activity::Idle; }
             }
             // A sync after a failure, or after a scan: the helper works again, or has found nothing new.
-            "sync" if matches!(self.activity, Activity::Failed(_) | Activity::Scanning) => self.activity = Activity::Idle,
+            "sync" if matches!(self.activity, Activity::Failed(_) | Activity::Scanning) => {
+                self.last_error = None;
+                self.activity = Activity::Idle;
+            }
             "file" => {
+                self.current_file = None;
+                self.current_kind = None;
+                self.last_error = None;
                 self.activity = Activity::Indexing { done: count("done"), total: count("total") };
                 // The counts come with a sync; each file read since leaves "waiting".
                 self.pending = self.pending.saturating_sub(1);
@@ -73,9 +95,15 @@ impl Status {
                 }
             }
             "rest" => {
-                self.activity = Activity::Finishing { done: count("done"), total: count("total"), files: count("files") }
+                self.current_file = None;
+                self.current_kind = None;
+                self.activity = Activity::Finishing { done: count("done"), total: count("total"), files: count("files") };
             }
-            "idle" | "waiting" => self.activity = Activity::Idle,
+            "idle" | "waiting" => {
+                self.current_file = None;
+                self.current_kind = None;
+                self.activity = Activity::Idle;
+            }
             "missing" => {
                 let paths = |key: &str| -> Vec<String> {
                     event[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
@@ -83,9 +111,20 @@ impl Status {
                 self.missing = paths("folders");
                 self.unreadable = paths("unreadable");
             }
-            "error" if event["fatal"] == true => self.activity = Activity::Failed("Indexing stopped".into()),
+            "error" => {
+                self.current_file = None;
+                self.current_kind = None;
+                if let Some(msg) = event["message"].as_str() {
+                    self.last_error = Some(msg.to_string());
+                }
+                if event["fatal"] == true {
+                    self.activity = Activity::Failed("Indexing stopped".into());
+                }
+            }
             // The helper is gone: whatever it was doing is over.
             "exit" | "ended" => {
+                self.current_file = None;
+                self.current_kind = None;
                 if matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. }) {
                     self.activity = Activity::Idle;
                 }
@@ -211,6 +250,9 @@ impl Status {
             "measuring": self.measuring,
             "paused": self.paused,
             "heldUntil": self.held_until,
+            "lastError": self.last_error,
+            "currentFile": self.current_file,
+            "currentKind": self.current_kind,
             "leftOut": self.left_out,
             "badge": self.badge(model),
             "busy": self.busy(model),
@@ -297,8 +339,13 @@ mod tests {
         assert_eq!(status.line(true, &ready), "1,306 files indexed");
         assert_eq!(status.progress(&ready), None);
         assert_eq!(status.caveat(&ready), None);
+        status.apply(&json!({"event": "reading", "path": "C:\\Users\\demo\\Videos\\clip.mp4", "kind": "video"}));
+        assert_eq!(status.current_file.as_deref(), Some("clip.mp4"));
+        assert_eq!(status.current_kind.as_deref(), Some("video"));
         status.apply(&json!({"event": "error", "message": "worker died", "fatal": true}));
         assert_eq!(status.line(true, &ready), "⚠︎ Indexing stopped");
+        assert_eq!(status.last_error.as_deref(), Some("worker died"));
+        assert_eq!(status.current_file, None);
 
         let mut held = Status { held_until: Some("01:00".into()), ..Status::default() };
         held.apply(&json!({"event": "counts", "files": 70, "searchable": 66, "pending": 4, "unfinished": 0}));

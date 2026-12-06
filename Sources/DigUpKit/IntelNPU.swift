@@ -3,13 +3,12 @@ import Foundation
 import WinSDK
 #endif
 
-/// Intel NPU (Intel AI Boost) detection and LiteRT-LM + OpenVINO worker discovery on Windows and Linux.
+/// Intel NPU (Intel AI Boost) detection and native OpenVINO worker discovery on Windows and Linux.
 ///
-/// The Intel NPU runs EmbeddingGemma 2 through Google AI Edge's LiteRT-LM with Intel's OpenVINO backend
+/// The Intel NPU runs EmbeddingGemma 2 through native OpenVINO static-shape ONNX graphs
 /// (`worker/intel-npu/digup_npu_worker.py`), speaking DigUp's standard `EmbeddingWorker` JSON-lines protocol.
 public enum IntelNPU {
-    /// Intel NPU silicon generation, used to choose between the pre-compiled Panther Lake `.litertlm` bundle and
-    /// the uncompiled bundle that compiles on-device via OpenVINO.
+    /// Intel NPU silicon generation (Meteor Lake, Arrow Lake, Lunar Lake, Panther Lake, or newer).
     public enum Generation: String, Sendable, Equatable, Codable {
         case meteorLake
         case arrowLake
@@ -17,7 +16,7 @@ public enum IntelNPU {
         case pantherLake
         case generic
 
-        /// Whether this generation matches the pre-compiled Panther Lake `.litertlm` bundle.
+        /// Legacy compatibility flag kept for older callers.
         public var usesPrecompiledPTL: Bool { self == .pantherLake }
     }
 
@@ -38,6 +37,7 @@ public enum IntelNPU {
         public let devices: [String]
         public let npuName: String?
         public let npuArch: String?
+        public let openvinoVersion: String?
         public let error: String?
 
         enum CodingKeys: String, CodingKey {
@@ -45,15 +45,17 @@ public enum IntelNPU {
             case devices
             case npuName = "npu_name"
             case npuArch = "npu_arch"
+            case openvinoVersion = "openvino_version"
             case error
         }
 
         public init(available: Bool, devices: [String] = [], npuName: String? = nil,
-                    npuArch: String? = nil, error: String? = nil) {
+                    npuArch: String? = nil, openvinoVersion: String? = nil, error: String? = nil) {
             self.available = available
             self.devices = devices
             self.npuName = npuName
             self.npuArch = npuArch
+            self.openvinoVersion = openvinoVersion
             self.error = error
         }
     }
@@ -144,7 +146,7 @@ public enum IntelNPU {
         return nil
     }
 
-    /// Where the LiteRT-LM Intel NPU worker (`digup_npu_worker.py`) lives.
+    /// Where the OpenVINO Intel NPU worker (`digup_npu_worker.py`) lives.
     /// Prefers a directory that already has BOTH `digup_npu_worker.py` and an executable Python runtime, so an
     /// auto-bootstrapped runtime in `<appSupport>/npu-worker` is chosen ahead of a script-only `<exe>/npu-worker`.
     public static func workerDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
@@ -191,7 +193,46 @@ public enum IntelNPU {
         indexFolder.appendingPathComponent("openvino-npu-cache")
     }
 
-    /// Probes the Intel NPU worker (`--probe`) to verify OpenVINO sees an NPU and LiteRT dispatch is loadable.
+    /// All 8 static ONNX stages compiled by `digup_npu_worker.py`.
+    public static let expectedCacheStages: [String] = [
+        "text_q32", "text_d256",
+        "vision_70", "vision_140",
+        "image_text_70", "image_text_140",
+        "audio_10s", "audio_text_250",
+    ]
+
+    /// Inspects `openvino-npu-cache` inside `indexFolder` and returns which stages have compiled `.blob` files plus total size.
+    public static func cachedStages(in indexFolder: URL) -> (stages: [String], bytes: Int64) {
+        let root = cacheDirectory(in: indexFolder)
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: root.path) else {
+            return ([], 0)
+        }
+        let prefix = "\(ModelFiles.IntelNPU.revision.prefix(12))-"
+        var found = Set<String>()
+        var totalBytes: Int64 = 0
+        for entry in entries {
+            let dir = root.appendingPathComponent(entry)
+            guard let files = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+            var hasBlob = false
+            for file in files {
+                let fileURL = dir.appendingPathComponent(file)
+                if let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber {
+                    totalBytes += size.int64Value
+                    if size.int64Value > 0 && file.hasSuffix(".blob") { hasBlob = true }
+                }
+            }
+            if hasBlob, entry.hasPrefix(prefix) {
+                let tail = String(entry.dropFirst(prefix.count))
+                for stage in expectedCacheStages where tail.hasSuffix("-\(stage)") {
+                    found.insert(stage)
+                }
+            }
+        }
+        return (expectedCacheStages.filter { found.contains($0) }, totalBytes)
+    }
+
+    /// Probes the Intel NPU worker (`--probe`) to verify OpenVINO sees an Intel NPU.
     public static func probe(workerDir: URL? = nil,
                              environment: [String: String] = ProcessInfo.processInfo.environment) -> ProbeResult {
         guard let folder = workerDir ?? workerDirectory(environment: environment) else {

@@ -225,17 +225,19 @@ def resolve_model_dir(model_arg: str) -> Path:
     raise FileNotFoundError(f"model directory does not exist: {path}")
 
 
-def encode_fixed_text(tokenizer: Any, text: str, length: int) -> tuple[np.ndarray, np.ndarray]:
-    """Tokenize text to exact static `length`, truncating before post-processing so <bos>/<eos> survive."""
-    clean = sanitize_text(text)
-    enc = tokenizer.encode(clean, add_special_tokens=False)
+def _special_token_count(tokenizer: Any) -> int:
     post = getattr(tokenizer, "post_processor", None)
-    added = 2
     if post is not None and hasattr(post, "num_special_tokens_to_add"):
         try:
-            added = int(post.num_special_tokens_to_add(False))
+            return int(post.num_special_tokens_to_add(False))
         except Exception:
-            added = 2
+            return 2
+    return 2
+
+
+def _finalize_encoding(tokenizer: Any, enc: Any, length: int) -> tuple[np.ndarray, np.ndarray]:
+    """Truncate a raw encoding before post-processing and pad to exact static `length`."""
+    added = _special_token_count(tokenizer)
     if length <= added:
         raise ValueError(f"length {length} leaves no room past {added} special tokens")
     enc.truncate(length - added, stride=0, direction="right")
@@ -259,18 +261,18 @@ def encode_fixed_text(tokenizer: Any, text: str, length: int) -> tuple[np.ndarra
     )
 
 
+def encode_fixed_text(tokenizer: Any, text: str, length: int) -> tuple[np.ndarray, np.ndarray]:
+    """Tokenize text to exact static `length`, truncating before post-processing so <bos>/<eos> survive."""
+    clean = sanitize_text(text)
+    enc = tokenizer.encode(clean, add_special_tokens=False)
+    return _finalize_encoding(tokenizer, enc, length)
+
+
 def text_fits(tokenizer: Any, text: str, length: int) -> bool:
     """Return True if `text` plus special tokens fits within `length` without truncation."""
     clean = sanitize_text(text)
     enc = tokenizer.encode(clean, add_special_tokens=False)
-    post = getattr(tokenizer, "post_processor", None)
-    added = 2
-    if post is not None and hasattr(post, "num_special_tokens_to_add"):
-        try:
-            added = int(post.num_special_tokens_to_add(False))
-        except Exception:
-            added = 2
-    return len(enc.ids) + added <= length
+    return len(enc.ids) + _special_token_count(tokenizer) <= length
 
 
 def build_media_prompt(
@@ -597,15 +599,17 @@ class OpenVINONPUEmbedder:
 
     def embed_texts(self, texts: list[str]) -> list[np.ndarray]:
         vectors: list[np.ndarray] = []
+        added = _special_token_count(self.tokenizer)
         for text in texts:
             clean = sanitize_text(text)
-            if text_fits(self.tokenizer, clean, QUERY_LEN):
+            enc = self.tokenizer.encode(clean, add_special_tokens=False)
+            if len(enc.ids) + added <= QUERY_LEN:
                 compiled, req = self._load_stage("text_q32", "model_text_q32.onnx", allow_cpu_fallback=False)
                 length = QUERY_LEN
             else:
                 compiled, req = self._load_stage("text_d256", "model_text_d256.onnx", allow_cpu_fallback=False)
                 length = DOC_LEN
-            ids, mask = encode_fixed_text(self.tokenizer, clean, length)
+            ids, mask = _finalize_encoding(self.tokenizer, enc, length)
             req.infer({"input_ids": ids, "attention_mask": mask})
             vectors.append(self._extract_sentence_embedding(compiled, req))
         return vectors

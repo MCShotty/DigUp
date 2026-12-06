@@ -141,11 +141,12 @@ public final class Indexer {
     /// first.
     @discardableResult
     public func run(limit: Int? = nil, only ids: Set<Int64>? = nil, shouldStop: () -> Bool = { false },
+                    onStart: (FileRecord) -> Void = { _ in },
                     onEvent: (Event) -> Void = { _ in }) throws -> [String: Int] {
         let queue = try store.pending(limit: limit, only: ids)
         var states: [String: Int] = [:]
         var done = 0
-        try process(Self.batches(queue).map { Job(files: $0) }, shouldStop: shouldStop) { _, job, results, seconds in
+        try process(Self.batches(queue).map { Job(files: $0) }, shouldStop: shouldStop, onStart: onStart) { _, job, results, seconds in
             for (offset, file) in job.files.enumerated() {
                 let (state, note) = results[offset]
                 states[state, default: 0] += 1
@@ -175,7 +176,9 @@ public final class Indexer {
     /// first) loses nothing, and the next pass goes on from there. It runs once nothing is pending: a book's last
     /// pages matter less than everything else's first ones, and they take a while (0.04–0.2 s a page, 2026-10-09).
     @discardableResult
-    public func finishLongFiles(shouldStop: () -> Bool = { false }, onStep: (Step) -> Void = { _ in }) throws
+    public func finishLongFiles(shouldStop: () -> Bool = { false },
+                                onStart: (FileRecord) -> Void = { _ in },
+                                onStep: (Step) -> Void = { _ in }) throws
         -> [String: Int] {
         var jobs: [Job] = []
         for file in try store.unfinished() {
@@ -196,7 +199,7 @@ public final class Indexer {
         var files = Set(jobs.map { $0.files[0].id }).count
         var states: [String: Int] = [:]
         var finished = Set<Int64>()
-        try process(jobs, shouldStop: shouldStop) { index, job, results, seconds in
+        try process(jobs, shouldStop: shouldStop, onStart: onStart) { index, job, results, seconds in
             let file = job.files[0]
             let (state, note) = results[0]
             if state != "partial", finished.insert(file.id).inserted {
@@ -219,6 +222,7 @@ public final class Indexer {
     /// (images scaled, screenshots OCR'd, PDF pages rendered, audio and video decoded). OCR alone is ~0.24 s per Retina
     /// screenshot, about as long as embedding it.
     private func process(_ jobs: [Job], shouldStop: () -> Bool,
+                         onStart: (FileRecord) -> Void = { _ in },
                          committed: (Int, Job, [(String, String?)], Double) -> Void,
                          skip: (Job) -> Bool = { _ in false }) throws {
         var ahead: PendingBatch?
@@ -233,6 +237,7 @@ public final class Indexer {
         for (index, job) in jobs.enumerated() {
             guard !shouldStop() else { break }
             let started = Date()
+            if let first = job.files.first { onStart(first) }
             let prepared = (ahead ?? prepare(job)).wait()
             ahead = index + 1 < jobs.count ? prepare(jobs[index + 1]) : nil
             defer { try? FileManager.default.removeItem(at: prepared.folder) }

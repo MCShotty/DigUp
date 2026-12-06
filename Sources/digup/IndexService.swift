@@ -257,6 +257,8 @@ final class IndexService: @unchecked Sendable {
                     stopRequested || (!isNew && !backfillAllowed)
                         || Date() >= yieldAt && (syncRequested || part.code && codeSyncRequested)
                 }
+            }, onStart: { file in
+                emit(["event": "reading", "path": file.path, "kind": file.kind.rawValue, "code": part.code])
             }, onEvent: { event in
                 doneThisRun = event.done
                 soFar.total = max(soFar.total, soFar.done + event.total)
@@ -285,6 +287,8 @@ final class IndexService: @unchecked Sendable {
                     stopRequested || !backfillAllowed
                         || Date() >= yieldAt && (syncRequested || codeSyncRequested && code != nil)
                 }
+            }, onStart: { file in
+                emit(["event": "reading", "path": file.path, "kind": file.kind.rawValue, "code": false])
             }, onStep: { step in
                 emit(["event": "rest", "done": step.done, "total": step.total, "files": step.files, "path": step.path,
                       "kind": step.kind.rawValue, "state": step.state, "seconds": step.seconds, "note": step.note ?? ""])

@@ -77,3 +77,21 @@ select.field {
 .path-button:hover { color: var(--text); text-decoration: underline; }
 .privacy-text { font-size: 12px; color: var(--secondary); line-height: 1.5; margin: 0; }
 .problem { color: #c4441c; }
+.status-error { font-size: 11px; color: #c4441c; margin-top: 4px; word-break: break-word; }
+
+.diag-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+.diag-actions button.primary { background: var(--moss); color: white; border-color: transparent; }
+.diag-feedback { font-size: 12px; color: var(--moss); margin-left: auto; font-weight: 500; }
+.diag-banner { margin-top: 12px; padding: 10px 12px; border-color: rgba(196, 68, 28, 0.45); background: rgba(196, 68, 28, 0.08); color: #c4441c; font-size: 12px; line-height: 1.45; word-break: break-word; }
+.facts .fact span:last-child { font-variant-numeric: tabular-nums; }
+.bench-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.bench-table th, .bench-table td { padding: 8px 10px; text-align: right; border-top: 1px solid var(--line); }
+.bench-table tr:first-child th { border-top: 0; color: var(--secondary); font-weight: 600; font-size: 11px; }
+.bench-table th:first-child, .bench-table td:first-child { text-align: left; font-weight: 600; }
+.bench-table tr.active td:first-child { color: var(--moss); }
+.bench-foot { padding: 8px 10px; border-top: 1px solid var(--line); font-size: 11px; color: var(--secondary); }
+.diag-empty { padding: 10px 12px; font-size: 12px; color: var(--secondary); }
+.diag-log-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; }
+.diag-log-header h3 { margin: 0; }
+.diag-log-select { min-width: 210px; font-size: 12px; padding: 4px 8px; }
+.diag-log { margin: 8px 0 0; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.45; max-height: 210px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--secondary); }

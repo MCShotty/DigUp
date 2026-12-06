@@ -1,14 +1,13 @@
 import Foundation
 
 /// Automatic, zero-prerequisite first-launch installer for DigUp's Intel NPU Python worker
-/// (`LiteRT-LM` + `OpenVINO`). Runs only on Windows x64 and Linux x64 machines where `IntelNPU.detect()`
+/// (native `OpenVINO` + `tokenizers`). Runs only on Windows x64 and Linux x64 machines where `IntelNPU.detect()`
 /// finds an Intel NPU and no worker Python runtime is installed yet.
 ///
 /// Everything installs under `<appSupport>/npu-worker` (never touching system Python or global PATH):
 ///   1. Downloads Astral's standalone `uv` binary (pinned version + SHA-256 verified) if `uv` isn't already available.
 ///   2. Downloads standalone Python 3.12 via `uv` into `npu-worker/python` and creates `npu-worker/.venv`.
-///   3. Installs `litert-lm-api`, `openvino`, `numpy`, `pillow`, `huggingface-hub` (plus `ai-edge-litert` on Linux
-///      for `libLiteRtDispatch_IntelOpenvino.so`).
+///   3. Installs `openvino`, `tokenizers`, `numpy`, and `pillow`.
 ///   4. Syncs `digup_npu_worker.py` from the bundled `helper/npu-worker` folder and writes `.ready`.
 public enum IntelNPUBootstrap {
     /// Bump when the required Python packages or layout change so existing installs refresh automatically.
