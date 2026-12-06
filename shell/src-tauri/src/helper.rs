@@ -113,7 +113,7 @@ fn reap(child: &mut Child) -> Option<i32> {
 
 /// `digup search-service`: started on the first request, and again after it died.
 pub struct SearchService {
-    launch: Launch,
+    launch: Mutex<Launch>,
     running: Arc<Mutex<Option<Searching>>>,
     next_id: AtomicU64,
     on_event: EventSink,
@@ -130,11 +130,16 @@ struct Searching {
 impl SearchService {
     pub fn new(launch: Launch, on_event: impl Fn(Value) + Send + Sync + 'static) -> SearchService {
         SearchService {
-            launch,
+            launch: Mutex::new(launch),
             running: Arc::default(),
             next_id: AtomicU64::new(1),
             on_event: Arc::new(on_event),
         }
+    }
+
+    /// Updates the environment passed to future `search-service` launches (e.g. after `DIGUP_DEVICE` changes).
+    pub fn set_env(&self, env: Vec<(String, String)>) {
+        self.launch.lock().unwrap().env = env;
     }
 
     /// Sends a request and waits for its reply.
@@ -171,7 +176,8 @@ impl SearchService {
     }
 
     fn start(&self) -> Result<Searching, String> {
-        let (child, stdin, stdout) = self.launch.spawn()?;
+        let launch = self.launch.lock().unwrap().clone();
+        let (child, stdin, stdout) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
         let (replies, on_event, slot) = (pending.clone(), self.on_event.clone(), self.running.clone());

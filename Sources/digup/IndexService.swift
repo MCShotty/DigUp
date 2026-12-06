@@ -257,6 +257,8 @@ final class IndexService: @unchecked Sendable {
                     stopRequested || (!isNew && !backfillAllowed)
                         || Date() >= yieldAt && (syncRequested || part.code && codeSyncRequested)
                 }
+            }, onStart: { file in
+                emit(["event": "reading", "path": file.path, "kind": file.kind.rawValue, "code": part.code])
             }, onEvent: { event in
                 doneThisRun = event.done
                 soFar.total = max(soFar.total, soFar.done + event.total)
@@ -285,6 +287,8 @@ final class IndexService: @unchecked Sendable {
                     stopRequested || !backfillAllowed
                         || Date() >= yieldAt && (syncRequested || codeSyncRequested && code != nil)
                 }
+            }, onStart: { file in
+                emit(["event": "reading", "path": file.path, "kind": file.kind.rawValue, "code": false])
             }, onStep: { step in
                 emit(["event": "rest", "done": step.done, "total": step.total, "files": step.files, "path": step.path,
                       "kind": step.kind.rawValue, "state": step.state, "seconds": step.seconds, "note": step.note ?? ""])
@@ -399,6 +403,11 @@ final class SharedEmbedder: @unchecked Sendable {
 /// The app may be gone by now (it quit while this helper lingered): a closed pipe is an error to ignore here, not the
 /// exception that `write(_:)` raises, which used to crash the helper on its way out.
 func emit(_ fields: [String: Any]) {
+    if fields["event"] as? String == "error", let message = fields["message"] as? String {
+        let fatal = (fields["fatal"] as? Bool) == true ? " (fatal)" : ""
+        let line = "[index-service] error\(fatal): \(message)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
     guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
     try? FileHandle.standardOutput.write(contentsOf: data + [0x0A])
 }

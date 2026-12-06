@@ -15,13 +15,54 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         }
     }
 
+    /// Per-device model latencies (seconds) recorded by `digup speed --model`.
+    public struct DeviceBenchmark: Codable, Sendable, Equatable {
+        public var text: Double
+        public var picture: Double
+        public var frame: Double
+        public var screen: Double
+        public var sound: Double
+        public var load: Double
+
+        public init(text: Double, picture: Double, frame: Double, screen: Double, sound: Double, load: Double) {
+            self.text = text
+            self.picture = picture
+            self.frame = frame
+            self.screen = screen
+            self.sound = sound
+            self.load = load
+        }
+    }
+
+    /// Snapshot of the last cross-device `digup speed --model` benchmark, kept in `costs.json` for diagnostics & UI.
+    public struct Benchmark: Codable, Sendable, Equatable {
+        /// Unix epoch seconds (`Date().timeIntervalSince1970`).
+        public var measuredAt: Double
+        public var npu: DeviceBenchmark?
+        public var gpu: DeviceBenchmark?
+        public var cpu: DeviceBenchmark?
+        public var npuAgreement: Double?
+        public var gpuAgreement: Double?
+
+        public init(measuredAt: Double = Date().timeIntervalSince1970,
+                    npu: DeviceBenchmark? = nil, gpu: DeviceBenchmark? = nil, cpu: DeviceBenchmark? = nil,
+                    npuAgreement: Double? = nil, gpuAgreement: Double? = nil) {
+            self.measuredAt = measuredAt
+            self.npu = npu
+            self.gpu = gpu
+            self.cpu = cpu
+            self.npuAgreement = npuAgreement
+            self.gpuAgreement = gpuAgreement
+        }
+    }
+
     /// How this Mac compares to the M4 Pro behind `Costs`: 1 is as fast, 2 takes twice as long. `embedding` for the
     /// model's work (matrix multiplies on the GPU), `ocr` for Vision's text recognition. `kinds`, when there: each of
     /// `Costs`' fields as it compares, measured with the model itself (Linux and Windows, `digup speed --model`), in
-    /// place of the other two. `device`, where there's a GPU: "gpu" or "cpu", whichever ran the model faster here (a
-    /// weak integrated GPU can be slower than the processor it sits in); the helpers then run on it. `checks`: how many
-    /// times the model was timed here; `doubtful`: the last time was at a bad moment (its best try wasn't seen twice),
-    /// so it's timed again at the next start.
+    /// place of the other two. `device`, where there's a GPU or Intel NPU: "npu", "gpu" or "cpu", whichever ran the
+    /// model faster here (a weak integrated GPU can be slower than the processor it sits in); the helpers then run on
+    /// it. `checks`: how many times the model was timed here; `doubtful`: the last time was at a bad moment (its best
+    /// try wasn't seen twice), so it's timed again at the next start.
     public struct Speed: Codable, Sendable, Equatable {
         public var embedding: Double
         public var ocr: Double
@@ -29,6 +70,9 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         public var device: String?
         public var checks: Int?
         public var doubtful: Bool?
+        public var npuChecked: Bool?
+        public var npuRuntime: String?
+        public var benchmark: Benchmark?
 
         public init(embedding: Double, ocr: Double, kinds: [String: Double]? = nil, device: String? = nil) {
             self.embedding = embedding

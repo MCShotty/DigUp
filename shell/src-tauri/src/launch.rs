@@ -78,15 +78,59 @@ pub fn start(program: &Path, args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Opens `path` in its default app. On Linux through `xdg-open` started here (the opener plugin can't be told the
-/// environment); the plugin where that isn't there, and everywhere else.
+/// Opens `path` in its default app (or launches a Windows `ms-settings:` URI, `.exe`, `.lnk`, `.msc`, `.cpl`).
+/// On Linux through `xdg-open` started here (the opener plugin can't be told the environment); on Windows via
+/// `ShellExecuteW` for URIs/apps/tools so settings URIs and executables start with their own working directory.
 pub fn open(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    if shell_execute_open(path) {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if start(Path::new("xdg-open"), &[path.to_string()]).is_ok() {
         return Ok(());
     }
     use tauri_plugin_opener::OpenerExt;
     app.opener().open_path(path, None::<&str>).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let lower = target.to_ascii_lowercase();
+    let use_shell = lower.starts_with("ms-settings:")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".lnk")
+        || lower.ends_with(".msc")
+        || lower.ends_with(".cpl");
+    if !use_shell {
+        return false;
+    }
+
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let work_dir: Option<Vec<u16>> = if !lower.starts_with("ms-settings:") {
+        Path::new(target)
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .map(|dir| dir.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect())
+    } else {
+        None
+    };
+    let dir_ptr = work_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as isize) > 32
 }
 
 /// Shows `path` in the file manager, selected. On Linux the file manager is asked over D-Bus (it starts through the

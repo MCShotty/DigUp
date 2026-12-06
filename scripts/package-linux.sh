@@ -36,6 +36,12 @@ done
 for file in "$helper"/digup "$helper"/*.so*; do
   patchelf --set-rpath '$ORIGIN' "$file"
 done
+# Intel NPU worker (LiteRT-LM + OpenVINO): always ship the worker script; bundle its Python venv when DIGUP_BUNDLE_NPU=1.
+mkdir -p "$helper/npu-worker"
+cp worker/intel-npu/digup_npu_worker.py worker/intel-npu/pyproject.toml "$helper/npu-worker/"
+if [[ "${DIGUP_BUNDLE_NPU:-0}" == "1" ]]; then
+  scripts/setup-intel-npu.sh --no-probe --stage "$helper/npu-worker"
+fi
 
 tauri=(npx --yes @tauri-apps/cli@2.12.2)
 if cargo tauri --version > /dev/null 2>&1; then tauri=(cargo tauri); fi

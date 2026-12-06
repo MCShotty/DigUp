@@ -12,6 +12,7 @@ mod helper;
 mod hotkey;
 mod hours;
 mod launch;
+mod metrics;
 mod moments;
 mod options;
 mod settings;
@@ -20,6 +21,8 @@ mod tray_icon;
 mod updates;
 mod watcher;
 mod wayland;
+mod windows_apps;
+mod windows_settings;
 
 use helper::{IndexService, Launch, ModelDownload, SearchService};
 use hotkey::Method;
@@ -62,10 +65,14 @@ struct Shell {
     search: SearchService,
     index: IndexService,
     model: ModelDownload,
+    /// Instant Windows `.exe` / Start Menu / Registry app catalog (background-refreshed on Windows).
+    apps: Arc<windows_apps::AppCatalog>,
     /// The model for the setup window and the tray: {"state": "checking|downloading|waiting|ready|failed", …}.
     model_state: Mutex<Value>,
     /// What indexing is doing, from the index helper's events (status.rs).
     status: Mutex<Status>,
+    /// Live search/indexing performance telemetry and recent errors (metrics.rs).
+    metrics: Mutex<metrics::Metrics>,
     watcher: Mutex<Option<FolderWatcher>>,
     /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
     code_watcher: Mutex<Option<FolderWatcher>>,
@@ -98,6 +105,8 @@ struct Shell {
     /// The speed check is running (`measure_then_index`): indexing waits for it, so that the two don't share the
     /// processor.
     measuring: AtomicBool,
+    /// User explicitly switched compute device in Settings: skip the 60 s quiet wait on the next speed check.
+    device_switch: AtomicBool,
     /// The model download was run once more after it ended without a final word (model_event).
     model_rerun: AtomicBool,
     /// Folder estimates running (setup's list): the speed check waits for them, for the same reason.
@@ -162,12 +171,13 @@ impl Shell {
         self.launch(download, "model.log")
     }
 
-    /// What every helper gets: where the model is, and `DIGUP_DEVICE=cpu` when the person chose the processor.
+    /// What every helper gets: where the model is, and `DIGUP_DEVICE` when the person picked a specific device.
     fn helper_env(&self) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> =
             self.options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
-        if self.settings.lock().unwrap().processor_only {
-            env.push(("DIGUP_DEVICE".to_string(), "cpu".to_string()));
+        let settings = self.settings.lock().unwrap();
+        if let Some(device) = settings.effective_device() {
+            env.push(("DIGUP_DEVICE".to_string(), device.to_string()));
         }
         env
     }
@@ -255,14 +265,104 @@ fn folder_arguments(settings: &Settings, code_folders: &[String]) -> Vec<String>
 
 // MARK: Commands
 
-/// The panel's and the window's questions for `search-service`.
+/// The panel's and the window's questions for `search-service` (merged with instant Windows Apps & Settings on Windows).
 #[tauri::command]
 async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
-    let op = request.get("op").and_then(Value::as_str).unwrap_or_default();
-    if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op) {
+    let op = request.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op.as_str()) {
         return Err(format!("not a question the panel asks: {op}"));
     }
-    shell.search.ask(request).await
+    let started = Instant::now();
+    if op == "search" && request.get("code").and_then(Value::as_bool) != Some(true) {
+        let query = request.get("q").and_then(Value::as_str).unwrap_or_default().to_string();
+        let kinds: Option<Vec<String>> = request
+            .get("kinds")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect());
+        let want_apps = cfg!(windows) && kinds.as_ref().map_or(true, |k| k.iter().any(|x| x == "app"));
+        let want_settings = cfg!(windows) && kinds.as_ref().map_or(true, |k| k.iter().any(|x| x == "setting"));
+        let want_files = kinds
+            .as_ref()
+            .map_or(true, |k| k.iter().any(|x| x != "app" && x != "setting"));
+
+        let mut local_hits = Vec::new();
+        if want_apps {
+            let cap = if want_files { 6 } else { 40 };
+            local_hits.extend(shell.apps.search(&query, cap));
+        }
+        if want_settings {
+            let cap = if want_files { 6 } else { 40 };
+            local_hits.extend(windows_settings::search(&query, cap));
+        }
+
+        if !want_files {
+            local_hits.sort_by(|a, b| {
+                let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let count = local_hits.len();
+            let reply = json!({ "hits": local_hits, "strong": count, "meaning": true });
+            if !query.is_empty() {
+                shell.metrics.lock().unwrap().record_search(&reply, started.elapsed().as_millis() as u64);
+            }
+            return Ok(reply);
+        }
+
+        let file_reply = shell.search.ask(request).await;
+        if let Ok(ref reply) = file_reply {
+            if !query.is_empty() {
+                shell.metrics.lock().unwrap().record_search(reply, started.elapsed().as_millis() as u64);
+            }
+        }
+        if local_hits.is_empty() {
+            return file_reply;
+        }
+        return Ok(merge_local_hits(file_reply, local_hits));
+    }
+    let reply = shell.search.ask(request).await;
+    if op == "search" {
+        if let Ok(ref value) = reply {
+            shell.metrics.lock().unwrap().record_search(value, started.elapsed().as_millis() as u64);
+        }
+    }
+    reply
+}
+
+fn merge_local_hits(file_reply: Result<Value, String>, mut local_hits: Vec<Value>) -> Value {
+    local_hits.sort_by(|a, b| {
+        let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    match file_reply {
+        Ok(mut reply) => {
+            let file_hits = reply.get("hits").and_then(Value::as_array).cloned().unwrap_or_default();
+            let file_strong = reply
+                .get("strong")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(file_hits.len())
+                .min(file_hits.len());
+            let (strong_files, weaker_files) = file_hits.split_at(file_strong);
+            let (top_local, rest_local): (Vec<Value>, Vec<Value>) = local_hits
+                .into_iter()
+                .partition(|hit| hit.get("score").and_then(Value::as_f64).unwrap_or(0.0) >= 0.84);
+            let strong_total = top_local.len() + strong_files.len() + rest_local.len();
+            let mut merged = Vec::with_capacity(strong_total + weaker_files.len());
+            merged.extend(top_local);
+            merged.extend_from_slice(strong_files);
+            merged.extend(rest_local);
+            merged.extend_from_slice(weaker_files);
+            reply["hits"] = Value::Array(merged);
+            reply["strong"] = json!(strong_total);
+            reply
+        }
+        Err(_) => {
+            let count = local_hits.len();
+            json!({ "hits": local_hits, "strong": count, "meaning": false })
+        }
+    }
 }
 
 /// What indexing these folders would take, one answer per folder (`digup estimate --json`): files by kind, the first
@@ -521,9 +621,11 @@ fn debug_report(app: AppHandle, shell: State<'_, Arc<Shell>>, report: Value) {
 #[tauri::command]
 fn window_info(shell: State<'_, Arc<Shell>>) -> Value {
     let search = shell.window_search.lock().unwrap().take();
+    let copilot_key = cfg!(windows) && shell.settings.lock().unwrap().copilot_key;
     json!({
         "folders": shell.folders(),
         "hotkey": (shell.shortcut != Method::ByHand).then(|| shell.hotkey_text()),
+        "copilotKey": copilot_key,
         "state": shell.snapshot(),
         "search": search.map(|(query, kind)| json!({"query": query, "kind": kind})),
         "hasCode": !shell.code_folders().is_empty(),
@@ -649,17 +751,20 @@ fn main() {
         .setup(move |app| setup(app, options))
         .invoke_handler(tauri::generate_handler![
             ask, estimate, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
-            panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
+            panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, set_device_preference, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
-            set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses
+            set_copilot_key, set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses,
+            diagnostics_snapshot, copy_diagnostics, open_logs_folder, rerun_speed_check
         ])
         .build(tauri::generate_context!())
         .expect("DigUp couldn't start");
     app.run(|app, event| match event {
         tauri::RunEvent::Exit => {
             stop_helpers(app);
+            #[cfg(windows)]
+            hotkey::copilot::stop();
             #[cfg(target_os = "linux")]
             if app.state::<Arc<Shell>>().shortcut == Method::Kde {
                 hotkey::kde::stop();
@@ -678,6 +783,12 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     let handle = app.handle().clone();
     let logs = app.path().app_log_dir()?;
     std::fs::create_dir_all(&logs)?;
+    let icon_cache = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| logs.clone())
+        .join("app-icons");
+    let apps = windows_apps::AppCatalog::new(icon_cache);
     let settings_path = match &options.settings {
         Some(path) => path.clone(),
         None => app.path().app_config_dir()?.join("settings.json"),
@@ -697,11 +808,16 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     search_args.extend(options.index.iter().flat_map(|index| ["--index".to_string(), index.display().to_string()]));
     search_args.extend(folder_arguments(&settings, &code_folders));
     search_args.extend(roots);
+    let mut search_env: Vec<(String, String)> =
+        options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
+    if let Some(device) = settings.effective_device() {
+        search_env.push(("DIGUP_DEVICE".to_string(), device.to_string()));
+    }
     let search = SearchService::new(
         Launch {
             program: options.helper.clone(),
             args: search_args,
-            env: options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect(),
+            env: search_env,
             log: Some(logs.join("search.log")),
             background: false,   // it answers typing
         },
@@ -725,6 +841,8 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     for root in &options.roots {
         let _ = app.asset_protocol_scope().allow_directory(root, true);
     }
+    let _ = app.asset_protocol_scope().allow_directory(apps.icon_cache_dir(), false);
+    let initial_copilot = settings.copilot_key;
     let shell = Arc::new(Shell {
         options,
         settings: Mutex::new(settings),
@@ -735,10 +853,12 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         search,
         index,
         model,
+        apps,
         model_state: Mutex::new(json!({"state": "checking"})),
         watcher: Mutex::new(None),
         code_watcher: Mutex::new(None),
         status: Mutex::new(Status::default()),
+        metrics: Mutex::new(metrics::Metrics::default()),
         status_item: Mutex::new(None),
         index_item: Mutex::new(None),
         pause_item: Mutex::new(None),
@@ -754,12 +874,14 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         debug_query_sent: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         measuring: AtomicBool::new(false),
+        device_switch: AtomicBool::new(false),
         model_rerun: AtomicBool::new(false),
         estimating: AtomicUsize::new(0),
         prune: AtomicBool::new(false),
         logs,
     });
     app.manage(shell.clone());
+    shell.apps.refresh_async(shell.folders(), shell.settings.lock().unwrap().skipped.clone());
     if shell.settings.lock().unwrap().delete_code_index {
         delete_code_index(&shell);
     }
@@ -791,6 +913,15 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         }
         _ => {}
     }
+    #[cfg(windows)]
+    if initial_copilot {
+        let pressed = handle.clone();
+        if let Err(error) = hotkey::copilot::start(move || toggle_panel(&pressed)) {
+            eprintln!("digup-shell: can't listen for the Copilot key: {error}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = initial_copilot;
 
     // The search service starts now (the first search is then quick); the model is checked (and fetched if it's
     // missing: on first launch that runs while setup is open, as on the Mac); indexing waits for both.
@@ -855,6 +986,7 @@ fn apply_folders(app: &AppHandle) {
     for folder in &folders {
         let _ = app.asset_protocol_scope().allow_directory(folder, true);
     }
+    shell.apps.refresh_async(folders, shell.settings.lock().unwrap().skipped.clone());
     let request = folders_request(&shell);
     let search = shell.clone();
     tauri::async_runtime::spawn(async move {
@@ -1215,17 +1347,23 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
 #[tauri::command]
 fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
     let settings = shell.settings.lock().unwrap().clone();
+    let device_pref = settings.effective_device().unwrap_or("auto");
     json!({
         "openAtLogin": shell.opens_at_login() && app.autolaunch().is_enabled().unwrap_or(false),
         "canOpenAtLogin": shell.opens_at_login(),
         "centered": shell.settings.lock().unwrap().center_panel,
-        "processorOnly": settings.processor_only,
+        "processorOnly": settings.processor_only || device_pref == "cpu",
+        "devicePreference": device_pref,
+        "hasIntelNpu": has_intel_npu(),
+        "activeDevice": active_device(&shell),
         // Windows' tray reports clicks (Linux's open the menu, a Mac's too).
         "canChooseTrayClick": cfg!(windows),
         "trayClick": if settings.tray_click == "panel" { "panel" } else { "window" },
         "canCenter": shell.wayland,
         "hotkey": shell.hotkey_text(),
         "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
+        "canUseCopilotKey": cfg!(windows),
+        "copilotKey": cfg!(windows) && settings.copilot_key,
         "folders": shell.folders(),
         "skipped": settings.skipped,
         "skipTypes": settings.skip_types,
@@ -1249,7 +1387,7 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
     })
 }
 
-/// Where the model and the index are, and how big the index is on disk (its database and write-ahead log).
+/// Where the model and the index are, and how big the index and models are on disk.
 fn storage(shell: &Shell) -> Value {
     let index = shell.options.index_folder();
     let size = |name: &str| -> u64 {
@@ -1265,12 +1403,109 @@ fn storage(shell: &Shell) -> Value {
             data.map(|data| data.join("digup").join("Models"))
         }
     });
+    let models_bytes = models.as_deref().map(dir_size).unwrap_or(0);
     json!({
         "index": index.as_ref().map(|folder| folder.display().to_string()),
         "indexBytes": size("index.sqlite"),
         "codeBytes": size("code.sqlite"),
         "models": models.map(|folder| folder.display().to_string()),
+        "modelsBytes": models_bytes,
+        "logs": shell.logs.display().to_string(),
     })
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size(&entry.path()));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Runs `digup doctor --json` off the UI thread and merges live shell metrics, status, and settings.
+fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>) -> Value {
+    let mut command = std::process::Command::new(&shell.options.helper);
+    command.arg("doctor").arg("--json");
+    command.args(shell.index_arguments());
+    if let Some(models) = &shell.options.models {
+        command.args(["--models", &models.display().to_string()]);
+    }
+    command.args(["--logs", &shell.logs.display().to_string()]);
+    command.envs(shell.helper_env());
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let doctor = match command.spawn().and_then(|child| {
+        helper::adopt(&child);
+        child.wait_with_output()
+    }) {
+        Ok(output) => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .last()
+            .unwrap_or_else(|| json!({"error": format!("digup doctor exited {}", output.status)})),
+        Err(error) => json!({"error": error.to_string()}),
+    };
+    let settings = shell.settings.lock().unwrap().clone();
+    let device_pref = settings.effective_device().unwrap_or("auto");
+    let metrics_snap = shell.metrics.lock().unwrap().snapshot();
+    json!({
+        "version": app.package_info().version.to_string(),
+        "activeDevice": active_device(shell),
+        "devicePreference": device_pref,
+        "hasIntelNpu": has_intel_npu(),
+        "status": shell.snapshot(),
+        "storage": storage(shell),
+        "metrics": metrics_snap,
+        "doctor": doctor,
+    })
+}
+
+#[tauri::command]
+async fn diagnostics_snapshot(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+    let shell = shell.inner().clone();
+    tokio::task::spawn_blocking(move || build_diagnostics(&app, &shell))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn copy_diagnostics(window: tauri::WebviewWindow, app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<String, String> {
+    let shell = shell.inner().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let snap = build_diagnostics(&app, &shell);
+        metrics::format_markdown_report(&snap)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    clipboard::copy_text(&window, &report)?;
+    Ok(report)
+}
+
+#[tauri::command]
+fn open_logs_folder(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(&shell.logs);
+    open_path(app, shell.logs.display().to_string(), None, None)
+}
+
+#[tauri::command]
+fn rerun_speed_check(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    if shell.measuring.load(Ordering::SeqCst) {
+        return Err("A benchmark is already running.".into());
+    }
+    shell.search.stop();
+    shell.index.stop();
+    later(&app, |app| run_speed_check(app, false, true));
+    Ok(())
 }
 
 /// Settings → General, recording a new shortcut: the current one is let go meanwhile (`held`), so that pressing it
@@ -1310,6 +1545,30 @@ fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> R
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
     Ok(shell.hotkey_text())
+}
+
+/// Settings → General (Windows): listen for the dedicated Copilot key (`Win+Shift+F23`) alongside the regular shortcut.
+#[tauri::command]
+fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if on {
+            let pressed = app.clone();
+            hotkey::copilot::start(move || toggle_panel(&pressed))?;
+        } else {
+            hotkey::copilot::stop();
+        }
+        let mut settings = shell.settings.lock().unwrap();
+        settings.copilot_key = on;
+        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        let _ = app.emit("copilot-key", on);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, shell, on);
+        Err("The Copilot key option is available on Windows only.".into())
+    }
 }
 
 /// Settings → Folders: stops searching a folder (and what's skipped inside it); its files leave the index.
@@ -1563,15 +1822,118 @@ fn with_exec(text: &str, exec: &str) -> String {
 /// again with the new environment when next needed).
 #[tauri::command]
 fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    set_device_preference(app, shell, if on { "cpu".into() } else { "auto".into() })
+}
+
+/// Preferred compute device ("auto", "npu", "gpu", or "cpu"): updates settings, refreshes helper env, restarts
+/// running helpers, and ensures the model & speed check match when switching to or from the Intel NPU.
+#[tauri::command]
+fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: String) -> Result<(), String> {
+    let normalized = match device.as_str() {
+        "npu" | "gpu" | "cpu" => device,
+        "" | "auto" => String::new(),
+        other => return Err(format!("unknown device preference: {other}")),
+    };
     {
         let mut settings = shell.settings.lock().unwrap();
-        settings.processor_only = on;
+        settings.device_preference = normalized.clone();
+        settings.processor_only = normalized == "cpu";
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
+    shell.search.set_env(shell.helper_env());
     shell.search.stop();
     shell.index.stop();
-    later(&app, run_index);
+    shell.device_switch.store(true, Ordering::SeqCst);
+    if normalized == "npu" {
+        let _ = shell.model.run(&shell.download_launch());
+    } else {
+        later(&app, |app| measure_then_index(app, false));
+    }
     Ok(())
+}
+
+/// Active device recorded by `digup speed --model` in `costs.json` (or overridden in settings).
+fn active_device(shell: &Shell) -> Option<String> {
+    if let Some(forced) = shell.settings.lock().unwrap().effective_device() {
+        return Some(forced.to_string());
+    }
+    let index = shell.options.index_folder()?;
+    let data = std::fs::read(index.join("costs.json")).ok()?;
+    let json: Value = serde_json::from_slice(&data).ok()?;
+    json.get("speed")?.get("device")?.as_str().map(String::from)
+}
+
+/// Whether this computer has an Intel NPU (Intel AI Boost) on Linux or Windows.
+fn has_intel_npu() -> bool {
+    if let Ok(value) = std::env::var("DIGUP_INTEL_NPU") {
+        let trimmed = value.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return !matches!(trimmed.as_str(), "0" | "false" | "off" | "no");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/accel") {
+            for entry in entries.flatten() {
+                let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).unwrap_or_default();
+                if vendor.trim().eq_ignore_ascii_case("0x8086") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        };
+        let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\PCI\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if opened != ERROR_SUCCESS || hkey.is_null() {
+            return false;
+        }
+        let mut found = false;
+        let mut index = 0u32;
+        let mut buf = [0u16; 256];
+        loop {
+            let mut len = buf.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    hkey,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            index += 1;
+            if status != ERROR_SUCCESS {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_uppercase();
+            if let Some(rest) = name.strip_prefix("VEN_8086&DEV_") {
+                if matches!(&rest[..rest.len().min(4)], "7D1D" | "AD1D" | "643E" | "B03E" | "B03F" | "FD3E" | "D71D") {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        unsafe { RegCloseKey(hkey) };
+        found
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
 }
 
 #[tauri::command]
@@ -1834,6 +2196,7 @@ fn search_event(app: &AppHandle, event: Value) {
     if cfg!(debug_assertions) {
         println!("search: {event}");
     }
+    app.state::<Arc<Shell>>().metrics.lock().unwrap().record_search_event(&event);
     if event["event"] == "ready" {
         if let Some(index) = event["index"].as_str() {
             let _ = app.asset_protocol_scope().allow_directory(Path::new(index).join("previews"), false);
@@ -1846,7 +2209,11 @@ fn index_event(app: &AppHandle, event: Value) {
     if cfg!(debug_assertions) {
         println!("index: {event}");
     }
-    app.state::<Arc<Shell>>().status.lock().unwrap().apply(&event);
+    {
+        let shell = app.state::<Arc<Shell>>();
+        shell.status.lock().unwrap().apply(&event);
+        shell.metrics.lock().unwrap().record_index_event(&event);
+    }
     match event["event"].as_str().unwrap_or_default() {
         "file" | "rest" => reload(app, false),
         "idle" => {
@@ -1895,14 +2262,16 @@ fn model_event(app: &AppHandle, event: Value) {
         println!("model: {event}");
     }
     let shell = app.state::<Arc<Shell>>().inner().clone();
+    shell.metrics.lock().unwrap().record_model_event(&event);
     let before = shell.model_state.lock().unwrap().clone();
     let state = match event["event"].as_str().unwrap_or_default() {
         "progress" => {
             let (bytes, total) = (event["all_bytes"].as_f64().unwrap_or(0.0), event["all_total"].as_f64().unwrap_or(1.0));
             json!({"state": "downloading", "bytes": bytes, "total": total})
         }
-        "file" => json!({"state": "downloading", "from": event["from"]}),
-        "verifying" => json!({"state": "checking"}),
+        "file" => json!({"state": "downloading", "from": event["from"], "bytes": before["bytes"], "total": before["total"]}),
+        "npu_setup" => json!({"state": "npu_setup", "stage": event["stage"]}),
+        "verifying" => json!({"state": "checking", "bytes": before["bytes"], "total": before["total"]}),
         "waiting" => json!({"state": "waiting"}),
         // Where it got to stays shown while it waits to try again.
         "retry" => json!({"state": "downloading", "bytes": before["bytes"], "total": before["total"], "problem": event["message"]}),
@@ -1927,16 +2296,21 @@ fn model_event(app: &AppHandle, event: Value) {
     let _ = app.emit("model", state);
     changed(app);
     if ready {
-        measure_then_index(app);
+        let wait_quiet = !shell.device_switch.swap(false, Ordering::SeqCst);
+        measure_then_index(app, wait_quiet);
     }
 }
 
 /// Once the model is in: this computer's speed with the model (`digup speed --model --if-needed`: once, kept beside
 /// the index; estimates on Linux and Windows go by it until indexing has measured enough itself), then indexing.
-fn measure_then_index(app: &AppHandle) {
+fn measure_then_index(app: &AppHandle, wait_quiet: bool) {
+    run_speed_check(app, wait_quiet, false);
+}
+
+fn run_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     // A Mac times itself without the model (Metal, and Vision for the OCR that indexing runs there).
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && !force {
         return run_index(app);
     }
     if shell.measuring.swap(true, Ordering::SeqCst) {
@@ -1952,13 +2326,17 @@ fn measure_then_index(app: &AppHandle) {
         while shell.estimating.load(Ordering::SeqCst) > 0 && waiting.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(250));
         }
-        // The check itself waits (a minute at most) for other programs to settle: just after the model's download a
-        // virus scanner reads the new files, and at a login everything starts at once.
+        // At startup / first download, wait (a minute at most) for virus scanners and login noise to settle.
+        // When the user explicitly switches compute device or clicks Re-run Benchmark, measure immediately.
+        let quiet_seconds = if wait_quiet { "60" } else { "0" };
         let mut command = std::process::Command::new(&shell.options.helper);
-        command.args(["speed", "--model", "--if-needed", "--when-quiet", "60", "--json"]).args(shell.index_arguments());
-        if let Some(models) = &shell.options.models {
-            command.env("DIGUP_MODELS", models);
+        let mut args = vec!["speed", "--model"];
+        if !force {
+            args.push("--if-needed");
         }
+        args.extend(["--when-quiet", quiet_seconds, "--json"]);
+        command.args(args).args(shell.index_arguments());
+        command.envs(shell.helper_env());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
         let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();
         if let Some(log) = log.as_ref().and_then(|log| log.try_clone().ok()) {

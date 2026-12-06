@@ -181,6 +181,13 @@ def main():
         section("ICU (https://icu.unicode.org), in Swift's Foundation and in PDFium (the same license, printed with "
                 "PDFium's above)", need(pdfium / "licenses/icu.txt")),
     ]
+    if (ROOT / "shell/src-tauri/helper/npu-worker/.venv").is_dir():
+        parts += [
+            section("Google AI Edge LiteRT-LM (https://github.com/google-ai-edge/LiteRT-LM) and "
+                    "Intel OpenVINO (https://github.com/openvinotoolkit/openvino), optional Intel NPU embedding worker",
+                    "Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). "
+                    "Bundled Python packages carry their own license metadata in helper/npu-worker/.venv."),
+        ]
     if windows:
         parts += [section("Microsoft Visual C++ runtime and WebView2",
                           "DigUp's helper ships Microsoft's Visual C++ runtime libraries, which their license allows "

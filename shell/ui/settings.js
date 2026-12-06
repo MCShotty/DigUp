@@ -24,6 +24,8 @@ let summaries = null;        // what's indexed under each folder (search-service
 let removing = null;         // the folder whose removal is being confirmed
 let codeSummaries = null;    // what's indexed under each code folder
 let removingCode = null;     // the code folder whose removal is being confirmed
+let diag = null;             // latest diagnostics_snapshot payload
+let diagPoll = null;         // periodic refresh while Diagnostics tab is visible
 
 // MARK: Tabs
 
@@ -34,6 +36,17 @@ function showTab(name) {
   for (const tab of document.querySelectorAll(".tab")) tab.hidden = tab.id !== name;
   if (name === "folders") loadSummaries();
   if (name === "code") loadCodeSummaries();
+  if (name === "diagnostics") {
+    loadDiagnostics();
+    if (!diagPoll) {
+      diagPoll = setInterval(() => {
+        if (!$("diagnostics").hidden) loadDiagnostics();
+      }, 3000);
+    }
+  } else if (diagPoll) {
+    clearInterval(diagPoll);
+    diagPoll = null;
+  }
 }
 
 for (const button of document.querySelectorAll("#tabs button")) button.onclick = () => showTab(button.dataset.tab);
@@ -47,7 +60,17 @@ function renderGeneral() {
   for (const choice of document.querySelectorAll('input[name="tray-click"]')) choice.checked = choice.value === info.trayClick;
   $("center-option").hidden = !info.canCenter;
   $("center").checked = info.centered;
+  const hasNpu = Boolean(info.hasIntelNpu);
+  $("device-option").hidden = !hasNpu;
+  $("processor-option").hidden = hasNpu;
   $("processor").checked = info.processorOnly;
+  if (hasNpu) {
+    $("device-select").value = info.devicePreference || "auto";
+    const labels = { npu: "Intel NPU (OpenVINO)", gpu: "graphics card", cpu: "processor" };
+    const current = info.activeDevice ? ` Currently using: ${labels[info.activeDevice] || info.activeDevice}.` : "";
+    $("device-info").textContent = "DigUp times the Intel NPU, graphics card and processor and uses whichever is "
+      + "fastest. Switching between the Intel NPU and GPU/CPU reindexes once." + current;
+  }
   $("keys").replaceChildren(...info.hotkey.split("+").filter(Boolean).map((key) => element("span", "key", key)));
   const note = notes[info.shortcut.method];
   $("shortcut-note").hidden = !note;
@@ -56,6 +79,8 @@ function renderGeneral() {
   $("shortcut-command").textContent = info.shortcut.command;
   $("change-shortcut").hidden = info.shortcut.method !== "grab" || recording;
   $("recording").hidden = !recording;
+  $("copilot-key-option").hidden = !info.canUseCopilotKey;
+  $("copilot-key").checked = Boolean(info.copilotKey);
   renderUpdates();
 }
 
@@ -105,7 +130,21 @@ function wire(box, command) {
 wire($("login"), "set_open_at_login");
 wire($("center"), "set_center_panel");
 wire($("processor"), "set_processor_only");
+wire($("copilot-key"), "set_copilot_key");
 wire($("update-checks"), "set_update_checks");
+$("device-select").addEventListener("change", async () => {
+  $("problem").hidden = true;
+  const previous = info.devicePreference || "auto";
+  const chosen = $("device-select").value;
+  try {
+    await invoke("set_device_preference", { device: chosen });
+    info.devicePreference = chosen;
+    info.processorOnly = chosen === "cpu";
+  } catch (error) {
+    $("device-select").value = previous;
+    fail(error);
+  }
+});
 for (const choice of document.querySelectorAll('input[name="tray-click"]')) {
   choice.addEventListener("change", () => {
     $("problem").hidden = true;
@@ -140,7 +179,15 @@ function renderStatus() {
   const parts = [`${(state.searchable || 0).toLocaleString()} of ${(state.files || 0).toLocaleString()} files searchable`];
   if (state.pending) parts.push(`${state.pending.toLocaleString()} waiting`);
   if (state.unfinished) parts.push(`${state.unfinished.toLocaleString()} long ${state.unfinished === 1 ? "file" : "files"} to finish`);
+  if (state.currentFile) parts.push(`Reading ${state.currentFile}`);
   $("status-detail").textContent = parts.join(" · ");
+  const errEl = $("status-error");
+  if (state.lastError) {
+    errEl.textContent = state.lastError;
+    errEl.hidden = false;
+  } else {
+    errEl.hidden = true;
+  }
   $("pause").hidden = !info.folders?.length;
   $("pause").textContent = state.paused ? "Resume" : "Pause";
 }
@@ -428,13 +475,16 @@ $("code-off-go").onclick = async () => {
 
 function renderStorage() {
   const storage = info.storage || {}, model = (info.state || {}).model || {};
-  const states = { ready: "Downloaded", checking: "Checking…", waiting: "Waiting for the network", failed: "The download stopped" };
+  const states = { ready: "Downloaded", checking: "Checking…", waiting: "Waiting for the network", failed: "The download stopped", npu_setup: "Setting up Intel NPU…" };
+  const modelSize = storage.modelsBytes ? ` · ${bytes(storage.modelsBytes)}` : "";
+  $("model-summary").textContent = `Google · Apache 2.0${modelSize}`;
   $("model-status").textContent = model.state === "downloading"
     ? `Downloading · ${model.total ? Math.floor((100 * model.bytes) / model.total) : 0}%` : states[model.state] || "";
   pathButton($("model-path"), storage.models);
   $("index-size").textContent = bytes(storage.indexBytes || 0) + (storage.codeBytes ? ` (code ${bytes(storage.codeBytes)})` : "");
   pathButton($("index-path"), storage.index);
-  $("version").textContent = `DigUp ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).`;
+  const runtime = info.activeDevice === "npu" ? "OpenVINO (Apache 2.0) & llama.cpp (MIT)" : "llama.cpp (MIT)";
+  $("version").textContent = `DigUp ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by ${runtime}.`;
   $("licenses").hidden = !info.licenses;
 }
 
@@ -448,6 +498,224 @@ function pathButton(button, path) {
   button.title = isWindows ? "Show in Explorer" : "Show in Files";
   button.onclick = () => invoke("reveal", { path }).catch(fail);
 }
+
+// MARK: Diagnostics & Performance Metrics
+
+function factRow(label, value) {
+  const row = element("div", "fact");
+  row.append(element("span", "", label), element("span", "", value));
+  return row;
+}
+
+function fmtMs(value) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const ms = Number(value);
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+}
+
+let loadingDiag = false;
+async function loadDiagnostics() {
+  if (loadingDiag) return;
+  loadingDiag = true;
+  try {
+    diag = await invoke("diagnostics_snapshot");
+    renderDiagnostics();
+  } catch (error) {
+    fail(error);
+  } finally {
+    loadingDiag = false;
+  }
+}
+
+function renderDiagnostics() {
+  if (!diag) return;
+  const status = diag.status || {};
+  const metrics = diag.metrics || {};
+  const doctor = diag.doctor || {};
+  const idx = doctor.index || {};
+  const npu = doctor.npu || {};
+  const perf = doctor.performance || {};
+
+  // Error banner
+  const errEl = $("diag-error");
+  const lastErr = status.lastError || (metrics.recentErrors && metrics.recentErrors[0]?.message) || doctor.error;
+  if (lastErr) {
+    errEl.textContent = `Latest error: ${lastErr}`;
+    errEl.hidden = false;
+  } else {
+    errEl.hidden = true;
+  }
+
+  // Live Status & Throughput
+  const deviceLabels = { npu: "Intel NPU (OpenVINO)", gpu: "Graphics card (GPU)", cpu: "Processor (CPU)" };
+  const activeDev = diag.activeDevice || doctor.active_device || "auto";
+  const cur = metrics.indexing?.current;
+  const curText = cur ? `${cur.name} (${cur.kind}, ${cur.elapsedSeconds} s)` : (status.line || "Idle");
+  const fpm = metrics.indexing?.filesPerMinute || 0;
+  const sessionFiles = metrics.indexing?.sessionFiles || 0;
+  const liveRows = [
+    factRow("Active compute device", `${deviceLabels[activeDev] || activeDev} (pref: ${diag.devicePreference || "auto"})`),
+    factRow("Current activity", curText),
+    factRow("Throughput (last 5 min)", fpm > 0 ? `${fpm.toFixed(1)} files/min (${sessionFiles.toLocaleString()} this session)` : `${sessionFiles.toLocaleString()} files this session`),
+    factRow("Index progress", idx.exists
+      ? `${(idx.searchable || 0).toLocaleString()} / ${(idx.files || 0).toLocaleString()} searchable · ${(idx.pending || 0).toLocaleString()} pending · ${(idx.vectors || 0).toLocaleString()} vectors`
+      : "No index database yet"),
+  ];
+  $("diag-live").replaceChildren(...liveRows);
+
+  // Search Latency
+  const search = metrics.search || {};
+  const last = search.last;
+  const enc = search.encoder || {};
+  const lastText = last
+    ? `${fmtMs(last.totalMs)} (${fmtMs(last.embedMs)} embed + ${fmtMs(last.searchMs)} search · ${last.hits} hits)`
+    : "No searches yet this session";
+  const encText = enc.state === "ready" && enc.loadSeconds != null
+    ? `ready (loaded in ${enc.loadSeconds} s)`
+    : (enc.error ? `${enc.state}: ${enc.error}` : (enc.state || "stopped"));
+  $("diag-search").replaceChildren(
+    factRow("Last search", lastText),
+    factRow("Average / p95 total", search.sampleCount ? `${fmtMs(search.avgTotalMs)} / ${fmtMs(search.p95TotalMs)} (${search.total} queries)` : "—"),
+    factRow("Average / p95 query embed", search.avgEmbedMs != null ? `${fmtMs(search.avgEmbedMs)} / ${fmtMs(search.p95EmbedMs)}` : "—"),
+    factRow("Query encoder", encText),
+  );
+
+  // Hardware Benchmark table
+  const benchBox = $("diag-benchmark");
+  const bench = perf.benchmark;
+  if (bench && (bench.npu || bench.gpu || bench.cpu)) {
+    const table = document.createElement("table");
+    table.className = "bench-table";
+    const head = document.createElement("tr");
+    for (const title of ["Device", "Text", "Picture", "Frame", "Audio 30s", "Load"]) {
+      head.append(element("th", "", title));
+    }
+    table.append(head);
+    for (const [key, label] of [["npu", "Intel NPU"], ["gpu", "GPU"], ["cpu", "CPU"]]) {
+      const rowData = bench[key];
+      if (!rowData) continue;
+      const tr = document.createElement("tr");
+      if (key === activeDev) tr.className = "active";
+      tr.append(
+        element("td", "", key === activeDev ? `${label} ★` : label),
+        element("td", "", fmtMs(rowData.text_ms)),
+        element("td", "", fmtMs(rowData.picture_ms)),
+        element("td", "", fmtMs(rowData.frame_ms)),
+        element("td", "", fmtMs(rowData.sound_ms)),
+        element("td", "", `${Number(rowData.load_s || 0).toFixed(2)} s`),
+      );
+      table.append(tr);
+    }
+    const notesParts = [];
+    if (bench.npu_agreement != null) notesParts.push(`NPU vs CPU cosine: ${Number(bench.npu_agreement).toFixed(4)}`);
+    if (bench.gpu_agreement != null) notesParts.push(`GPU vs CPU cosine: ${Number(bench.gpu_agreement).toFixed(4)}`);
+    benchBox.replaceChildren(table);
+    if (notesParts.length) benchBox.append(element("div", "bench-foot", notesParts.join(" · ")));
+  } else {
+    benchBox.replaceChildren(element("div", "diag-empty", "No per-device benchmark saved yet. Click “Re-run Benchmark” above to measure NPU / GPU / CPU latencies."));
+  }
+
+  // Real-world indexing speeds
+  const tallies = perf.tallies || {};
+  const kindLabels = {
+    image: "Image",
+    screenshot: "Screenshot",
+    pdfPage: "PDF page",
+    docChunk: "Document chunk",
+    audioSecond: "Audio (per sec)",
+    videoSecond: "Video (per sec)",
+    codeStretch: "Code stretch",
+  };
+  const speedRows = Object.entries(tallies)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, item]) => factRow(kindLabels[key] || key, `${fmtMs(item.ms_per_unit)} avg (${Math.round(item.units).toLocaleString()} measured)`));
+  if (speedRows.length) {
+    $("diag-indexing-speed").replaceChildren(...speedRows);
+  } else {
+    $("diag-indexing-speed").replaceChildren(element("div", "diag-empty", "Measured automatically as files are indexed."));
+  }
+
+  // Runtime & Health
+  const probe = npu.probe || {};
+  const npuText = !npu.detected
+    ? "Not detected"
+    : probe.available
+      ? `${probe.npu_name || npu.name} (arch ${probe.npu_arch || "?"} · OpenVINO ${probe.openvino_version || "?"})`
+      : `${npu.name} — ${probe.error || "unavailable"}`;
+  const cachedStages = (npu.cached_stages || []).length;
+  const expectedStages = npu.expected_stages_count || 8;
+  const cacheText = npu.detected
+    ? `${cachedStages}/${expectedStages} stages cached (${bytes(npu.cache_bytes || 0)})`
+    : "—";
+  const gguf = doctor.models?.gguf || {};
+  const npuModels = doctor.models?.intel_npu || {};
+  const modelHealth = `${gguf.present || 0}/${gguf.total || 0} GGUF`
+    + (npu.detected ? ` · ${npuModels.present || 0}/${npuModels.total || 0} OpenVINO ONNX` : "");
+  const ffmpegPath = doctor.tools?.ffmpeg;
+  $("diag-health").replaceChildren(
+    factRow("Intel NPU & OpenVINO", npuText),
+    factRow("OpenVINO NPU blob cache", cacheText),
+    factRow("Model files", modelHealth),
+    factRow("FFmpeg", ffmpegPath ? "Available" : "Missing (audio/video disabled)"),
+    factRow("Index database", idx.exists ? `${bytes(idx.bytes || 0)} · ${idx.vector_source || "empty"}` : "Not created yet"),
+  );
+
+  // Failed files
+  const failed = idx.failed_files || [];
+  $("diag-failed-section").hidden = failed.length === 0;
+  if (failed.length) {
+    const failedRows = failed.map((item) => {
+      const row = element("div", "row");
+      const text = element("div", "text");
+      text.append(element("div", "name", `${item.name} (${item.kind})`), element("div", "path", item.detail || "unreadable"));
+      row.append(text);
+      return row;
+    });
+    $("diag-failed").replaceChildren(...failedRows);
+  }
+
+  renderLogTail();
+}
+
+function renderLogTail() {
+  const selected = $("diag-log-select").value;
+  const logs = diag?.doctor?.logs || {};
+  const entry = logs[selected];
+  if (!entry || !entry.exists || !(entry.tail || []).length) {
+    $("diag-log-tail").textContent = `(${selected} is empty or not created yet)`;
+    return;
+  }
+  $("diag-log-tail").textContent = entry.tail.join("\n");
+}
+
+$("diag-log-select").addEventListener("change", renderLogTail);
+$("diag-refresh").onclick = () => loadDiagnostics();
+$("diag-open-logs").onclick = () => invoke("open_logs_folder").catch(fail);
+$("diag-copy").onclick = async () => {
+  $("problem").hidden = true;
+  $("diag-copy").disabled = true;
+  try {
+    await invoke("copy_diagnostics");
+    $("diag-feedback").textContent = "Copied to clipboard!";
+    setTimeout(() => { $("diag-feedback").textContent = ""; }, 2500);
+  } catch (error) {
+    fail(error);
+  } finally {
+    $("diag-copy").disabled = false;
+  }
+};
+$("diag-rerun-speed").onclick = async () => {
+  $("problem").hidden = true;
+  $("diag-rerun-speed").disabled = true;
+  try {
+    await invoke("rerun_speed_check");
+    $("diag-feedback").textContent = "Benchmark running…";
+  } catch (error) {
+    fail(error);
+  } finally {
+    $("diag-rerun-speed").disabled = false;
+  }
+};
 
 // MARK: Words
 
@@ -518,6 +786,7 @@ async function refresh() {
   renderCode();
   if (!$("folders").hidden) loadSummaries();
   if (!$("code").hidden) loadCodeSummaries();
+  if (!$("diagnostics").hidden) loadDiagnostics();
 }
 
 // Back from the code folders window (or anything else that changed the settings): shown as they are now.
@@ -537,6 +806,12 @@ tauri.event.listen("state", ({ payload }) => {
   if (load && !summariesTimer) {
     summariesTimer = setTimeout(() => { summariesTimer = null; load(); }, 2000);
   }
+});
+
+tauri.event.listen("speed", () => {
+  $("diag-feedback").textContent = "Benchmark updated!";
+  setTimeout(() => { $("diag-feedback").textContent = ""; }, 2500);
+  refresh().catch(() => {});
 });
 
 async function start() {

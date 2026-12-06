@@ -54,3 +54,31 @@ enum VideoExtractor {}
 
 /// Durations from the files themselves (`duration`), for when the file system's metadata hasn't got them.
 enum MediaInfo {}
+
+/// Diagnostic & lifecycle control over external media tools (ffmpeg/ffprobe on Linux and Windows).
+public enum MediaExtractorControl {
+    /// Terminates any in-flight ffmpeg/ffprobe child process (called by `Watchdog` before exiting on a runaway file).
+    public static func terminateActive() {
+        #if !canImport(AVFoundation)
+        FFmpeg.terminateActive()
+        #endif
+    }
+
+    /// Resolved path to `ffmpeg`, or `nil` when unavailable (or not used on macOS).
+    public static var ffmpegPath: String? {
+        #if !canImport(AVFoundation)
+        FFmpeg.ffmpeg
+        #else
+        nil
+        #endif
+    }
+
+    /// Resolved path to `ffprobe`, or `nil` when unavailable (or not used on macOS).
+    public static var ffprobePath: String? {
+        #if !canImport(AVFoundation)
+        FFmpeg.ffprobe
+        #else
+        nil
+        #endif
+    }
+}

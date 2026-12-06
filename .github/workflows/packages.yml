@@ -9,14 +9,23 @@
 name: Packages
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       ref:
         description: Branch or tag to build
         default: main
+      bundle_npu:
+        description: Bundle the LiteRT-LM + OpenVINO Intel NPU Python worker
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux:
@@ -76,9 +85,15 @@ jobs:
         with:
           path: Vendor/ffmpeg
           key: ffmpeg-linux-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: uv (Intel NPU worker)
+        if: ${{ inputs.bundle_npu }}
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1   # Tauri's AppImage tools are AppImages, and a container has no FUSE
+          DIGUP_BUNDLE_NPU: ${{ inputs.bundle_npu && '1' || '0' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
@@ -203,6 +218,12 @@ jobs:
           "$temp/vulkansdk.exe" --root "C:\\VulkanSDK\\$version" --accept-licenses --default-answer --confirm-command install
           echo "VULKAN_SDK=C:\\VulkanSDK\\$version" >> "$GITHUB_ENV"
           echo "C:\\VulkanSDK\\$version\\Bin" >> "$GITHUB_PATH"
+      - name: uv (Intel NPU worker)
+        if: ${{ inputs.bundle_npu }}
+        shell: pwsh
+        run: |
+          irm https://astral.sh/uv/install.ps1 | iex
+          echo "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build
         shell: bash
         run: |
@@ -212,6 +233,7 @@ jobs:
           scripts/build-llama.sh
           scripts/package-windows.sh
         env:
+          DIGUP_BUNDLE_NPU: ${{ inputs.bundle_npu && '1' || '0' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

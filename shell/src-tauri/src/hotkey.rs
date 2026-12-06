@@ -340,3 +340,170 @@ pub mod kde {
         parts.join("+")
     }
 }
+
+/// Windows 11 physical Copilot key interceptor (`Left Win + Left Shift + F23`).
+///
+/// Windows Explorer reserves `Win+Shift+F23` at login so `RegisterHotKey` fails, and Windows Settings' built-in
+/// remapper only allows signed MSIX apps. When enabled by the user, this spawns a dedicated low-level keyboard hook
+/// (`WH_KEYBOARD_LL`) thread that consumes `VK_F23` while Win+Shift are down, injects a harmless `VK_NONAME` (`0xFC`)
+/// mask key so releasing `LWin` does not pop up the Start Menu, and dispatches `toggle_panel` off-thread.
+#[cfg(windows)]
+pub mod copilot {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_F23, VK_LSHIFT,
+        VK_LWIN, VK_RSHIFT, VK_RWIN,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    const VK_NONAME: u16 = 0xFC;
+
+    struct ActiveHook {
+        thread_id: u32,
+        hook_thread: JoinHandle<()>,
+    }
+
+    static ACTIVE: OnceLock<Mutex<Option<ActiveHook>>> = OnceLock::new();
+    static TRIGGER_TX: OnceLock<Mutex<Option<mpsc::Sender<()>>>> = OnceLock::new();
+    static SUPPRESSED: AtomicBool = AtomicBool::new(false);
+    static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+
+    fn active_lock() -> &'static Mutex<Option<ActiveHook>> {
+        ACTIVE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn trigger_lock() -> &'static Mutex<Option<mpsc::Sender<()>>> {
+        TRIGGER_TX.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn start(on_trigger: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+        let mut active = active_lock().lock().unwrap();
+        if active.is_some() {
+            return Ok(());
+        }
+        SUPPRESSED.store(false, Ordering::SeqCst);
+
+        // Dispatch callback off the hook thread so `hook_proc` never risks Windows' LowLevelHooksTimeout.
+        let (tx, rx) = mpsc::channel::<()>();
+        *trigger_lock().lock().unwrap() = Some(tx);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                on_trigger();
+            }
+        });
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+        let hook_thread = std::thread::spawn(move || unsafe {
+            let tid = GetCurrentThreadId();
+            HOOK_TID.store(tid, Ordering::SeqCst);
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0);
+            if hook.is_null() {
+                let _ = ready_tx.send(Err("Windows wouldn't install the Copilot key listener.".into()));
+                return;
+            }
+            let _ = ready_tx.send(Ok(tid));
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            UnhookWindowsHookEx(hook);
+            HOOK_TID.store(0, Ordering::SeqCst);
+            SUPPRESSED.store(false, Ordering::SeqCst);
+        });
+
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => {
+                *active = Some(ActiveHook { thread_id, hook_thread });
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                *trigger_lock().lock().unwrap() = None;
+                let _ = hook_thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                *trigger_lock().lock().unwrap() = None;
+                let _ = hook_thread.join();
+                Err("The Copilot key listener stopped unexpectedly.".into())
+            }
+        }
+    }
+
+    pub fn stop() {
+        let existing = active_lock().lock().unwrap().take();
+        *trigger_lock().lock().unwrap() = None;
+        if let Some(hook) = existing {
+            unsafe {
+                PostThreadMessageW(hook.thread_id, WM_QUIT, 0, 0);
+            }
+            let _ = hook.hook_thread.join();
+        }
+    }
+
+    unsafe fn key_down(vk: u16) -> bool {
+        (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0
+    }
+
+    /// Injects an unassigned dummy key so releasing `LWin` after swallowing `F23` does not open the Start Menu.
+    unsafe fn mask_win_key() {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_NONAME,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_NONAME,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+    }
+
+    unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if kb.vkCode == u32::from(VK_F23) {
+                let msg = wparam as u32;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+                    let shift = key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
+                    if win && shift {
+                        if !SUPPRESSED.swap(true, Ordering::SeqCst) {
+                            mask_win_key();
+                            if let Ok(guard) = trigger_lock().try_lock() {
+                                if let Some(tx) = guard.as_ref() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                        return 1;
+                    }
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && SUPPRESSED.swap(false, Ordering::SeqCst) {
+                    return 1;
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+}

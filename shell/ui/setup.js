@@ -496,12 +496,18 @@ function renderProgress() {
   const { state, model } = progress;
   const what = $("progress-what"), left = $("progress-left"), bar = $("bar"), fill = $("bar-fill");
   let fraction = null, busy = false, done = false, label = "", time = "", note = "";
-  if (model.state === "downloading") {
+  if (model.state === "npu_setup") {
+    label = "Setting up Intel NPU";
+    busy = true;
+    note = "Installing the Intel NPU runtime once, so DigUp can accelerate indexing on your NPU.";
+  } else if (model.state === "downloading") {
     label = "Downloading the model";
     fraction = model.total ? model.bytes / model.total : 0;
     const rate = downloadRate();
     time = `${Math.floor(fraction * 100)}%` + (rate > 0 && model.total ? ` · about ${roughDuration((model.total - model.bytes) / rate)} left` : "");
-    note = "865 MB, once. DigUp starts reading your files when it's in; until then, search finds files by name.";
+    note = model.total
+      ? `${Math.round(model.total / 1e6).toLocaleString()} MB, once. DigUp starts reading your files when it's in; until then, search finds files by name.`
+      : "865 MB, once. DigUp starts reading your files when it's in; until then, search finds files by name.";
     if (model.problem) note = `${model.problem}; trying again.`;
   } else if (model.state === "waiting") {
     label = "Waiting for the network to download the model";
@@ -610,6 +616,7 @@ function showModel(model) {
   const megabytes = (bytes) => Math.round(bytes / 1e6).toLocaleString();
   const lines = {
     checking: "Checking the model…",
+    npu_setup: "Setting up Intel NPU…",
     waiting: "Waiting for the network to download the model",
     ready: "Model ready",
     failed: `The model couldn't download: ${model.message || "unknown error"}`,

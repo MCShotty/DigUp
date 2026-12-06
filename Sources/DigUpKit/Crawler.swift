@@ -123,10 +123,17 @@ public enum Crawler {
                 case .skip(let reason):
                     leftOut(reason, under: root.path)
                 case .index(let kind):
+                    #if os(Windows)
+                    guard let info = walker.currentInfo ?? FileSystem.info(of: url.path), info.isRegular else {
+                        leftOut("link or special file", under: root.path)
+                        return
+                    }
+                    #else
                     guard let info = FileSystem.info(of: url.path), info.isRegular else {
                         leftOut("link or special file", under: root.path)
                         return
                     }
+                    #endif
                     // Reading a dataless placeholder (iCloud "Optimize Mac Storage", File Providers) downloads it.
                     if info.dataless {
                         leftOut("in the cloud, not downloaded", under: root.path)

@@ -1,5 +1,8 @@
 import DigUpKit
 import Foundation
+#if os(Windows)
+import WinSDK
+#endif
 
 /// Ends the indexing helper when reading one file runs away. Apple's PDF text extraction has grown without end on a
 /// page of some PDFs (30 GB in 3.5 minutes, never returning), and nothing stops code like that from outside but ending
@@ -44,6 +47,7 @@ final class Watchdog: @unchecked Sendable {
     }
 
     private func stop(_ path: String?, why: String) -> Never {
+        MediaExtractorControl.terminateActive()
         StoppedFile(path: path, why: why).write(to: note)
         emit(["event": "error", "message": "watchdog: \(why): \(path ?? "no file being read")"])
         FileHandle.standardError.write(Data("watchdog: \(why): \(path ?? "no file being read")\n".utf8))
@@ -58,7 +62,7 @@ final class Watchdog: @unchecked Sendable {
         bytes >= 1 << 30 ? String(format: "%.0f GB", Double(bytes) / Double(1 << 30)) : "\(bytes >> 20) MB"
     }
 
-    /// This process's memory as Activity Monitor counts it: its footprint on a Mac, resident memory on Linux.
+    /// This process's memory as Activity Monitor counts it: its footprint on a Mac, resident memory on Linux/Windows.
     static func footprint() -> UInt64? {
         #if canImport(Darwin)
         var info = task_vm_info_data_t()
@@ -73,6 +77,11 @@ final class Watchdog: @unchecked Sendable {
         guard let statm = try? String(contentsOfFile: "/proc/self/statm", encoding: .utf8),
               let pages = statm.split(separator: " ").dropFirst().first.flatMap({ UInt64($0) }) else { return nil }
         return pages * UInt64(getpagesize())
+        #elseif os(Windows)
+        var counters = PROCESS_MEMORY_COUNTERS()
+        counters.cb = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS>.size)
+        guard K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, counters.cb) else { return nil }
+        return UInt64(counters.WorkingSetSize)
         #else
         return nil
         #endif

@@ -170,9 +170,15 @@ your words   ─► the same model's text part (~250 MB, only while you search) 
 
 DigUp runs ggml-org's 8-bit build of EmbeddingGemma 2 through [llama.cpp](https://github.com/ggml-org/llama.cpp): on
 the Mac's GPU with Metal, and on Windows and Linux on the GPU with Vulkan when a quick check at setup finds it faster
-than the processor and getting the same results. Every vector lives in the same 768-dimensional space, which is why
-one query can rank a video frame against a PDF page. A search embeds your words in milliseconds and compares them with
-everything in the index. Exact-word matches get a boost, because no embedding holds an invoice number exactly.
+than the processor and getting the same results. On Windows and Linux PCs with an Intel NPU (Core Ultra / Intel AI
+Boost), DigUp automatically sets up Intel's [OpenVINO](https://github.com/openvinotoolkit/openvino) runtime during
+first launch, downloads static-shape OpenVINO ONNX EmbeddingGemma 2 models with persistent NPU blob caching, and
+benchmarks the NPU alongside the GPU and processor (you can also switch devices in
+Settings → General or with `DIGUP_DEVICE=npu|gpu|cpu`). On Linux, this requires the Intel NPU driver (`intel_vpu` and
+`intel-level-zero-npu` with `render` group access); if missing, DigUp falls back to GPU or CPU automatically. Every
+vector lives in the same 768-dimensional space, which is why one query can rank a video frame against a PDF page. A
+search embeds your words in milliseconds and compares them with everything in the index. Exact-word matches get a
+boost, because no embedding holds an invoice number exactly.
 
 The search engine is the same Swift code on every system. On a Mac it reads files with macOS's own frameworks (ImageIO,
 PDFKit, AVFoundation, and Vision for the text in screenshots) and the app is SwiftUI. On Windows and Linux it reads

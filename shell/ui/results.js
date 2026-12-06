@@ -15,10 +15,10 @@ const MOD = isMac ? "⌘" : "Ctrl+";
 const FILE_MANAGER = isMac ? "Finder" : isWindows ? "Explorer" : "Files";
 // Pictures every web view shows as they are; anything else (HEIC, TIFF, RAW…) comes as JPEG from the helper.
 const SHOWN_AS_IS = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]);
-const GROUP_OF = { screenshot: "Screenshots", image: "Images", pdf: "Documents", doc: "Documents", video: "Video",
-                   audio: "Audio", code: "Code" };
-const KIND_TITLE = { screenshot: "Screenshot", image: "Image", pdf: "PDF", doc: "Document", audio: "Audio",
-                     video: "Video", code: "Code" };
+const GROUP_OF = { app: "Apps", setting: "Windows Settings", screenshot: "Screenshots", image: "Images",
+                   pdf: "Documents", doc: "Documents", video: "Video", audio: "Audio", code: "Code" };
+const KIND_TITLE = { app: "App", setting: "Windows Setting", screenshot: "Screenshot", image: "Image", pdf: "PDF",
+                     doc: "Document", audio: "Audio", video: "Video", code: "Code" };
 
 /// The home folder, for "~/Pictures" (filled in as the page starts).
 let homeFolder = "";
@@ -42,9 +42,10 @@ function placeOf(hit) {
 }
 
 /// Opens a result: code in the editor at its line, a PDF at its page and a recording or video at its moment in their
-/// default apps (where those apps can be told), anything else plainly.
+/// default apps (where those apps can be told), an app via its `.lnk`/`.exe`, or a Windows Settings URI.
 function openResult(hit) {
   if (hit.kind === "code") return invoke("open_code", { path: hit.path, line: codeLine(hit) });
+  if (hit.kind === "app") return invoke("open_path", { path: hit.info?.launch || hit.path });
   return invoke("open_path", { path: hit.path, ...placeToOpen(hit) });
 }
 
@@ -55,7 +56,7 @@ function copyResult(event, hit, navigated) {
   const fieldText = field?.selectionStart != null && field.selectionStart !== field.selectionEnd;
   // (WebKit may count the field's selected text in the page's.)
   const textSelected = fieldText ? !navigated : Boolean(window.getSelection()?.toString());
-  if (!hit || textSelected) return false;
+  if (!hit || hit.kind === "setting" || textSelected) return false;
   event.preventDefault();
   invoke("copy_file", { path: hit.path }).catch(() => {});
   return true;
@@ -95,6 +96,8 @@ function matchedMeaning(hit) {
 
 /// Why it's here, in a few words: "Matches the picture", "Matches the frame at 0:06".
 function reasonOf(hit) {
+  if (hit.kind === "app") return hit.info?.source ? `App · ${hit.info.source}` : "Application";
+  if (hit.kind === "setting") return hit.subtitle ? `Windows Settings · ${hit.subtitle}` : "Windows Settings";
   const words = hit.keyword_rank != null;
   if (!matchedMeaning(hit)) return words ? "Has your words" : "Matches its name";
   const at = hit.loc != null ? clock(hit.loc) : "";
@@ -115,6 +118,13 @@ function reasonOf(hit) {
 
 /// "Screenshot · Oct 7, 2026 · 1440 × 900 · 62 KB", "PDF · … · 463 pages, 120 read so far · 23 MB"
 function details(hit) {
+  if (hit.kind === "setting") return [KIND_TITLE.setting, hit.path].filter(Boolean).join(" · ");
+  if (hit.kind === "app") {
+    const parts = [KIND_TITLE.app];
+    if (hit.info?.source) parts.push(hit.info.source);
+    if (hit.size > 0) parts.push(bytes(hit.size));
+    return parts.join(" · ");
+  }
   const info = hit.info || {};
   const parts = [KIND_TITLE[hit.kind] || "File", dateOf(hit.modified)];
   if (info.width && info.height) parts.push(`${info.width} × ${info.height}`);
@@ -133,6 +143,10 @@ function nameOf(path) {
   return path.split(/[\\/]/).pop();
 }
 
+function titleOf(hit) {
+  return hit.title || nameOf(hit.path);
+}
+
 function extensionOf(path) {
   const name = nameOf(path);
   const dot = name.lastIndexOf(".");
@@ -141,6 +155,7 @@ function extensionOf(path) {
 
 /// Where the file is: "~/Downloads/Screenshots"; code says where it is in its repo: "billing/payments".
 function folderOf(hit) {
+  if (hit.kind === "setting") return hit.subtitle || hit.path;
   const folder = hit.path.slice(0, Math.max(0, hit.path.search(/[\\/][^\\/]*$/)));
   const repo = hit.info?.repo;
   if (hit.kind === "code" && repo && hit.path.startsWith(repo + "/")) {
@@ -266,4 +281,6 @@ const ICONS = {
   video: '<svg viewBox="0 0 24 24"><path d="M4 6 H15 V18 H4 Z M15 10 L20 7 V17 L15 14"/></svg>',
   image: '<svg viewBox="0 0 24 24"><path d="M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"/></svg>',
   screenshot: '<svg viewBox="0 0 24 24"><path d="M4 8 V4 H8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M9 12 A3 3 0 1 0 15 12 A3 3 0 1 0 9 12"/></svg>',
+  app: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>',
+  setting: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3 V5.5 M12 18.5 V21 M3 12 H5.5 M18.5 12 H21 M5.6 5.6 L7.4 7.4 M16.6 16.6 L18.4 18.4 M18.4 5.6 L16.6 7.4 M7.4 16.6 L5.6 18.4"/></svg>',
 };

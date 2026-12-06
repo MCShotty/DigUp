@@ -16,10 +16,45 @@ import Foundation
 func downloadModel(_ args: Arguments) throws -> Int32 {
     let folder = args.values["--to"].map(Arguments.folderURL) ?? ModelFiles.installed
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let missing = ModelFiles.missing(in: folder)
-    var done = ModelFiles.totalBytes - missing.reduce(0) { $0 + $1.bytes }
+
+    let env = ProcessInfo.processInfo.environment
+    let forcedDevice = env["DIGUP_DEVICE"]?.lowercased()
+    let npuOnly = args.flags.contains("--npu-only")
+    let explicitNPU = npuOnly || args.flags.contains("--npu") || forcedDevice == "npu"
+    let autoNPU = !args.flags.contains("--no-npu") && forcedDevice != "cpu" && forcedDevice != "gpu"
+        && IntelNPU.detect(environment: env) != nil
+
+    var required: [ModelFiles.File] = npuOnly ? [] : ModelFiles.all
+    if !args.flags.contains("--no-npu"), explicitNPU || autoNPU {
+        do {
+            let workerDir = try IntelNPUBootstrap.ensureReady(environment: env) { stage in
+                emit(["event": "npu_setup", "stage": stage])
+            }
+            emit(["event": "npu_setup", "stage": "probing"])
+            let probe = IntelNPU.probe(workerDir: workerDir, environment: env)
+            if probe.available || explicitNPU {
+                required.append(contentsOf: ModelFiles.IntelNPU.all)
+            } else {
+                let reason = probe.error ?? "Intel NPU is not ready"
+                FileHandle.standardError.write(Data("intel npu skipped: \(reason)\n".utf8))
+                emit(["event": "npu_unavailable", "reason": reason])
+            }
+        } catch {
+            if explicitNPU {
+                emit(["event": "error", "message": "Intel NPU setup failed: \(error)"])
+                return 1
+            }
+            FileHandle.standardError.write(Data("intel npu setup skipped: \(error)\n".utf8))
+            emit(["event": "npu_unavailable", "reason": "\(error)"])
+        }
+    }
+
+    let totalBytes = required.reduce(Int64(0)) { $0 + $1.bytes }
+    let missing = ModelFiles.missing(in: folder, files: required)
+    var done = totalBytes - missing.reduce(0) { $0 + $1.bytes }
     for file in missing {
         let final = folder.appendingPathComponent(file.name)
+        try FileManager.default.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let cached = ModelFiles.cachedCopy(of: file), (try? ModelFiles.sha256(of: cached)) == file.sha256 {
             emit(["event": "file", "name": file.name, "bytes": file.bytes, "from": "cache"])
             let partial = folder.appendingPathComponent(file.name + ".partial")
@@ -31,8 +66,18 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
         }
         emit(["event": "file", "name": file.name, "bytes": file.bytes, "from": "download"])
         var failures = 0
+        var urlSessionResets = 0
+        let partialPath = folder.appendingPathComponent(file.name + ".partial")
         while true {
-            switch fetch(file, into: folder, before: done) {
+            let beforeBytes = FileFetcher.size(of: partialPath)
+            let outcome: FileFetcher.Outcome
+            if urlSessionResets >= 2, let curlPath = systemCurlExecutable() {
+                outcome = fetchWithCurlHTTP11(curl: curlPath, file: file, folder: folder,
+                                              before: done, totalBytes: totalBytes)
+            } else {
+                outcome = fetch(file, into: folder, before: done, totalBytes: totalBytes)
+            }
+            switch outcome {
             case .downloaded(let partial):
                 emit(["event": "verifying", "name": file.name])
                 guard try ModelFiles.sha256(of: partial) == file.sha256 else {
@@ -45,16 +90,21 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                     emit(["event": "retry", "message": "\(file.name) arrived damaged", "seconds": 0])
                     continue
                 }
+                try? FileManager.default.removeItem(at: final)
                 try FileManager.default.moveItem(at: partial, to: final)
                 done += file.bytes
             case .failed(let message, let retry):
-                failures += 1
+                let afterBytes = FileFetcher.size(of: partialPath)
+                let progressed = afterBytes > beforeBytes
+                failures = progressed ? 1 : failures + 1
+                urlSessionResets += 1
                 guard retry, failures <= 20 else {
                     emit(["event": "error", "message": message])
                     return 1
                 }
-                // A flaky link resumes where it stopped: 2, 4, 8 … seconds apart, a minute at most.
-                let seconds = min(60, 1 << min(failures, 6))
+                // A flaky link resumes where it stopped; keep retry snappy (1 s) when bytes moved forward,
+                // otherwise back off 2, 4, 8 … up to 60 s.
+                let seconds = progressed ? 1 : min(60, 1 << min(failures, 6))
                 emit(["event": "retry", "message": message, "seconds": seconds])
                 Thread.sleep(forTimeInterval: Double(seconds))
                 continue
@@ -67,12 +117,12 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
 }
 
 /// One try at one file: blocks until `FileFetcher` is through with it.
-private func fetch(_ file: ModelFiles.File, into folder: URL, before done: Int64) -> FileFetcher.Outcome {
+private func fetch(_ file: ModelFiles.File, into folder: URL, before done: Int64, totalBytes: Int64) -> FileFetcher.Outcome {
     let finished = DispatchSemaphore(value: 0)
     let result = OutcomeBox()
     let fetcher = FileFetcher(file: file, folder: folder, progress: { written in
         emit(["event": "progress", "name": file.name, "bytes": written, "total": file.bytes,
-              "all_bytes": done + written, "all_total": ModelFiles.totalBytes])
+              "all_bytes": done + written, "all_total": totalBytes])
     }, waiting: {
         emit(["event": "waiting"])
     }, done: { outcome in
@@ -84,6 +134,91 @@ private func fetch(_ file: ModelFiles.File, into folder: URL, before done: Int64
     return result.outcome ?? .failed("the download stopped", retry: true)
 }
 
+/// Locates the OS `curl` binary (`System32\curl.exe` on Windows, `/usr/bin/curl` on Linux/macOS) for HTTP/1.1 fallback.
+private func systemCurlExecutable() -> URL? {
+    #if os(Windows)
+    let systemRoot = ProcessInfo.processInfo.environment["SystemRoot"] ?? "C:\\Windows"
+    let candidates = [
+        URL(fileURLWithPath: systemRoot).appendingPathComponent("System32\\curl.exe"),
+        URL(fileURLWithPath: "C:\\Windows\\System32\\curl.exe"),
+    ]
+    #else
+    let candidates = [
+        URL(fileURLWithPath: "/usr/bin/curl"),
+        URL(fileURLWithPath: "/usr/local/bin/curl"),
+    ]
+    #endif
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+}
+
+/// HTTP/1.1 fallback using the OS `curl` binary when `URLSession`'s HTTP/2 stream repeatedly resets behind TLS proxies.
+private func fetchWithCurlHTTP11(curl: URL, file: ModelFiles.File, folder: URL,
+                                 before done: Int64, totalBytes: Int64) -> FileFetcher.Outcome {
+    let partial = folder.appendingPathComponent(file.name + ".partial")
+    try? FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let existing = FileFetcher.size(of: partial)
+    if existing > file.bytes {
+        try? FileManager.default.removeItem(at: partial)
+    } else if existing == file.bytes {
+        return .downloaded(partial)
+    }
+
+    let process = Process()
+    process.executableURL = curl
+    process.arguments = [
+        "--http1.1", "-fL", "-sS", "-C", "-",
+        "--connect-timeout", "30",
+        "--speed-limit", "1024", "--speed-time", "60",
+        "-o", partial.path,
+        file.url.absoluteString,
+    ]
+    let stderr = Pipe()
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = stderr
+    process.standardInput = FileHandle.nullDevice
+
+    do {
+        try process.run()
+    } catch {
+        return .failed("curl fallback failed to start: \(error.localizedDescription)", retry: true)
+    }
+
+    let stopPoll = PollStop()
+    Thread.detachNewThread {
+        var lastReported: Int64 = -1
+        while !stopPoll.stopped {
+            let written = FileFetcher.size(of: partial)
+            if written != lastReported {
+                lastReported = written
+                emit(["event": "progress", "name": file.name, "bytes": written, "total": file.bytes,
+                      "all_bytes": done + written, "all_total": totalBytes])
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
+    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    stopPoll.stop()
+
+    let finalWritten = FileFetcher.size(of: partial)
+    emit(["event": "progress", "name": file.name, "bytes": finalWritten, "total": file.bytes,
+          "all_bytes": done + finalWritten, "all_total": totalBytes])
+
+    if process.terminationStatus == 0 && finalWritten == file.bytes {
+        return .downloaded(partial)
+    }
+    let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    return .failed(msg.isEmpty ? "curl exited \(process.terminationStatus)" : msg, retry: true)
+}
+
 private final class OutcomeBox: @unchecked Sendable {   // written once, before the semaphore is signalled
     var outcome: FileFetcher.Outcome?
+}
+
+private final class PollStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var stopped: Bool { lock.withLock { flag } }
+    func stop() { lock.withLock { flag = true } }
 }

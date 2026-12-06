@@ -1,0 +1,11 @@
+[project]
+name = "digup-intel-npu-worker"
+version = "0.2.0"
+description = "EmbeddingGemma 2 Intel NPU worker (OpenVINO) for DigUp"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "openvino>=2026.4.0",
+    "tokenizers>=0.20",
+    "numpy>=2.0",
+    "pillow>=10.0",
+]

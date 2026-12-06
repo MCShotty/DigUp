@@ -114,6 +114,20 @@ enum ModelSpeed {
         }.min() ?? 0
     }
 
+    /// True when text, picture, and sound all produced non-empty, finite, approximately unit-length vectors.
+    static func vectorsValid(_ vectors: [String: [Float]]) -> Bool {
+        ["text", "picture", "sound"].allSatisfy { name in
+            guard let vec = vectors[name], vec.count == IntelNPU.modelInfo.dim else { return false }
+            var sum = 0.0
+            for value in vec {
+                guard value.isFinite else { return false }
+                sum += Double(value) * Double(value)
+            }
+            let norm = sqrt(sum)
+            return norm > 0.9 && norm < 1.1
+        }
+    }
+
     /// Each of `Costs`' fields as this machine compares. A cost's share that is the model's work goes as this machine ran
     /// the model (pages of text, documents and code as the text did, pictures as the picture, sound as the sound); the
     /// rest (reading files, decoding) stays as on the M4 Pro, since a slow processor slows it far less. A screenshot

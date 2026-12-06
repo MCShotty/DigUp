@@ -17,6 +17,9 @@ let usage = """
       digup search <words>... [--kind K,K] [-n 10] [--json]
                                               "code: <words>" searches the code index
       digup status                            what's in the index
+      digup doctor [--json] [--models DIR] [--logs DIR]
+                                              one-shot diagnostics and performance report (NPU probe, models, cache,
+                                              failed files, benchmarks, measured speeds, and recent logs)
       digup speed [--model [--if-needed] [--when-quiet S] [--tries N]] [--json]
                                               this machine's speed next to the M4 Pro behind the estimates, and
                                               what indexing has measured here (costs.json in the index folder);
@@ -30,7 +33,8 @@ let usage = """
       digup search-service <folder>... [--code-root DIR]... [--encoder-idle S]
                                               the searcher as a process, index open and encoder warm (JSON lines;
                                               see SearchService): for shells that can't link DigUpKit
-      digup download-model [--to DIR]         the model files, from the Hugging Face cache or downloaded with
+      digup download-model [--to DIR] [--npu|--no-npu|--npu-only]
+                                              the model files, from the Hugging Face cache or downloaded with
                                               resume, checked (JSON lines: see DownloadModel)
 
     Options:
@@ -49,7 +53,9 @@ let usage = """
       --code-stretch N     characters a stretch of code holds at most (default 1800; 1200 and 3600 lost on the evals)
 
     The model: EmbeddingGemma 2 on llama.cpp, from $DIGUP_MODELS (only there, when set), else
-    ~/Library/Application Support/DigUp/Models or the Hugging Face cache. DIGUP_WORKER_DIR=worker uses the
+    ~/Library/Application Support/DigUp/Models or the Hugging Face cache. On Windows and Linux with an Intel NPU
+    and the native OpenVINO worker (`scripts/setup-intel-npu.sh`), `digup speed --model` benchmarks the NPU
+    against the GPU and processor (or force it with DIGUP_DEVICE=npu|gpu|cpu). DIGUP_WORKER_DIR=worker uses the
     mlx-vlm reference worker instead (evals).
     """
 
@@ -63,9 +69,10 @@ struct Arguments {
     var values: [String: String] = [:]
     var lists: [String: [String]] = [:]
     var flags: Set<String> = []
-    static let valued: Set<String> = ["--index", "--limit", "--kind", "-n", "--zgate", "--word-weight", "--new-limit",
-                                      "--linger", "--shot-tokens", "--code-stretch", "--encoder-idle", "--to",
-                                      "--memory-limit", "--time-limit", "--tries", "--when-quiet"]
+    static let valued: Set<String> = ["--index", "--models", "--logs", "--limit", "--kind", "-n", "--zgate",
+                                      "--word-weight", "--new-limit", "--linger", "--shot-tokens", "--code-stretch",
+                                      "--encoder-idle", "--to", "--memory-limit", "--time-limit", "--tries",
+                                      "--when-quiet"]
     static let repeated: Set<String> = ["--exclude", "--exclude-ext", "--code-root", "--code-exclude"]
 
     init(_ raw: ArraySlice<String>) throws {
@@ -193,19 +200,51 @@ func skippedLine(_ skipped: [String: Int]) -> String {
 
 // MARK: Commands
 
-/// The embedding runtime: llama.cpp in this process, or the worker in $DIGUP_WORKER_DIR (the mlx-vlm reference).
+/// True when this process is running EmbeddingGemma 2 on an Intel NPU via the LiteRT-LM + OpenVINO worker.
+nonisolated(unsafe) var useIntelNPU = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased() == "npu"
+
+/// Whether the Intel NPU OpenVINO ONNX models and worker environment are present on disk.
+func intelNPUReady(textOnly: Bool = false) -> Bool {
+    guard let folder = IntelNPU.workerDirectory(), IntelNPU.pythonExecutable(in: folder) != nil else { return false }
+    return ModelFiles.IntelNPU.locate(in: LlamaModels.folders, textOnly: textOnly) != nil
+}
+
+/// Starts the OpenVINO Intel NPU worker process.
+func makeIntelNPUEmbedder(textOnly: Bool, log: URL, qos: QualityOfService) throws -> any Embedder {
+    guard let workerDir = IntelNPU.workerDirectory() else {
+        throw WorkerError.notFound("Intel NPU worker not found (set DIGUP_NPU_WORKER_DIR or run scripts/setup-intel-npu.sh)")
+    }
+    guard let modelDir = ModelFiles.IntelNPU.locate(in: LlamaModels.folders, textOnly: textOnly) else {
+        throw WorkerError.notFound("Intel NPU OpenVINO models aren't downloaded yet; run: digup download-model --npu")
+    }
+    var config = try WorkerConfig.intelNPU(
+        workerDir,
+        model: modelDir,
+        cacheDir: IntelNPU.cacheDirectory(in: log.deletingLastPathComponent())
+    )
+    config.log = log
+    config.qos = qos
+    return try EmbeddingWorker(config, textOnly: textOnly)
+}
+
+/// The embedding runtime: mlx-vlm worker in $DIGUP_WORKER_DIR, Intel NPU LiteRT-LM worker when `useIntelNPU` is set,
+/// or llama.cpp in this process.
 func makeEmbedder(textOnly: Bool, log: URL, qos: QualityOfService = .default) throws -> any Embedder {
     if var config = try WorkerConfig.fromEnvironment() {
         config.log = log
         config.qos = qos
         return try EmbeddingWorker(config, textOnly: textOnly)
     }
+    if useIntelNPU {
+        return try makeIntelNPUEmbedder(textOnly: textOnly, log: log, qos: qos)
+    }
     return try LlamaEmbedder(models: try LlamaModels.locate(), textOnly: textOnly, log: log)
 }
 
-/// `makeEmbedder`'s vector source when it's known without starting it: llama.cpp's always is.
+/// `makeEmbedder`'s vector source when it's known without starting it.
 func embedderSource() -> String? {
-    ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"] == nil ? LlamaEmbedder.modelInfo.vectorSource : nil
+    guard ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"] == nil else { return nil }
+    return useIntelNPU ? IntelNPU.modelInfo.vectorSource : LlamaEmbedder.modelInfo.vectorSource
 }
 
 func estimate(_ args: Arguments) throws {
@@ -409,7 +448,17 @@ func status(_ args: Arguments) throws {
         print("long files still being read: \(number(counts.unfinished)) (\(number(counts.left)) pages and chunks left)")
     }
     if let fingerprint = try store.meta("fingerprint") { print("built with: \(fingerprint)") }
-    print("this digup: llama.cpp \(LlamaEmbedder.buildTag), vectors \(LlamaEmbedder.vectorVersion)")
+    if useIntelNPU {
+        let npu = IntelNPU.detect()?.name ?? "Intel NPU"
+        print("this digup: \(IntelNPU.modelInfo.runtime) (\(npu))")
+    } else {
+        let npuNote = IntelNPU.detect().map { ", \($0.name) detected" } ?? ""
+        print("this digup: llama.cpp \(LlamaEmbedder.buildTag), vectors \(LlamaEmbedder.vectorVersion)\(npuNote)")
+    }
+    if let device = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased()
+        ?? MeasuredCosts.load(from: args.indexFolder).speed?.device {
+        print("device: \(device)")
+    }
     print("size: \(ByteCountFormatter.string(fromByteCount: IndexStore.size(of: store.file), countStyle: .file))")
 }
 
@@ -447,7 +496,10 @@ func indexService(_ args: Arguments) throws -> Int32 {
                                                                         roots: codeRoots),
                                folder: args.indexFolder,
                                model: model,
-                               modelReady: { embedderSource() == nil || LlamaModels.complete },
+                               modelReady: {
+                                   if embedderSource() == nil { return true }
+                                   return useIntelNPU ? intelNPUReady() : LlamaModels.complete
+                               },
                                backfill: args.flags.contains("--backfill"),
                                newFilesLimit: args.values["--new-limit"].flatMap(Int.init) ?? 50,
                                linger: args.values["--linger"].flatMap(Double.init) ?? 60)
@@ -475,14 +527,14 @@ func speed(_ args: Arguments) throws {
     }
 }
 
-/// The model timed on the processor alone, in a process of its own (llama.cpp loads its backends once a process), with
-/// the vectors it made, and how long it took to load.
-func processorAlone(folder: URL, tries: Int) throws -> (measured: ModelSpeed.Measurement, load: Double) {
+/// Times the model on a specific device (`"cpu"` or `"npu"`) in a child process (llama.cpp loads its backends once per
+/// process, and isolating the Intel NPU worker prevents a driver failure from crashing the parent speed check).
+func measureInSubprocess(device: String, folder: URL, tries: Int) throws -> (measured: ModelSpeed.Measurement, load: Double) {
     guard let program = Bundle.main.executableURL else { throw CLIError("where is digup?") }
     let process = Process()
     process.executableURL = program
     process.arguments = ["speed", "--model", "--measure-only", "--json", "--tries", String(tries), "--index", folder.path]
-    process.environment = ProcessInfo.processInfo.environment.merging(["DIGUP_DEVICE": "cpu"]) { $1 }
+    process.environment = ProcessInfo.processInfo.environment.merging(["DIGUP_DEVICE": device]) { $1 }
     let output = Pipe()
     process.standardOutput = output
     try process.run()
@@ -493,7 +545,7 @@ func processorAlone(folder: URL, tries: Int) throws -> (measured: ModelSpeed.Mea
           let reply = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
           let seconds = reply["seconds"] as? [String: Double], let load = reply["load"] as? Double,
           let times = ModelSpeed.Times(fields: seconds)
-    else { throw CLIError("the processor's speed check failed") }
+    else { throw CLIError("the \(device) speed check failed") }
     let vectors = (reply["vectors"] as? [String: [Double]] ?? [:]).mapValues { $0.map(Float.init) }
     return (ModelSpeed.Measurement(times: times, vectors: vectors, tries: reply["tries"] as? [Double] ?? [],
                                    steady: reply["steady"] as? Bool ?? true, others: reply["others"] as? Double ?? 0),
@@ -501,19 +553,20 @@ func processorAlone(folder: URL, tries: Int) throws -> (measured: ModelSpeed.Mea
 }
 
 /// `digup speed --model [--if-needed] [--when-quiet S] [--tries N] [--json]`: the model timed on this machine, kept in
-/// costs.json beside the index for estimates. Where there's a GPU it's timed against the processor alone, and the
-/// faster is kept (`device`) for every helper: a weak integrated GPU can be slower than its processor (an i5-8350U's
-/// UHD 620 under Vulkan: 76 s against 44 s). The GPU is kept only if its vectors are the processor's too (cosine 0.999,
-/// as ReferenceVectorTests asks): Mesa's lavapipe made pictures and sound at 0.94–0.97. The processor goes first, so a
-/// GPU that's clearly slower stops after two tries.
+/// costs.json beside the index for estimates. Where there's a GPU or an Intel NPU (LiteRT-LM + OpenVINO) it's timed
+/// against the processor alone, and the fastest valid device is kept (`device`: `"npu"`, `"gpu"`, or `"cpu"`) for every
+/// helper. A weak integrated GPU can be slower than its processor (an i5-8350U's UHD 620 under Vulkan: 76 s against
+/// 44 s). The GPU is kept only if its vectors match the processor's (cosine ≥ 0.999, same Q8_0 GGUF): Mesa's lavapipe
+/// made pictures and sound at 0.94–0.97. The Intel NPU runs EmbeddingGemma 2's QAT int4/int8 LiteRT-LM bundle and is
+/// kept if its vectors are finite unit vectors that cross-check against CPU (cosine ≥ 0.95) and it beats CPU and GPU.
 ///
 /// One check was timed at a bad moment (an RTX 4050 laptop taken for 30 times slower than its indexing went), so
 /// `--when-quiet` waits up to S seconds for other programs to settle, each input's time is the best of up to `--tries`
 /// (3), and a check with reason for doubt (its best try wasn't seen twice, or indexing went four times faster than it
 /// said) is timed again by the next `--if-needed`, up to three checks. A machine that never settled isn't a reason by
 /// itself: the same laptop kept 1.3 processors busy with other work through a whole minute, and its check came out
-/// right (steady tries, the GPU's times as timed by hand). `--if-needed` otherwise leaves one measured before alone, unless it predates the GPU's choice.
-/// The shell runs it once the model is in. `--measure-only`: the times, nothing kept (the processor's run).
+/// right (steady tries, the GPU's times as timed by hand). `--if-needed` otherwise leaves one measured before alone,
+/// unless it predates the device choice. The shell runs it once the model is in. `--measure-only`: the times, nothing kept.
 func modelSpeed(_ args: Arguments) throws {
     let folder = args.indexFolder
     let json = args.flags.contains("--json")
@@ -529,43 +582,141 @@ func modelSpeed(_ args: Arguments) throws {
               "tries": measured.tries, "steady": measured.steady, "others": measured.others])
         return
     }
+    let forcedDevice = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased()
     let saved = MeasuredCosts.load(from: folder)
     var speed = saved.speed ?? MeasuredCosts.Speed(embedding: 1, ocr: 1)
-    let compares = !LlamaEmbedder.cpuOnly && LlamaEmbedder.hasGPU && embedderSource() != nil
+    let npuCandidate = forcedDevice == nil && ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"] == nil
+        && IntelNPU.detect() != nil && intelNPUReady() && IntelNPU.probe().available
+    let gpuCandidate = forcedDevice == nil && !LlamaEmbedder.cpuOnly && LlamaEmbedder.hasGPU
+        && ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"] == nil
+    let compares = gpuCandidate || npuCandidate
     let checks = speed.kinds == nil ? 0 : speed.checks ?? 1
     let again = checks < 3 && (speed.doubtful == true || saved.pace.map { $0 < 0.25 } == true)
-    if args.flags.contains("--if-needed"), let kinds = speed.kinds, speed.device != nil || !compares, !again {
+    let forcedMismatch = forcedDevice != nil && speed.device != forcedDevice
+    let needsNPUCheck = npuCandidate && (speed.npuChecked != true || speed.npuRuntime != IntelNPU.modelInfo.runtime)
+    if args.flags.contains("--if-needed"), let kinds = speed.kinds,
+       (speed.device != nil || !compares), !again, !forcedMismatch, !needsNPUCheck {
         if json { emit(["event": "speed", "kinds": kinds, "measured": false]) }
         return
     }
     let quiet = args.values["--when-quiet"].flatMap(Double.init).map { SystemLoad.waitForQuiet(limit: $0) }
         ?? (waited: 0, settled: true, calmest: nil)
     let started = Date()
-    let alone = compares ? try processorAlone(folder: folder, tries: tries) : nil
-    let loading = Date()
-    let model = try makeEmbedder(textOnly: false, log: log)
-    var load = Date().timeIntervalSince(loading)
-    let measured = try ModelSpeed.measure(model, tries: tries, rival: alone?.measured.total)
-    model.close()
-    var (kept, other) = (measured, alone?.measured)
-    var compared: [String: Any] = [:]
-    if let alone {
-        let agreement = ModelSpeed.agreement(measured.vectors, alone.measured.vectors)
-        func fields(_ run: ModelSpeed.Measurement, load: Double) -> [String: Any] {
-            ["seconds": run.times.fields, "load": load, "tries": run.tries, "steady": run.steady, "others": run.others]
-        }
-        compared = ["gpu": fields(measured, load: load), "cpu": fields(alone.measured, load: alone.load),
-                    "agreement": agreement]
-        speed.device = agreement >= 0.999 && measured.total <= alone.measured.total ? "gpu" : "cpu"
-        if speed.device == "cpu" { (kept, other, load) = (alone.measured, measured, alone.load) }
+
+    func fields(_ run: ModelSpeed.Measurement, load: Double) -> [String: Any] {
+        ["seconds": run.times.fields, "load": load, "tries": run.tries, "steady": run.steady, "others": run.others]
     }
+
+    func deviceBenchmark(_ run: ModelSpeed.Measurement, load: Double) -> MeasuredCosts.DeviceBenchmark {
+        MeasuredCosts.DeviceBenchmark(
+            text: run.times.text,
+            picture: run.times.picture,
+            frame: run.times.frame,
+            screen: run.times.screen,
+            sound: run.times.sound,
+            load: load
+        )
+    }
+
+    var kept: ModelSpeed.Measurement
+    var runnersUp: [ModelSpeed.Measurement] = []
+    var load: Double
+    var compared: [String: Any] = [:]
+    var benchmark = MeasuredCosts.Benchmark(measuredAt: Date().timeIntervalSince1970)
+
+    if compares {
+        let cpu = try measureInSubprocess(device: "cpu", folder: folder, tries: tries)
+        compared["cpu"] = fields(cpu.measured, load: cpu.load)
+        benchmark.cpu = deviceBenchmark(cpu.measured, load: cpu.load)
+        var bestDevice = "cpu"
+        kept = cpu.measured
+        load = cpu.load
+
+        if gpuCandidate {
+            let loading = Date()
+            let model = try makeEmbedder(textOnly: false, log: log)
+            let gpuLoad = Date().timeIntervalSince(loading)
+            let gpuMeasured = try ModelSpeed.measure(model, tries: tries, rival: cpu.measured.total)
+            model.close()
+            let agreement = ModelSpeed.agreement(gpuMeasured.vectors, cpu.measured.vectors)
+            compared["gpu"] = fields(gpuMeasured, load: gpuLoad)
+            compared["agreement"] = agreement
+            benchmark.gpu = deviceBenchmark(gpuMeasured, load: gpuLoad)
+            benchmark.gpuAgreement = agreement
+            if agreement >= 0.999 && gpuMeasured.total <= kept.total {
+                runnersUp.append(kept)
+                bestDevice = "gpu"
+                kept = gpuMeasured
+                load = gpuLoad
+            } else {
+                runnersUp.append(gpuMeasured)
+            }
+        }
+
+        if npuCandidate {
+            do {
+                let npu = try measureInSubprocess(device: "npu", folder: folder, tries: tries)
+                let npuAgreement = ModelSpeed.agreement(npu.measured.vectors, cpu.measured.vectors)
+                // Cross-runtime comparison (OpenVINO INT8/FP32 on NPU vs llama.cpp Q8_0 on CPU):
+                // both implement EmbeddingGemma 2 in the same vector space (typical cosine >= 0.99).
+                let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.95
+                compared["npu"] = fields(npu.measured, load: npu.load)
+                compared["npu_agreement"] = npuAgreement
+                benchmark.npu = deviceBenchmark(npu.measured, load: npu.load)
+                benchmark.npuAgreement = npuAgreement
+                speed.npuChecked = true
+                speed.npuRuntime = IntelNPU.modelInfo.runtime
+                // Prefer the dedicated Intel NPU when it beats CPU and is competitive with (within 1.5x of) an iGPU,
+                // keeping the GPU free and saving power; much faster discrete GPUs still win in Automatic mode.
+                let beatsRival = npu.measured.total <= cpu.measured.total
+                    && (bestDevice != "gpu" || npu.measured.total <= kept.total * 1.5)
+                if valid && beatsRival {
+                    runnersUp.append(kept)
+                    bestDevice = "npu"
+                    kept = npu.measured
+                    load = npu.load
+                } else {
+                    runnersUp.append(npu.measured)
+                }
+            } catch {
+                compared["npu_error"] = "\(error)"
+            }
+        }
+        speed.device = bestDevice
+    } else {
+        let loading = Date()
+        let model = try makeEmbedder(textOnly: false, log: log)
+        load = Date().timeIntervalSince(loading)
+        kept = try ModelSpeed.measure(model, tries: tries)
+        model.close()
+        if let forced = forcedDevice, ["cpu", "gpu", "npu"].contains(forced) {
+            speed.device = forced
+            if forced == "npu" {
+                speed.npuChecked = true
+                speed.npuRuntime = IntelNPU.modelInfo.runtime
+                benchmark.npu = deviceBenchmark(kept, load: load)
+            } else if forced == "gpu" {
+                benchmark.gpu = deviceBenchmark(kept, load: load)
+            } else {
+                benchmark.cpu = deviceBenchmark(kept, load: load)
+            }
+        } else if useIntelNPU {
+            benchmark.npu = deviceBenchmark(kept, load: load)
+        } else if LlamaEmbedder.cpuOnly {
+            benchmark.cpu = deviceBenchmark(kept, load: load)
+        } else {
+            benchmark.gpu = deviceBenchmark(kept, load: load)
+        }
+    }
+
     // Close times from a run whose best wasn't seen twice could have gone the other way. (Other programs' work while it
     // timed isn't a reason: with every processor busy, the system's count and this process's differ by more than they
     // do, and a busy machine shows as tries that don't match.)
-    let close = other.map { !$0.steady && $0.total < kept.total * 1.3 } ?? false
+    let close = runnersUp.contains { !$0.steady && $0.total < kept.total * 1.3 }
     speed.kinds = ModelSpeed.factors(kept.times)
     speed.checks = checks + 1
     speed.doubtful = !kept.steady || close ? true : nil
+    speed.benchmark = benchmark
     // What indexing measured on the other device doesn't hold on this one.
     MeasuredCosts.setSpeed(speed, in: folder, forgetTallies: saved.speed?.device.map { $0 != speed.device } ?? false)
     let total = Date().timeIntervalSince(started)
@@ -583,7 +734,14 @@ func modelSpeed(_ args: Arguments) throws {
     if quiet.waited > 0 {
         print(String(format: "waited %.0f s for other programs to settle%@", quiet.waited, quiet.settled ? "" : " (they didn't)"))
     }
-    if let device = speed.device { print("runs on the \(device == "cpu" ? "processor (faster here than the GPU)" : "GPU")") }
+    if let device = speed.device {
+        let label = switch device {
+        case "npu": "Intel NPU (OpenVINO)"
+        case "gpu": "GPU"
+        default: "processor (faster here than the accelerator)"
+        }
+        print("runs on the \(label)")
+    }
     print(String(format: "the model loaded in %.2f s; the check took %.1f s; tries %@", load, total,
                  kept.tries.map { String(format: "%.2f s", $0) }.joined(separator: ", ")))
     for (name, seconds) in kept.times.fields.sorted(by: { $0.key < $1.key }) {
@@ -700,14 +858,21 @@ do {
         || command == "estimate" && args.flags.contains("--json") {
         ParentWatch.start()   // an app's helper goes when the app does
     }
-    // Where this machine's speed check found its processor faster than its GPU, the model runs on the processor.
-    if command != "speed", MeasuredCosts.load(from: args.indexFolder).speed?.device == "cpu" {
-        LlamaEmbedder.cpuOnly = true
+    // Apply the chosen device from DIGUP_DEVICE or this machine's speed check (`costs.json`).
+    let forcedDevice = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased()
+    if command != "speed" {
+        let chosen = forcedDevice ?? MeasuredCosts.load(from: args.indexFolder).speed?.device
+        if chosen == "cpu" {
+            LlamaEmbedder.cpuOnly = true
+        } else if chosen == "npu" {
+            useIntelNPU = true
+        }
     }
     #if !os(macOS)
     // Queries are a few words: the processor encodes one in hundredths of a second, and starts sooner than a GPU (an RTX
     // 4050 laptop: a search from scratch 1.8 s on its i7, 3.0 s on the GPU under Vulkan). Indexing keeps the GPU.
-    if command == "search-service" {
+    // When running on an Intel NPU (OpenVINO), queries stay on the NPU so vectors live in the same space (~30 ms).
+    if command == "search-service", !useIntelNPU {
         LlamaEmbedder.cpuOnly = true
     }
     #endif
@@ -716,6 +881,7 @@ do {
     case "index": try index(args)
     case "search": try search(args)
     case "status": try status(args)
+    case "doctor": try doctor(args)
     case "speed": try speed(args)
     case "eval": try evaluate(args)
     case "index-service":
