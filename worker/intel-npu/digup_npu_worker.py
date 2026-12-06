@@ -28,6 +28,7 @@ import json
 import math
 import os
 import platform
+import re
 import sys
 import time
 import wave
@@ -102,6 +103,29 @@ DEFAULT_SPECIAL_IDS = {
 }
 
 _AUDIO_TABLES_CACHE: tuple[np.ndarray, np.ndarray] | None = None
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def configure_stdio() -> None:
+    """Force UTF-8 on stdio streams (Windows `-I` mode defaults pipes to cp1252)."""
+    for name, errors in (("stdin", "replace"), ("stdout", "strict"), ("stderr", "replace")):
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors=errors)
+            except Exception:
+                pass
+
+
+def sanitize_text(text: Any) -> str:
+    """Coerce input to a valid UTF-8 str so Rust `tokenizers` never fails on lone surrogates or non-str values."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    if _SURROGATE_RE.search(text):
+        text = _SURROGATE_RE.sub("\ufffd", text)
+    return text
 
 
 def log(*parts: Any) -> None:
@@ -203,7 +227,8 @@ def resolve_model_dir(model_arg: str) -> Path:
 
 def encode_fixed_text(tokenizer: Any, text: str, length: int) -> tuple[np.ndarray, np.ndarray]:
     """Tokenize text to exact static `length`, truncating before post-processing so <bos>/<eos> survive."""
-    enc = tokenizer.encode(text, add_special_tokens=False)
+    clean = sanitize_text(text)
+    enc = tokenizer.encode(clean, add_special_tokens=False)
     post = getattr(tokenizer, "post_processor", None)
     added = 2
     if post is not None and hasattr(post, "num_special_tokens_to_add"):
@@ -236,7 +261,8 @@ def encode_fixed_text(tokenizer: Any, text: str, length: int) -> tuple[np.ndarra
 
 def text_fits(tokenizer: Any, text: str, length: int) -> bool:
     """Return True if `text` plus special tokens fits within `length` without truncation."""
-    enc = tokenizer.encode(text, add_special_tokens=False)
+    clean = sanitize_text(text)
+    enc = tokenizer.encode(clean, add_special_tokens=False)
     post = getattr(tokenizer, "post_processor", None)
     added = 2
     if post is not None and hasattr(post, "num_special_tokens_to_add"):
@@ -572,13 +598,14 @@ class OpenVINONPUEmbedder:
     def embed_texts(self, texts: list[str]) -> list[np.ndarray]:
         vectors: list[np.ndarray] = []
         for text in texts:
-            if text_fits(self.tokenizer, text, QUERY_LEN):
+            clean = sanitize_text(text)
+            if text_fits(self.tokenizer, clean, QUERY_LEN):
                 compiled, req = self._load_stage("text_q32", "model_text_q32.onnx", allow_cpu_fallback=False)
                 length = QUERY_LEN
             else:
                 compiled, req = self._load_stage("text_d256", "model_text_d256.onnx", allow_cpu_fallback=False)
                 length = DOC_LEN
-            ids, mask = encode_fixed_text(self.tokenizer, text, length)
+            ids, mask = encode_fixed_text(self.tokenizer, clean, length)
             req.infer({"input_ids": ids, "attention_mask": mask})
             vectors.append(self._extract_sentence_embedding(compiled, req))
         return vectors
@@ -700,6 +727,7 @@ def serve(embedder: Any) -> int:
         try:
             req = json.loads(line)
         except json.JSONDecodeError as error:
+            log(f"bad json on stdin: {error}")
             reply({"id": None, "ok": False, "error": f"bad json: {error}"})
             continue
 
@@ -712,7 +740,13 @@ def serve(embedder: Any) -> int:
             if op == "info":
                 reply({"id": req_id, "ok": True, "info": embedder.info})
                 continue
-            inputs = req.get("inputs") or []
+            raw_inputs = req.get("inputs")
+            if raw_inputs is None:
+                inputs = []
+            elif isinstance(raw_inputs, list):
+                inputs = raw_inputs
+            else:
+                inputs = [raw_inputs]
             if op == "text":
                 vecs = embedder.embed_texts(inputs)
                 reply(
@@ -752,6 +786,7 @@ def serve(embedder: Any) -> int:
             else:
                 reply({"id": req_id, "ok": False, "error": f"unknown op: {op}"})
         except Exception as error:
+            log(f"op={op!r} id={req_id} failed: {type(error).__name__}: {error}")
             reply({"id": req_id, "ok": False, "error": f"{type(error).__name__}: {error}"})
     return 0
 
@@ -768,6 +803,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     args = parse_args(argv)
     if args.probe:
         result = probe_npu()

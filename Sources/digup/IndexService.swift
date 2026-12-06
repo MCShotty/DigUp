@@ -399,6 +399,11 @@ final class SharedEmbedder: @unchecked Sendable {
 /// The app may be gone by now (it quit while this helper lingered): a closed pipe is an error to ignore here, not the
 /// exception that `write(_:)` raises, which used to crash the helper on its way out.
 func emit(_ fields: [String: Any]) {
+    if fields["event"] as? String == "error", let message = fields["message"] as? String {
+        let fatal = (fields["fatal"] as? Bool) == true ? " (fatal)" : ""
+        let line = "[index-service] error\(fatal): \(message)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
     guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
     try? FileHandle.standardOutput.write(contentsOf: data + [0x0A])
 }

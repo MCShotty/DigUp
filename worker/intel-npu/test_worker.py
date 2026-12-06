@@ -341,6 +341,50 @@ class IntelNPUWorkerTests(unittest.TestCase):
                 self.assertIn("vision_encoder_static_140.onnx", [c[0] for c in compiled_calls])
                 self.assertIn("model_image_140.onnx", [c[0] for c in compiled_calls])
 
+    def test_sanitize_text_handles_lone_surrogates_and_non_str(self) -> None:
+        self.assertEqual(worker.sanitize_text(None), "")
+        self.assertEqual(worker.sanitize_text(42), "42")
+        self.assertEqual(worker.sanitize_text("hello 🚀 world"), "hello 🚀 world")
+        self.assertEqual(worker.sanitize_text("bad \ud83d surrogate \udfff end"), "bad \ufffd surrogate \ufffd end")
+
+        class _StrictUTF8Tokenizer(_FakeTokenizer):
+            def encode(self, text: str, add_special_tokens: bool = True) -> _FakeEncoding:
+                if not isinstance(text, str):
+                    raise TypeError("TextInputSequence must be str")
+                try:
+                    text.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise TypeError("TextInputSequence must be str") from exc
+                return super().encode(text, add_special_tokens=add_special_tokens)
+
+        tok = _StrictUTF8Tokenizer()
+        broken = "title: pdf | text: hello \ud800 world \udc00"
+        self.assertTrue(worker.text_fits(tok, broken, 32))
+        ids, mask = worker.encode_fixed_text(tok, broken, 32)
+        self.assertEqual(ids.shape, (1, 32))
+        self.assertEqual(mask.shape, (1, 32))
+        self.assertEqual(ids[0, 0], 2)
+
+    def test_serve_logs_errors_to_stderr(self) -> None:
+        class _FailingEmbedder(_FakeEmbedder):
+            def embed_texts(self, texts: list[str]) -> list[np.ndarray]:
+                raise RuntimeError("boom")
+
+        stdin = io.StringIO(json.dumps({"id": 7, "op": "text", "inputs": ["hi"]}) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(worker.sys, "stdin", stdin),
+            mock.patch.object(worker.sys, "stdout", stdout),
+            mock.patch.object(worker.sys, "stderr", stderr),
+        ):
+            code = worker.serve(_FailingEmbedder())
+        self.assertEqual(code, 0)
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        self.assertFalse(lines[1]["ok"])
+        self.assertIn("RuntimeError: boom", lines[1]["error"])
+        self.assertIn("RuntimeError: boom", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
