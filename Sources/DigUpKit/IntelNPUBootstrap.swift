@@ -69,7 +69,7 @@ public enum IntelNPUBootstrap {
         // If a pre-bundled or user-configured external worker directory already has both script and Python, use it
         // directly. Managed installs under `target` fall through to validate `runtimeStamp` so upgrades refresh packages.
         if let existing = IntelNPU.workerDirectory(environment: environment),
-           existing.standardizedFileURL.path != target.standardizedFileURL.path,
+           !samePath(existing, target),
            IntelNPU.pythonExecutable(in: existing, environment: environment) != nil {
             return existing
         }
@@ -103,6 +103,9 @@ public enum IntelNPUBootstrap {
         uvEnv["UV_PYTHON_INSTALL_DIR"] = pythonDir.path
         uvEnv["UV_PYTHON_DOWNLOADS"] = "automatic"
         uvEnv["UV_CACHE_DIR"] = cacheDir.path
+        // Use the OS certificate store so uv works behind antivirus HTTPS inspection and corporate/school proxies.
+        uvEnv["UV_SYSTEM_CERTS"] = "true"
+        uvEnv["UV_NATIVE_TLS"] = "true"
 
         onStage("installing_python")
         let venvDir = target.appendingPathComponent(".venv")
@@ -136,7 +139,7 @@ public enum IntelNPUBootstrap {
         }
         let fm = FileManager.default
         let destScript = target.appendingPathComponent("digup_npu_worker.py")
-        if sourceScript.standardizedFileURL.path != destScript.standardizedFileURL.path {
+        if !samePath(sourceScript, destScript) {
             let sourceData = try Data(contentsOf: sourceScript)
             let destData = try? Data(contentsOf: destScript)
             if sourceData != destData {
@@ -277,6 +280,21 @@ public enum IntelNPUBootstrap {
             }
         }
         return nil
+    }
+
+    private static func samePath(_ a: URL, _ b: URL) -> Bool {
+        func normalize(_ url: URL) -> String {
+            var p = url.standardizedFileURL.path
+            while p.count > 1 && (p.hasSuffix("/") || p.hasSuffix("\\")) {
+                p.removeLast()
+            }
+            #if os(Windows)
+            return p.lowercased()
+            #else
+            return p
+            #endif
+        }
+        return normalize(a) == normalize(b)
     }
 
     private final class OutcomeBox: @unchecked Sendable {

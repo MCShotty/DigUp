@@ -2145,9 +2145,9 @@ fn model_event(app: &AppHandle, event: Value) {
             let (bytes, total) = (event["all_bytes"].as_f64().unwrap_or(0.0), event["all_total"].as_f64().unwrap_or(1.0));
             json!({"state": "downloading", "bytes": bytes, "total": total})
         }
-        "file" => json!({"state": "downloading", "from": event["from"]}),
+        "file" => json!({"state": "downloading", "from": event["from"], "bytes": before["bytes"], "total": before["total"]}),
         "npu_setup" => json!({"state": "npu_setup", "stage": event["stage"]}),
-        "verifying" => json!({"state": "checking"}),
+        "verifying" => json!({"state": "checking", "bytes": before["bytes"], "total": before["total"]}),
         "waiting" => json!({"state": "waiting"}),
         // Where it got to stays shown while it waits to try again.
         "retry" => json!({"state": "downloading", "bytes": before["bytes"], "total": before["total"], "problem": event["message"]}),

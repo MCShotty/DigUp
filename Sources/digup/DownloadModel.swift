@@ -66,7 +66,9 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
         }
         emit(["event": "file", "name": file.name, "bytes": file.bytes, "from": "download"])
         var failures = 0
+        let partialPath = folder.appendingPathComponent(file.name + ".partial")
         while true {
+            let beforeBytes = FileFetcher.size(of: partialPath)
             switch fetch(file, into: folder, before: done, totalBytes: totalBytes) {
             case .downloaded(let partial):
                 emit(["event": "verifying", "name": file.name])
@@ -84,13 +86,16 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                 try FileManager.default.moveItem(at: partial, to: final)
                 done += file.bytes
             case .failed(let message, let retry):
-                failures += 1
+                let afterBytes = FileFetcher.size(of: partialPath)
+                let progressed = afterBytes > beforeBytes
+                failures = progressed ? 1 : failures + 1
                 guard retry, failures <= 20 else {
                     emit(["event": "error", "message": message])
                     return 1
                 }
-                // A flaky link resumes where it stopped: 2, 4, 8 … seconds apart, a minute at most.
-                let seconds = min(60, 1 << min(failures, 6))
+                // A flaky link resumes where it stopped; keep retry snappy (1 s) when bytes moved forward,
+                // otherwise back off 2, 4, 8 … up to 60 s.
+                let seconds = progressed ? 1 : min(60, 1 << min(failures, 6))
                 emit(["event": "retry", "message": message, "seconds": seconds])
                 Thread.sleep(forTimeInterval: Double(seconds))
                 continue

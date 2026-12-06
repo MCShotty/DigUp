@@ -36,6 +36,8 @@ fi
 
 echo "Setting up Intel NPU worker in $VENV..."
 if command -v uv > /dev/null 2>&1; then
+  export UV_SYSTEM_CERTS=true
+  export UV_NATIVE_TLS=true
   if [[ -n $STAGE ]]; then
     export UV_PYTHON_INSTALL_DIR="$WORKER_DIR/python"
     export UV_PYTHON_DOWNLOADS=automatic
