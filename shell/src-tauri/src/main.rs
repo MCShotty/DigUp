@@ -31,8 +31,8 @@ use serde_json::{json, Value};
 use settings::Settings;
 use status::Status;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -49,6 +49,19 @@ const CENTERED_PANEL: &str = "panel-centered";
 const FIELD_HEIGHT: f64 = 56.0;
 /// The window's label.
 const WINDOW: &str = "main";
+/// Total size of pinned GGUF models (`ModelFiles.totalBytes` in ModelFiles.swift).
+const GGUF_MODEL_BYTES: u64 = 309_855_456 + 554_821_024;
+/// Additional size of pinned OpenVINO ONNX models downloaded on Intel NPU PCs (`ModelFiles.IntelNPU.all`).
+const INTEL_NPU_MODEL_BYTES: u64 = 32_170_510 + 273_296_384 + 713_465 + 713_467 + 713_473 + 713_476 + 713_476
+    + 671_026_176 + 121_269 + 121_271 + 295_154_176 + 240_579;
+/// TTL for cached `digup doctor --json` output (refreshed on demand or after device/benchmark changes).
+const DOCTOR_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Hard wall-clock timeout for a single `digup doctor --json` invocation.
+const DOCTOR_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn expected_model_bytes(has_npu: bool) -> u64 {
+    if has_npu { GGUF_MODEL_BYTES + INTEL_NPU_MODEL_BYTES } else { GGUF_MODEL_BYTES }
+}
 
 /// What the commands and events share.
 struct Shell {
@@ -73,6 +86,8 @@ struct Shell {
     status: Mutex<Status>,
     /// Live search/indexing performance telemetry and recent errors (metrics.rs).
     metrics: Mutex<metrics::Metrics>,
+    /// Cached `digup doctor --json` output with timestamp (60s TTL; cleared on device switch / benchmark).
+    doctor_cache: Mutex<Option<(Instant, Value)>>,
     watcher: Mutex<Option<FolderWatcher>>,
     /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
     code_watcher: Mutex<Option<FolderWatcher>>,
@@ -94,6 +109,8 @@ struct Shell {
     reloaded: Mutex<Instant>,
     /// When the index helper's watchdog ended it lately (on a file whose reading ran away).
     watchdog_stops: Mutex<Vec<Instant>>,
+    /// When the index helper exited unexpectedly (non-zero crash), for bounded self-healing retries.
+    crash_stops: Mutex<Vec<Instant>>,
     /// The window's size inside its frame, as its page last reported it (GTK's own counts its title bar and shadow).
     window_inner: Mutex<Option<(f64, f64)>>,
     /// A search the panel hands the window (its query, and the kind of results to show): taken when the window opens.
@@ -107,16 +124,54 @@ struct Shell {
     measuring: AtomicBool,
     /// User explicitly switched compute device in Settings: skip the 60 s quiet wait on the next speed check.
     device_switch: AtomicBool,
+    /// Another forced speed check was requested (e.g. device switch) while a benchmark was already running.
+    speed_rerun: AtomicBool,
     /// The model download was run once more after it ended without a final word (model_event).
     model_rerun: AtomicBool,
     /// Folder estimates running (setup's list): the speed check waits for them, for the same reason.
     estimating: AtomicUsize,
-    /// A folder was taken out: the next index helper drops its files from the index (`--prune`).
-    prune: AtomicBool,
+    /// Monotonic generation counters for folder removal pruning (`--prune`): cleared only after `index.run` succeeds.
+    prune_gen: AtomicU64,
+    pruned_gen: AtomicU64,
     logs: PathBuf,
 }
 
 impl Shell {
+    fn mark_prune(&self) {
+        self.prune_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn needs_prune(&self) -> bool {
+        self.prune_gen.load(Ordering::SeqCst) > self.pruned_gen.load(Ordering::SeqCst)
+    }
+
+    fn complete_prune(&self, generation: u64) {
+        self.pruned_gen.fetch_max(generation, Ordering::SeqCst);
+    }
+
+    fn folders_from(&self, settings: &Settings) -> Vec<String> {
+        if !self.options.roots.is_empty() {
+            return self.options.roots.iter().map(|root| root.display().to_string()).collect();
+        }
+        settings.folders.clone()
+    }
+
+    fn code_folders_from(&self, settings: &Settings) -> Vec<String> {
+        if !self.options.code_roots.is_empty() {
+            return self.options.code_roots.iter().map(|root| root.display().to_string()).collect();
+        }
+        settings.code_folders.clone()
+    }
+
+    fn helper_env_from(&self, settings: &Settings) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> =
+            self.options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
+        if let Some(device) = settings.effective_device() {
+            env.push(("DIGUP_DEVICE".to_string(), device.to_string()));
+        }
+        env
+    }
+
     /// The folders searched: the launch arguments' in dev runs, else the settings'.
     fn folders(&self) -> Vec<String> {
         if !self.options.roots.is_empty() {
@@ -173,13 +228,8 @@ impl Shell {
 
     /// What every helper gets: where the model is, and `DIGUP_DEVICE` when the person picked a specific device.
     fn helper_env(&self) -> Vec<(String, String)> {
-        let mut env: Vec<(String, String)> =
-            self.options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
         let settings = self.settings.lock().unwrap();
-        if let Some(device) = settings.effective_device() {
-            env.push(("DIGUP_DEVICE".to_string(), device.to_string()));
-        }
-        env
+        self.helper_env_from(&settings)
     }
 
     fn launch(&self, args: Vec<String>, log: &str) -> Launch {
@@ -196,17 +246,36 @@ impl Shell {
         self.options.index.iter().flat_map(|index| ["--index".to_string(), index.display().to_string()]).collect()
     }
 
-    /// `index-service` for the folders as they are now.
-    fn index_launch(&self) -> Launch {
+    /// Arguments for `search-service` matching the current settings/options (kept in sync via `SearchService::set_args`).
+    fn search_args(&self) -> Vec<String> {
         let settings = self.settings.lock().unwrap().clone();
+        let mut args = vec!["search-service".to_string()];
+        args.extend(self.index_arguments());
+        args.extend(folder_arguments(&settings, &self.code_folders_from(&settings)));
+        args.extend(self.folders_from(&settings));
+        args
+    }
+
+    /// `index-service` for the folders as they are now, plus the prune generation if `--prune` was requested.
+    fn index_launch(&self) -> (Launch, Option<u64>) {
+        let settings = self.settings.lock().unwrap().clone();
+        let generation = self.prune_gen.load(Ordering::SeqCst);
+        let wants_prune = generation > self.pruned_gen.load(Ordering::SeqCst);
         let mut args = vec!["index-service".to_string(), "--backfill".to_string()];
-        if self.prune.swap(false, Ordering::SeqCst) {
+        if wants_prune {
             args.push("--prune".into());
         }
         args.extend(self.index_arguments());
-        args.extend(folder_arguments(&settings, &self.code_folders()));
-        args.extend(self.folders());
-        self.launch(args, "index.log")
+        args.extend(folder_arguments(&settings, &self.code_folders_from(&settings)));
+        args.extend(self.folders_from(&settings));
+        let launch = Launch {
+            program: self.options.helper.clone(),
+            args,
+            env: self.helper_env_from(&settings),
+            log: Some(self.logs.join("index.log")),
+            background: true,
+        };
+        (launch, wants_prune.then_some(generation))
     }
 
     /// Where the code index is (deleted when code search is turned off).
@@ -235,14 +304,27 @@ impl Shell {
         !cfg!(target_os = "macos") && !self.dev_run()
     }
 
-    /// What the pages show about indexing and the model (status.rs).
+    /// What the pages show about indexing and the model (status.rs). Locks `settings`, `model_state`, `status`, and
+    /// `updates` strictly one at a time to prevent lock-order inversions.
     fn snapshot(&self) -> Value {
+        let (has_folders, has_code) = {
+            let settings = self.settings.lock().unwrap();
+            let folders = !self.folders_from(&settings).is_empty();
+            let code = !self.code_folders_from(&settings).is_empty();
+            (folders || code, code)
+        };
         let model = self.model_state.lock().unwrap().clone();
-        let mut snapshot = self.status.lock().unwrap().snapshot(!self.folders().is_empty(), &model);
-        snapshot["hasCode"] = json!(!self.code_folders().is_empty());
+        let mut snapshot = self.status.lock().unwrap().snapshot(has_folders, &model);
+        snapshot["hasCode"] = json!(has_code);
         snapshot["update"] = self.updates.snapshot();
         snapshot
     }
+}
+
+/// Clears active indexing indicators in `status` and `metrics` whenever `index-service` is stopped intentionally.
+fn clear_index_active(shell: &Shell) {
+    shell.status.lock().unwrap().clear_active();
+    shell.metrics.lock().unwrap().clear_current_file();
 }
 
 /// What both helpers are told besides the folders: what's skipped in them, and code search's folders.
@@ -345,23 +427,45 @@ fn merge_local_hits(file_reply: Result<Value, String>, mut local_hits: Vec<Value
                 .unwrap_or(file_hits.len())
                 .min(file_hits.len());
             let (strong_files, weaker_files) = file_hits.split_at(file_strong);
-            let (top_local, rest_local): (Vec<Value>, Vec<Value>) = local_hits
-                .into_iter()
-                .partition(|hit| hit.get("score").and_then(Value::as_f64).unwrap_or(0.0) >= 0.84);
-            let strong_total = top_local.len() + strong_files.len() + rest_local.len();
-            let mut merged = Vec::with_capacity(strong_total + weaker_files.len());
+            let mut top_local = Vec::new();
+            let mut mid_local = Vec::new();
+            let mut weak_local = Vec::new();
+            for hit in local_hits {
+                let score = hit.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                if score >= 0.90 {
+                    top_local.push(hit);
+                } else if score >= 0.75 {
+                    mid_local.push(hit);
+                } else {
+                    weak_local.push(hit);
+                }
+            }
+            let strong_total = top_local.len() + strong_files.len() + mid_local.len();
+            let mut merged = Vec::with_capacity(strong_total + weaker_files.len() + weak_local.len());
             merged.extend(top_local);
             merged.extend_from_slice(strong_files);
-            merged.extend(rest_local);
+            merged.extend(mid_local);
             merged.extend_from_slice(weaker_files);
+            merged.extend(weak_local);
             reply["hits"] = Value::Array(merged);
             reply["strong"] = json!(strong_total);
             reply
         }
         Err(_) => {
-            let count = local_hits.len();
-            json!({ "hits": local_hits, "strong": count, "meaning": false })
+            let strong = local_hits
+                .iter()
+                .take_while(|hit| hit.get("score").and_then(Value::as_f64).unwrap_or(0.0) >= 0.75)
+                .count();
+            json!({ "hits": local_hits, "strong": strong, "meaning": false })
         }
+    }
+}
+
+struct EstimateGuard(Arc<Shell>);
+
+impl Drop for EstimateGuard {
+    fn drop(&mut self) {
+        self.0.estimating.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -375,8 +479,9 @@ async fn estimate(shell: State<'_, Arc<Shell>>, folders: Vec<String>, code: Opti
     // The index's costs.json: what indexing costs on this computer, once it has indexed enough.
     let index = shell.index_arguments();
     shell.estimating.fetch_add(1, Ordering::SeqCst);
+    let _guard = EstimateGuard(shell.inner().clone());
     let answers = tauri::async_runtime::spawn_blocking(move || {
-        let mut command = std::process::Command::new(&helper);
+        let mut command = helper::command(&helper);
         command.arg("estimate").args(&folders).args(&index).args(&code).arg("--json");
         #[cfg(windows)]
         {
@@ -390,38 +495,47 @@ async fn estimate(shell: State<'_, Arc<Shell>>, folders: Vec<String>, code: Opti
         Ok(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
     })
     .await;
-    shell.estimating.fetch_sub(1, Ordering::SeqCst);
     answers.map_err(|error| error.to_string())?
 }
 
 /// What the setup window starts from: the folders it offers, the hotkey, the model, the folders already chosen.
 #[tauri::command]
-fn setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
-    let offered: Vec<PathBuf> = match &shell.options.offered {
-        Some(folders) => folders.clone(),
-        None => {
-            let paths = app.path();
-            [paths.document_dir(), paths.picture_dir(), paths.video_dir(), paths.audio_dir(), paths.desktop_dir(),
-             paths.download_dir()]
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|folder| folder.is_dir())
-                .collect()
-        }
-    };
-    json!({
-        "offered": offered.iter().map(|folder| folder.display().to_string()).collect::<Vec<_>>(),
-        "chosen": shell.folders(),
-        "skipped": shell.settings.lock().unwrap().skipped.clone(),
-        // A first launch asks about code search too when there's code (a step after the folders).
-        "codeOffered": if shell.is_set_up() { Vec::new() } else { offered_code(&app, &shell) },
-        "setUp": shell.is_set_up(),
-        "hotkey": shell.hotkey_text(),
-        "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
-        "model": shell.model_state.lock().unwrap().clone(),
-        "state": shell.snapshot(),
-        "auto": shell.options.debug_setup,
+async fn setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+    let shell = shell.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let offered: Vec<PathBuf> = match &shell.options.offered {
+            Some(folders) => folders.clone(),
+            None => {
+                let paths = app.path();
+                [paths.document_dir(), paths.picture_dir(), paths.video_dir(), paths.audio_dir(), paths.desktop_dir(),
+                 paths.download_dir()]
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|folder| folder.is_dir())
+                    .collect()
+            }
+        };
+        let has_npu = has_intel_npu();
+        let set_up = shell.is_set_up();
+        let skipped = shell.settings.lock().unwrap().skipped.clone();
+        json!({
+            "offered": offered.iter().map(|folder| folder.display().to_string()).collect::<Vec<_>>(),
+            "chosen": shell.folders(),
+            "skipped": skipped,
+            // A first launch asks about code search too when there's code (a step after the folders).
+            "codeOffered": if set_up { Vec::new() } else { offered_code(&app, &shell) },
+            "setUp": set_up,
+            "hotkey": shell.hotkey_text(),
+            "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
+            "model": shell.model_state.lock().unwrap().clone(),
+            "hasIntelNpu": has_npu,
+            "expectedModelBytes": expected_model_bytes(has_npu),
+            "state": shell.snapshot(),
+            "auto": shell.options.debug_setup,
+        })
     })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Folders chosen in the system's folder picker (none when it's cancelled).
@@ -439,13 +553,18 @@ async fn pick_folders(app: AppHandle) -> Vec<String> {
 /// once (once the model is in), while the rest of setup goes on, as on the Mac. `skipped`: folders inside them that
 /// aren't searched.
 #[tauri::command]
-fn apply_setup_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
+async fn apply_setup_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
     -> Result<(), String> {
-    {
+    let removed = {
         let mut settings = shell.settings.lock().unwrap();
+        let removed = settings.folders.iter().any(|old| !folders.iter().any(|cur| watcher::same_path(old, cur)));
         settings.folders = folders;
         settings.skipped = skipped;
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        removed
+    };
+    if removed {
+        shell.mark_prune();
     }
     apply_folders(&app);
     Ok(())
@@ -756,7 +875,8 @@ fn main() {
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
             set_copilot_key, set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses,
-            diagnostics_snapshot, copy_diagnostics, open_logs_folder, rerun_speed_check
+            metrics_snapshot, diagnostics_info, diagnostics_snapshot, copy_diagnostics, open_logs_folder, rerun_speed_check,
+            retry_model_download
         ])
         .build(tauri::generate_context!())
         .expect("DigUp couldn't start");
@@ -859,6 +979,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         code_watcher: Mutex::new(None),
         status: Mutex::new(Status::default()),
         metrics: Mutex::new(metrics::Metrics::default()),
+        doctor_cache: Mutex::new(None),
         status_item: Mutex::new(None),
         index_item: Mutex::new(None),
         pause_item: Mutex::new(None),
@@ -869,15 +990,18 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         tray_host: Mutex::new(None),
         reloaded: Mutex::new(Instant::now()),
         watchdog_stops: Mutex::default(),
+        crash_stops: Mutex::default(),
         window_inner: Mutex::new(None),
         window_search: Mutex::new(None),
         debug_query_sent: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         measuring: AtomicBool::new(false),
         device_switch: AtomicBool::new(false),
+        speed_rerun: AtomicBool::new(false),
         model_rerun: AtomicBool::new(false),
         estimating: AtomicUsize::new(0),
-        prune: AtomicBool::new(false),
+        prune_gen: AtomicU64::new(0),
+        pruned_gen: AtomicU64::new(0),
         logs,
     });
     app.manage(shell.clone());
@@ -916,12 +1040,15 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     #[cfg(windows)]
     if initial_copilot {
         let pressed = handle.clone();
-        if let Err(error) = hotkey::copilot::start(move || toggle_panel(&pressed)) {
+        if let Err(error) = hotkey::copilot::start(move || later(&pressed, toggle_panel)) {
             eprintln!("digup-shell: can't listen for the Copilot key: {error}");
         }
     }
     #[cfg(not(windows))]
     let _ = initial_copilot;
+
+    // Evaluate "Index only at set hours" synchronously before model verification or folder watching can trigger indexing.
+    held_now(&handle);
 
     // The search service starts now (the first search is then quick); the model is checked (and fetched if it's
     // missing: on first launch that runs while setup is open, as on the Mac); indexing waits for both.
@@ -982,15 +1109,20 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
 /// After setup or a change of folders: the search service, the watcher and indexing follow the new folders.
 fn apply_folders(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let folders = shell.folders();
+    let (folders, skipped) = {
+        let settings = shell.settings.lock().unwrap();
+        (shell.folders_from(&settings), settings.skipped.clone())
+    };
     for folder in &folders {
         let _ = app.asset_protocol_scope().allow_directory(folder, true);
     }
-    shell.apps.refresh_async(folders, shell.settings.lock().unwrap().skipped.clone());
+    shell.apps.refresh_async(folders, skipped);
+    // Keep SearchService's launch args up to date so any future idle restart or crash relaunches with current folders.
+    shell.search.set_args(shell.search_args());
     let request = folders_request(&shell);
     let search = shell.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = search.search.ask(request).await;
+        let _ = search.search.ask_if_running(request).await;
     });
     watch_folders(app);
 }
@@ -998,31 +1130,45 @@ fn apply_folders(app: &AppHandle) {
 /// The search service's "folders": what it searches (without code folders, it closes the code index).
 fn folders_request(shell: &Shell) -> Value {
     let settings = shell.settings.lock().unwrap().clone();
-    json!({"op": "folders", "roots": shell.folders(), "skipped": settings.skipped, "types": settings.skip_types,
-           "code_roots": shell.code_folders(), "code_skipped": settings.code_skipped})
+    json!({
+        "op": "folders",
+        "roots": shell.folders_from(&settings),
+        "skipped": settings.skipped,
+        "types": settings.skip_types,
+        "code_roots": shell.code_folders_from(&settings),
+        "code_skipped": settings.code_skipped,
+    })
 }
 
 /// Watches the folders and code search's, and indexes them now when the model is in.
 fn watch_folders(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let folders: Vec<PathBuf> = shell.folders().iter().map(PathBuf::from).collect();
-    let code_folders: Vec<PathBuf> = shell.code_folders().iter().map(PathBuf::from).collect();
-    let (skipped, code_skipped) = {
+    if shell.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    let (folders, code_folders, skipped, code_skipped) = {
         let settings = shell.settings.lock().unwrap();
-        (settings.skipped.iter().map(PathBuf::from).collect(), settings.code_skipped.iter().map(PathBuf::from).collect())
+        (
+            shell.folders_from(&settings).into_iter().map(PathBuf::from).collect::<Vec<_>>(),
+            shell.code_folders_from(&settings).into_iter().map(PathBuf::from).collect::<Vec<_>>(),
+            settings.skipped.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            settings.code_skipped.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        )
     };
     changed(app);
     let index = shell.options.index_folder();
     *shell.watcher.lock().unwrap() = (!folders.is_empty()).then(|| {
         let app = app.clone();
-        FolderWatcher::start(&folders, skipped, index.clone(), Duration::from_secs(2), Duration::MAX, move || run_index(&app))
+        // Bound `longest` to 30 s so continuous background writes (downloads/logs) never starve indexing forever.
+        FolderWatcher::start(&folders, skipped, index.clone(), Duration::from_secs(2), Duration::from_secs(30), false,
+                             move || run_index(&app))
     });
     *shell.code_watcher.lock().unwrap() = (!code_folders.is_empty()).then(|| {
         let app = app.clone();
-        FolderWatcher::start(&code_folders, code_skipped, index, Duration::from_secs(60), Duration::from_secs(600),
+        FolderWatcher::start(&code_folders, code_skipped, index, Duration::from_secs(60), Duration::from_secs(600), true,
                              move || sync_code(&app))
     });
-    if !folders.is_empty() || !code_folders.is_empty() || shell.prune.load(Ordering::SeqCst) {
+    if !folders.is_empty() || !code_folders.is_empty() || shell.needs_prune() {
         run_index(app);
     }
 }
@@ -1030,35 +1176,72 @@ fn watch_folders(app: &AppHandle) {
 /// Indexing may run: there's a model and a folder (from setup's folders step on), the speed check isn't running, and
 /// indexing isn't paused or waiting for its hours.
 fn may_index(shell: &Shell) -> bool {
+    let has_any_folders = {
+        let settings = shell.settings.lock().unwrap();
+        !shell.folders_from(&settings).is_empty() || !shell.code_folders_from(&settings).is_empty()
+    };
     // Removing the last folder still needs a helper to prune the index, even without a model.
-    (shell.prune.load(Ordering::SeqCst)
-        || ((!shell.folders().is_empty() || !shell.code_folders().is_empty()) && shell.model_ready()))
-        && !shell.measuring.load(Ordering::SeqCst) && !shell.quitting.load(Ordering::SeqCst) && {
+    (shell.needs_prune() || (has_any_folders && shell.model_ready()))
+        && !shell.measuring.load(Ordering::SeqCst)
+        && !shell.quitting.load(Ordering::SeqCst)
+        && {
             let status = shell.status.lock().unwrap();
             !status.paused && status.held_until.is_none()
         }
 }
 
-/// Has the index helper sync and index.
+/// Has the index helper sync and index (off the main thread so stopping a prior helper never stalls the UI).
 fn run_index(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>();
+    let shell = app.state::<Arc<Shell>>().inner().clone();
     if !may_index(&shell) {
         return;
     }
-    if let Err(error) = shell.index.run(&shell.index_launch()) {
-        set_status(app, &format!("Indexing couldn't start: {error}"));
-    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !may_index(&shell) {
+            return;
+        }
+        let (launch, prune_gen) = shell.index_launch();
+        match shell.index.run(&launch) {
+            Ok(()) => {
+                if let Some(generation) = prune_gen {
+                    shell.complete_prune(generation);
+                }
+            }
+            Err(error) => {
+                let message = format!("Indexing couldn't start: {error}");
+                shell.metrics.lock().unwrap().record_error("index", &message);
+                set_status(&app, &message);
+            }
+        }
+    });
 }
 
-/// Code changed in code search's folders: the code index syncs.
+/// Code changed in code search's folders: the code index syncs (off the main thread).
 fn sync_code(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>();
+    let shell = app.state::<Arc<Shell>>().inner().clone();
     if !may_index(&shell) {
         return;
     }
-    if let Err(error) = shell.index.sync_code(&shell.index_launch()) {
-        set_status(app, &format!("Indexing couldn't start: {error}"));
-    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !may_index(&shell) {
+            return;
+        }
+        let (launch, prune_gen) = shell.index_launch();
+        match shell.index.sync_code(&launch) {
+            Ok(()) => {
+                if let Some(generation) = prune_gen {
+                    shell.complete_prune(generation);
+                }
+            }
+            Err(error) => {
+                let message = format!("Indexing couldn't start: {error}");
+                shell.metrics.lock().unwrap().record_error("index", &message);
+                set_status(&app, &message);
+            }
+        }
+    });
 }
 
 /// Deletes the code index once code search is off (the helpers have let it go: the search service closes it when its
@@ -1068,8 +1251,8 @@ fn delete_code_index(shell: &Arc<Shell>) {
     let shell = shell.clone();
     std::thread::spawn(move || {
         for _ in 0..30 {
-            if !shell.code_folders().is_empty() {
-                return;   // turned on again meanwhile
+            if !shell.code_folders().is_empty() || shell.quitting.load(Ordering::SeqCst) {
+                return;   // turned on again meanwhile, or quitting
             }
             let files = shell.code_index_files();
             if files.iter().all(|file| std::fs::remove_file(file).is_ok() || !file.exists()) {
@@ -1087,6 +1270,10 @@ fn delete_code_index(shell: &Arc<Shell>) {
 
 fn stop_helpers(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
+    // Mark quitting and drop watchers first so stopping helpers cannot trigger async respawns during quit or update.
+    shell.quitting.store(true, Ordering::SeqCst);
+    *shell.watcher.lock().unwrap() = None;
+    *shell.code_watcher.lock().unwrap() = None;
     shell.model.stop();
     shell.index.stop();
     shell.search.stop();
@@ -1334,57 +1521,71 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
     let options = &app.state::<Arc<Shell>>().options;
     WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("DigUp Settings")
-        .inner_size(660.0, 620.0)
-        .resizable(false)
-        .maximizable(false)
+        .inner_size(680.0, 640.0)
+        .min_inner_size(580.0, 520.0)
+        .resizable(true)
+        .maximizable(true)
         .center()
         .visible(!options.debug_settings || options.debug_show)
         .build()?;
     Ok(())
 }
 
-/// What the Settings window shows.
+/// What the Settings window shows (offloaded off the main thread so storage sizing and editor discovery never stall UI).
 #[tauri::command]
-fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
-    let settings = shell.settings.lock().unwrap().clone();
-    let device_pref = settings.effective_device().unwrap_or("auto");
-    json!({
-        "openAtLogin": shell.opens_at_login() && app.autolaunch().is_enabled().unwrap_or(false),
-        "canOpenAtLogin": shell.opens_at_login(),
-        "centered": shell.settings.lock().unwrap().center_panel,
-        "processorOnly": settings.processor_only || device_pref == "cpu",
-        "devicePreference": device_pref,
-        "hasIntelNpu": has_intel_npu(),
-        "activeDevice": active_device(&shell),
-        // Windows' tray reports clicks (Linux's open the menu, a Mac's too).
-        "canChooseTrayClick": cfg!(windows),
-        "trayClick": if settings.tray_click == "panel" { "panel" } else { "window" },
-        "canCenter": shell.wayland,
-        "hotkey": shell.hotkey_text(),
-        "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
-        "canUseCopilotKey": cfg!(windows),
-        "copilotKey": cfg!(windows) && settings.copilot_key,
-        "folders": shell.folders(),
-        "skipped": settings.skipped,
-        "skipTypes": settings.skip_types,
-        "indexHours": {"on": settings.index_hours_on, "start": settings.index_hours.start, "end": settings.index_hours.end},
-        "storage": storage(&shell),
-        "code": {
-            "folders": shell.code_folders(),
-            "skipped": settings.code_skipped,
-            "editor": if settings.code_editor == "default" { "default" } else {
-                editors::chosen(&settings.code_editor).map(|(editor, _)| editor.id).unwrap_or("default")
+async fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+    let shell = shell.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let settings = shell.settings.lock().unwrap().clone();
+        let device_pref = settings.effective_device().unwrap_or("auto");
+        let has_npu = has_intel_npu();
+        let speed_checking = shell.measuring.load(Ordering::SeqCst);
+        let folders = shell.folders_from(&settings);
+        let code_folders = shell.code_folders_from(&settings);
+        json!({
+            "openAtLogin": shell.opens_at_login() && app.autolaunch().is_enabled().unwrap_or(false),
+            "canOpenAtLogin": shell.opens_at_login(),
+            "centered": settings.center_panel,
+            "processorOnly": settings.processor_only || device_pref == "cpu",
+            "devicePreference": device_pref,
+            "device_preference": device_pref,
+            "hasIntelNpu": has_npu,
+            "has_npu": has_npu,
+            "speed_checking": speed_checking,
+            "speedChecking": speed_checking,
+            "activeDevice": active_device(&shell),
+            // Windows' tray reports clicks (Linux's open the menu, a Mac's too).
+            "canChooseTrayClick": cfg!(windows),
+            "trayClick": if settings.tray_click == "panel" { "panel" } else { "window" },
+            "canCenter": shell.wayland,
+            "hotkey": shell.hotkey_text(),
+            "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
+            "canUseCopilotKey": cfg!(windows),
+            "copilotKey": cfg!(windows) && settings.copilot_key,
+            "folders": folders,
+            "skipped": settings.skipped,
+            "skipTypes": settings.skip_types,
+            "indexHours": {"on": settings.index_hours_on, "start": settings.index_hours.start, "end": settings.index_hours.end},
+            "storage": storage(&shell),
+            "code": {
+                "folders": code_folders,
+                "skipped": settings.code_skipped,
+                "editor": if settings.code_editor == "default" { "default" } else {
+                    editors::chosen(&settings.code_editor).map(|(editor, _)| editor.id).unwrap_or("default")
+                },
+                "editors": editors::installed().iter().map(|(editor, _)| json!({"id": editor.id, "name": editor.name}))
+                    .collect::<Vec<_>>(),
             },
-            "editors": editors::installed().iter().map(|(editor, _)| json!({"id": editor.id, "name": editor.name}))
-                .collect::<Vec<_>>(),
-        },
-        "state": shell.snapshot(),
-        "updateChecks": !settings.update_checks_off,
-        "installsUpdates": updates::installs_itself(),
-        "version": app.package_info().version.to_string(),
-        "licenses": licenses_file(&app).is_some(),
-        "debug": shell.options.debug_settings,
+            "state": shell.snapshot(),
+            "updateChecks": !settings.update_checks_off,
+            "installsUpdates": updates::installs_itself(),
+            "version": app.package_info().version.to_string(),
+            "licenses": licenses_file(&app).is_some(),
+            "debug": shell.options.debug_settings,
+        })
     })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Where the model and the index are, and how big the index and models are on disk.
@@ -1428,61 +1629,163 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
-/// Runs `digup doctor --json` off the UI thread and merges live shell metrics, status, and settings.
-fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>) -> Value {
-    let mut command = std::process::Command::new(&shell.options.helper);
-    command.arg("doctor").arg("--json");
-    command.args(shell.index_arguments());
-    if let Some(models) = &shell.options.models {
-        command.args(["--models", &models.display().to_string()]);
-    }
-    command.args(["--logs", &shell.logs.display().to_string()]);
-    command.envs(shell.helper_env());
-    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let doctor = match command.spawn().and_then(|child| {
-        helper::adopt(&child);
-        child.wait_with_output()
-    }) {
-        Ok(output) => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .last()
-            .unwrap_or_else(|| json!({"error": format!("digup doctor exited {}", output.status)})),
-        Err(error) => json!({"error": error.to_string()}),
+/// Reads the last `max_lines` lines (bounded to the trailing 16 KB) of a log file without scanning multi-MB logs.
+fn read_log_tail(path: &Path, max_lines: usize) -> Value {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return json!({"exists": false, "bytes": 0, "tail": []});
     };
-    let settings = shell.settings.lock().unwrap().clone();
-    let device_pref = settings.effective_device().unwrap_or("auto");
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    const MAX_TAIL_BYTES: u64 = 16 * 1024;
+    let offset = len.saturating_sub(MAX_TAIL_BYTES);
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        return json!({"exists": true, "bytes": len, "tail": []});
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return json!({"exists": true, "bytes": len, "tail": []});
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let body = if offset > 0 {
+        text.split_once('\n').map_or(text.as_ref(), |(_, rest)| rest)
+    } else {
+        text.as_ref()
+    };
+    let all_lines: Vec<&str> = body.lines().collect();
+    let start = all_lines.len().saturating_sub(max_lines);
+    let tail: Vec<Value> = all_lines[start..].iter().map(|line| Value::String((*line).to_string())).collect();
+    json!({"exists": true, "bytes": len, "tail": tail})
+}
+
+/// Lightweight, sub-millisecond live metrics & status snapshot purely from in-memory state (ZERO subprocesses).
+#[tauri::command]
+fn metrics_snapshot(shell: State<'_, Arc<Shell>>) -> Value {
+    let device_pref = shell.settings.lock().unwrap().effective_device().unwrap_or("auto").to_string();
+    let has_npu = has_intel_npu();
+    let speed_checking = shell.measuring.load(Ordering::SeqCst);
+    let metrics_snap = shell.metrics.lock().unwrap().snapshot();
+    let status_snap = shell.snapshot();
+    json!({
+        "metrics": metrics_snap,
+        "status": status_snap,
+        "activeDevice": active_device(&shell),
+        "device_preference": &device_pref,
+        "devicePreference": &device_pref,
+        "has_npu": has_npu,
+        "hasIntelNpu": has_npu,
+        "speed_checking": speed_checking,
+        "speedChecking": speed_checking,
+        "helpers": {
+            "search": shell.search.pid(),
+            "index": shell.index.pid(),
+            "model": shell.model.pid(),
+        },
+    })
+}
+
+/// Runs `digup doctor --json` (with a 60 s in-memory cache and hard 15 s timeout) and merges live shell metrics,
+/// status, logs, and settings.
+fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>, refresh: bool) -> Value {
+    let cached = if !refresh {
+        let guard = shell.doctor_cache.lock().unwrap();
+        guard
+            .as_ref()
+            .and_then(|(at, value)| (at.elapsed() < DOCTOR_CACHE_TTL).then(|| value.clone()))
+    } else {
+        None
+    };
+
+    let mut doctor = match cached {
+        Some(value) => value,
+        None => {
+            let mut command = helper::command(&shell.options.helper);
+            command.arg("doctor").arg("--json");
+            command.args(shell.index_arguments());
+            if let Some(models) = &shell.options.models {
+                command.args(["--models", &models.display().to_string()]);
+            }
+            command.args(["--logs", &shell.logs.display().to_string()]);
+            command.envs(shell.helper_env());
+            let fresh = match helper::run_with_timeout(command, DOCTOR_TIMEOUT) {
+                Ok((status, stdout)) => String::from_utf8_lossy(&stdout)
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .last()
+                    .unwrap_or_else(|| json!({"error": format!("digup doctor exited {status}")})),
+                Err(error) => json!({"error": format!("digup doctor failed: {error}")}),
+            };
+            if fresh.get("error").is_none() {
+                *shell.doctor_cache.lock().unwrap() = Some((Instant::now(), fresh.clone()));
+            }
+            fresh
+        }
+    };
+
+    // Supplement log tails with shell-owned logs (`search.log`, `updates.log`) and fallbacks when doctor fails.
+    let mut logs_map = doctor
+        .get("logs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for always_fresh in ["search.log", "updates.log"] {
+        logs_map.insert(always_fresh.to_string(), read_log_tail(&shell.logs.join(always_fresh), 80));
+    }
+    for fallback in ["index.log", "model.log", "speed.log", "worker.log"] {
+        if !logs_map.contains_key(fallback) {
+            logs_map.insert(fallback.to_string(), read_log_tail(&shell.logs.join(fallback), 80));
+        }
+    }
+    if let Some(obj) = doctor.as_object_mut() {
+        if !obj.contains_key("error") {
+            obj.insert("logs".to_string(), Value::Object(logs_map.clone()));
+        }
+    }
+
+    let device_pref = shell.settings.lock().unwrap().effective_device().unwrap_or("auto").to_string();
+    let has_npu = has_intel_npu();
+    let speed_checking = shell.measuring.load(Ordering::SeqCst);
     let metrics_snap = shell.metrics.lock().unwrap().snapshot();
     json!({
         "version": app.package_info().version.to_string(),
         "activeDevice": active_device(shell),
-        "devicePreference": device_pref,
-        "hasIntelNpu": has_intel_npu(),
+        "device_preference": &device_pref,
+        "devicePreference": &device_pref,
+        "has_npu": has_npu,
+        "hasIntelNpu": has_npu,
+        "speed_checking": speed_checking,
+        "speedChecking": speed_checking,
         "status": shell.snapshot(),
         "storage": storage(shell),
         "metrics": metrics_snap,
         "doctor": doctor,
+        "logs": Value::Object(logs_map),
+        "helpers": {
+            "search": shell.search.pid(),
+            "index": shell.index.pid(),
+            "model": shell.model.pid(),
+        },
     })
 }
 
 #[tauri::command]
-async fn diagnostics_snapshot(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+async fn diagnostics_info(app: AppHandle, shell: State<'_, Arc<Shell>>, refresh: Option<bool>) -> Result<Value, String> {
     let shell = shell.inner().clone();
-    tokio::task::spawn_blocking(move || build_diagnostics(&app, &shell))
+    let refresh = refresh.unwrap_or(false);
+    tokio::task::spawn_blocking(move || build_diagnostics(&app, &shell, refresh))
         .await
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn diagnostics_snapshot(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+    diagnostics_info(app, shell, Some(false)).await
 }
 
 #[tauri::command]
 async fn copy_diagnostics(window: tauri::WebviewWindow, app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<String, String> {
     let shell = shell.inner().clone();
     let report = tokio::task::spawn_blocking(move || {
-        let snap = build_diagnostics(&app, &shell);
+        let snap = build_diagnostics(&app, &shell, false);
         metrics::format_markdown_report(&snap)
     })
     .await
@@ -1498,13 +1801,57 @@ fn open_logs_folder(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), 
 }
 
 #[tauri::command]
-fn rerun_speed_check(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
-    if shell.measuring.load(Ordering::SeqCst) {
+async fn rerun_speed_check(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    if !shell.model_ready() {
+        return Err("Wait for the model download to finish before running a benchmark.".into());
+    }
+    if shell.measuring.swap(true, Ordering::SeqCst) {
         return Err("A benchmark is already running.".into());
     }
-    shell.search.stop();
-    shell.index.stop();
-    later(&app, |app| run_speed_check(app, false, true));
+    shell.status.lock().unwrap().measuring = true;
+    clear_index_active(&shell);
+    changed(&app);
+    let stopping = shell.inner().clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        stopping.search.stop();
+        stopping.index.stop();
+    })
+    .await
+    {
+        shell.measuring.store(false, Ordering::SeqCst);
+        shell.status.lock().unwrap().measuring = false;
+        changed(&app);
+        return Err(error.to_string());
+    }
+    if shell.quitting.load(Ordering::SeqCst) {
+        shell.measuring.store(false, Ordering::SeqCst);
+        shell.status.lock().unwrap().measuring = false;
+        return Ok(());
+    }
+    spawn_speed_check(&app, false, true);
+    Ok(())
+}
+
+/// Retries a failed or stalled model / Intel NPU runtime download (Setup & Settings).
+#[tauri::command]
+async fn retry_model_download(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    shell.model_rerun.store(false, Ordering::SeqCst);
+    let checking = json!({"state": "checking"});
+    *shell.model_state.lock().unwrap() = checking.clone();
+    let _ = app.emit("model", checking);
+    changed(&app);
+    let shell_bg = shell.inner().clone();
+    let launch = shell_bg.download_launch();
+    let result = tokio::task::spawn_blocking(move || {
+        shell_bg.model.stop();
+        shell_bg.model.run(&launch)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Err(error) = result {
+        model_event(&app, json!({"event": "error", "message": &error}));
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1554,7 +1901,7 @@ fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Re
     {
         if on {
             let pressed = app.clone();
-            hotkey::copilot::start(move || toggle_panel(&pressed))?;
+            hotkey::copilot::start(move || later(&pressed, toggle_panel))?;
         } else {
             hotkey::copilot::stop();
         }
@@ -1573,15 +1920,14 @@ fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Re
 
 /// Settings → Folders: stops searching a folder (and what's skipped inside it); its files leave the index.
 #[tauri::command]
-fn remove_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
+async fn remove_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
     {
         let mut settings = shell.settings.lock().unwrap();
-        let inside = |path: &str| Path::new(path).starts_with(&folder);
-        settings.folders.retain(|path| path != &folder);
-        settings.skipped.retain(|path| !inside(path));
+        settings.folders.retain(|path| !watcher::same_path(path, &folder));
+        settings.skipped.retain(|path| !watcher::path_is_under(path, &folder));
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
-    shell.prune.store(true, Ordering::SeqCst);
+    shell.mark_prune();
     apply_folders(&app);
     Ok(())
 }
@@ -1618,20 +1964,25 @@ async fn code_setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result
 /// The code folders window's Save: the folders whose code is searched (code search starts with the first; none turns
 /// it off), and the folders skipped in them.
 #[tauri::command]
-fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
+async fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
     -> Result<(), String> {
     if folders.is_empty() {
-        return turn_off_code(app, shell);
+        return turn_off_code(app, shell).await;
     }
-    {
+    let removed = {
         let mut settings = shell.settings.lock().unwrap();
-        if settings.code_folders.iter().any(|folder| !folders.contains(folder)) {
-            shell.prune.store(true, Ordering::SeqCst);
-        }
+        let removed = settings
+            .code_folders
+            .iter()
+            .any(|old| !folders.iter().any(|cur| watcher::same_path(old, cur)));
         settings.code_folders = folders;
         settings.code_skipped = skipped;
         settings.delete_code_index = false;
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        removed
+    };
+    if removed {
+        shell.mark_prune();
     }
     apply_folders(&app);
     Ok(())
@@ -1646,19 +1997,18 @@ fn choose_code_folders(app: AppHandle) {
 
 /// Settings → Code: stops searching the code in a folder (its files leave the code index).
 #[tauri::command]
-fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
+async fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
     let off = {
         let mut settings = shell.settings.lock().unwrap();
-        let inside = |path: &str| Path::new(path).starts_with(&folder);
-        settings.code_folders.retain(|path| path != &folder);
-        settings.code_skipped.retain(|path| !inside(path));
+        settings.code_folders.retain(|path| !watcher::same_path(path, &folder));
+        settings.code_skipped.retain(|path| !watcher::path_is_under(path, &folder));
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
         settings.code_folders.is_empty()
     };
     if off {
-        return turn_off_code(app, shell);
+        return turn_off_code(app, shell).await;
     }
-    shell.prune.store(true, Ordering::SeqCst);
+    shell.mark_prune();
     apply_folders(&app);
     Ok(())
 }
@@ -1666,7 +2016,7 @@ fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Stri
 /// Settings → Code → Turn Off Code Search: no code folders, and the code index is deleted once the helpers let it go
 /// (the search service closes it on hearing there are none; the index helper starts again without it).
 #[tauri::command]
-fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
     {
         let mut settings = shell.settings.lock().unwrap();
         settings.code_folders.clear();
@@ -1675,11 +2025,14 @@ fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), Str
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
     let shell = shell.inner().clone();
+    shell.search.set_args(shell.search_args());
     let request = folders_request(&shell);
     tauri::async_runtime::spawn(async move {
-        let _ = shell.search.ask(request).await;
+        let _ = shell.search.ask_if_running(request).await;
         // Stopped rather than asked to sync: one still reading code holds the code index until it's done.
-        shell.index.stop();
+        let stopping = shell.clone();
+        let _ = tokio::task::spawn_blocking(move || stopping.index.stop()).await;
+        clear_index_active(&shell);
         watch_folders(&app);
         delete_code_index(&shell);
     });
@@ -1724,7 +2077,7 @@ fn set_code_editor(shell: State<'_, Arc<Shell>>, editor: String) -> Result<(), S
 
 /// Settings → Folders: the folders skipped inside the ones searched.
 #[tauri::command]
-fn set_skipped(app: AppHandle, shell: State<'_, Arc<Shell>>, skipped: Vec<String>) -> Result<(), String> {
+async fn set_skipped(app: AppHandle, shell: State<'_, Arc<Shell>>, skipped: Vec<String>) -> Result<(), String> {
     {
         let mut settings = shell.settings.lock().unwrap();
         settings.skipped = skipped;
@@ -1736,7 +2089,7 @@ fn set_skipped(app: AppHandle, shell: State<'_, Arc<Shell>>, skipped: Vec<String
 
 /// Settings → Folders: file types to leave out, as typed ("heic, .txt").
 #[tauri::command]
-fn set_skip_types(app: AppHandle, shell: State<'_, Arc<Shell>>, types: String) -> Result<Vec<String>, String> {
+async fn set_skip_types(app: AppHandle, shell: State<'_, Arc<Shell>>, types: String) -> Result<Vec<String>, String> {
     let mut list: Vec<String> = types
         .split(|c: char| c == ',' || c.is_whitespace())
         .map(|kind| kind.trim().trim_start_matches('.').to_lowercase())
@@ -1821,14 +2174,15 @@ fn with_exec(text: &str, exec: &str) -> String {
 /// The model on the processor from now on (the running search service and indexing helper are ended; they start
 /// again with the new environment when next needed).
 #[tauri::command]
-fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
-    set_device_preference(app, shell, if on { "cpu".into() } else { "auto".into() })
+async fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    set_device_preference(app, shell, if on { "cpu".into() } else { "auto".into() }).await
 }
 
 /// Preferred compute device ("auto", "npu", "gpu", or "cpu"): updates settings, refreshes helper env, restarts
-/// running helpers, and ensures the model & speed check match when switching to or from the Intel NPU.
+/// running helpers off the main thread, and re-runs the speed check (without `--if-needed`) so switching back to
+/// `"auto"` re-compares devices and restarts `search-service` on the chosen device.
 #[tauri::command]
-fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: String) -> Result<(), String> {
+async fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: String) -> Result<(), String> {
     let normalized = match device.as_str() {
         "npu" | "gpu" | "cpu" => device,
         "" | "auto" => String::new(),
@@ -1840,22 +2194,39 @@ fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: S
         settings.processor_only = normalized == "cpu";
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
+    *shell.doctor_cache.lock().unwrap() = None;
     shell.search.set_env(shell.helper_env());
-    shell.search.stop();
-    shell.index.stop();
-    shell.device_switch.store(true, Ordering::SeqCst);
-    if normalized == "npu" {
-        let _ = shell.model.run(&shell.download_launch());
+    clear_index_active(&shell);
+    changed(&app);
+    let stopping = shell.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        stopping.search.stop();
+        stopping.index.stop();
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    clear_index_active(&shell);
+
+    if normalized == "npu" || !shell.model_ready() {
+        shell.device_switch.store(true, Ordering::SeqCst);
+        let shell_bg = shell.inner().clone();
+        let launch = shell_bg.download_launch();
+        tokio::task::spawn_blocking(move || shell_bg.model.run(&launch))
+            .await
+            .map_err(|error| error.to_string())??;
     } else {
-        later(&app, |app| measure_then_index(app, false));
+        shell.device_switch.store(false, Ordering::SeqCst);
+        // Omit `--if-needed` so switching to/from a forced device (especially back to "auto") re-compares devices.
+        trigger_speed_check(&app, false, true);
     }
     Ok(())
 }
 
 /// Active device recorded by `digup speed --model` in `costs.json` (or overridden in settings).
 fn active_device(shell: &Shell) -> Option<String> {
-    if let Some(forced) = shell.settings.lock().unwrap().effective_device() {
-        return Some(forced.to_string());
+    let forced = shell.settings.lock().unwrap().effective_device().map(String::from);
+    if forced.is_some() {
+        return forced;
     }
     let index = shell.options.index_folder()?;
     let data = std::fs::read(index.join("costs.json")).ok()?;
@@ -1863,8 +2234,13 @@ fn active_device(shell: &Shell) -> Option<String> {
     json.get("speed")?.get("device")?.as_str().map(String::from)
 }
 
-/// Whether this computer has an Intel NPU (Intel AI Boost) on Linux or Windows.
+/// Whether this computer has an Intel NPU (Intel AI Boost) on Linux or Windows (cached for process lifetime).
 fn has_intel_npu() -> bool {
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(detect_intel_npu)
+}
+
+fn detect_intel_npu() -> bool {
     if let Ok(value) = std::env::var("DIGUP_INTEL_NPU") {
         let trimmed = value.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
@@ -1877,7 +2253,10 @@ fn has_intel_npu() -> bool {
             for entry in entries.flatten() {
                 let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).unwrap_or_default();
                 if vendor.trim().eq_ignore_ascii_case("0x8086") {
-                    return true;
+                    // Match IntelNPU.swift: require the corresponding `/dev/accel/<entry>` device node to exist.
+                    if Path::new("/dev/accel").join(entry.file_name()).exists() {
+                        return true;
+                    }
                 }
             }
         }
@@ -1885,7 +2264,7 @@ fn has_intel_npu() -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
         };
@@ -1916,12 +2295,15 @@ fn has_intel_npu() -> bool {
                 break;
             }
             index += 1;
-            if status != ERROR_SUCCESS {
+            if status == ERROR_MORE_DATA {
                 continue;
+            }
+            if status != ERROR_SUCCESS {
+                break;
             }
             let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_uppercase();
             if let Some(rest) = name.strip_prefix("VEN_8086&DEV_") {
-                if matches!(&rest[..rest.len().min(4)], "7D1D" | "AD1D" | "643E" | "B03E" | "B03F" | "FD3E" | "D71D") {
+                if matches!(rest.get(..4), Some("7D1D" | "AD1D" | "643E" | "B03E" | "B03F" | "FD3E" | "D71D")) {
                     found = true;
                     break;
                 }
@@ -2046,12 +2428,15 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
 }
 
 /// "Index only at set hours": every half minute, whether indexing may run now. Leaving the hours stops the index helper
-/// (what it was reading is read again later); entering them starts one.
+/// (what it was reading is read again later); entering them starts one. (`setup()` runs the first check synchronously.)
 fn watch_hours(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || loop {
-        held_now(&app);
         std::thread::sleep(Duration::from_secs(30));
+        if app.state::<Arc<Shell>>().quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        held_now(&app);
     });
 }
 
@@ -2067,8 +2452,14 @@ fn held_now(app: &AppHandle) {
         return;
     }
     if held.is_some() {
+        clear_index_active(&shell);
         let stopping = shell.clone();
-        std::thread::spawn(move || stopping.index.stop());
+        let done_app = app.clone();
+        std::thread::spawn(move || {
+            stopping.index.stop();
+            clear_index_active(&stopping);
+            changed(&done_app);
+        });
     }
     changed(app);
     if held.is_none() {
@@ -2082,9 +2473,15 @@ fn set_paused(app: &AppHandle, paused: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     shell.status.lock().unwrap().paused = paused;
     if paused {
+        clear_index_active(&shell);
         // It may take a moment to leave (up to two seconds): not on the main thread.
         let stopping = shell.clone();
-        std::thread::spawn(move || stopping.index.stop());
+        let done_app = app.clone();
+        std::thread::spawn(move || {
+            stopping.index.stop();
+            clear_index_active(&stopping);
+            changed(&done_app);
+        });
     }
     changed(app);
     if !paused {
@@ -2103,7 +2500,10 @@ fn set_status(app: &AppHandle, text: &str) {
 fn changed(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let snapshot = shell.snapshot();
-    let folders = !shell.folders().is_empty();
+    let folders = {
+        let settings = shell.settings.lock().unwrap();
+        !shell.folders_from(&settings).is_empty() || !shell.code_folders_from(&settings).is_empty()
+    };
     if let Some(status) = shell.status_item.lock().unwrap().as_ref() {
         let _ = status.set_text(snapshot["line"].as_str().unwrap_or_default());
     }
@@ -2227,7 +2627,8 @@ fn index_event(app: &AppHandle, event: Value) {
                 }
             }
         }
-        "exit" => reload(app, true),
+        // Do NOT call `reload` on "exit": "idle" already reloaded when work settled, and "exit" fires after linger
+        // or during shutdown/benchmark/device switch where respawning `search-service` breaks updates & benchmarks.
         "ended" => index_ended(app, &event),
         _ => {}
     }
@@ -2238,22 +2639,73 @@ fn index_event(app: &AppHandle, event: Value) {
 /// The index helper ended by itself (helper.rs's "ended"). A sync asked of it as it was leaving (it exits a minute after
 /// it's done) still has to happen; its watchdog's exit (75: a file whose reading ran away, which the next helper skips)
 /// starts another, though not over and over if something else is wrong (as the Mac app's `Engine.helperExited`).
+/// Unexpected non-zero crashes are surfaced in status/metrics and given a bounded self-healing retry.
 fn index_ended(app: &AppHandle, event: &Value) {
     const STOPPED_ON_FILE: i64 = 75;
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let again = if event["status"].as_i64() == Some(STOPPED_ON_FILE) {
-        let mut stops = shell.watchdog_stops.lock().unwrap();
-        stops.retain(|stop| stop.elapsed() < Duration::from_secs(600));
-        stops.push(Instant::now());
-        if stops.len() > 3 {
-            eprintln!("digup-shell: indexing stopped on files 4 times in 10 min");
+    if shell.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    match event["status"].as_i64() {
+        Some(STOPPED_ON_FILE) => {
+            let count = {
+                let mut stops = shell.watchdog_stops.lock().unwrap();
+                stops.retain(|stop| stop.elapsed() < Duration::from_secs(600));
+                stops.push(Instant::now());
+                stops.len()
+            };
+            if count > 3 {
+                let msg = "Indexing stopped on files 4 times in 10 minutes".to_string();
+                eprintln!("digup-shell: {msg}");
+                {
+                    let mut status = shell.status.lock().unwrap();
+                    status.last_error = Some(msg.clone());
+                    status.activity = status::Activity::Failed("Indexing stopped".into());
+                }
+                shell.metrics.lock().unwrap().record_error("watchdog", &msg);
+            } else {
+                run_index(app);
+            }
         }
-        stops.len() <= 3
-    } else {
-        event["owed"] == true && event["status"].as_i64() == Some(0)
-    };
-    if again {
-        run_index(app);
+        Some(0) => {
+            if event["owed"] == true || event["owed_code"] == true {
+                run_index(app);
+            }
+        }
+        other => {
+            let msg = match other {
+                Some(code) => format!("Index helper exited unexpectedly (code {code})"),
+                None => "Index helper terminated unexpectedly".into(),
+            };
+            eprintln!("digup-shell: {msg}");
+            {
+                let mut status = shell.status.lock().unwrap();
+                if !matches!(status.activity, status::Activity::Failed(_)) {
+                    status.activity = status::Activity::Failed("Indexing stopped".into());
+                }
+                if status.last_error.is_none() {
+                    status.last_error = Some(msg.clone());
+                }
+            }
+            shell.metrics.lock().unwrap().record_error("index", &msg);
+            // Bounded self-healing retry (up to 2 retries within 10 min) for transient NPU/GPU worker crashes.
+            let attempts = {
+                let mut crashes = shell.crash_stops.lock().unwrap();
+                crashes.retain(|at| at.elapsed() < Duration::from_secs(600));
+                crashes.push(Instant::now());
+                crashes.len()
+            };
+            if attempts <= 2 && may_index(&shell) {
+                let retry_app = app.clone();
+                let retry_shell = shell.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if !retry_shell.quitting.load(Ordering::SeqCst) {
+                        run_index(&retry_app);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -2283,7 +2735,19 @@ fn model_event(app: &AppHandle, event: Value) {
         // The helper ended without saying done or why. The files may all be there (it died after the last one on
         // some Linux systems before 0.7.0-beta.2): run it once more, which verifies them and says done, or goes on.
         "stopped" => {
-            if !shell.model_rerun.swap(true, Ordering::SeqCst) && shell.model.run(&shell.download_launch()).is_ok() {
+            if shell.quitting.load(Ordering::SeqCst) {
+                return;
+            }
+            if !shell.model_rerun.swap(true, Ordering::SeqCst) {
+                let retry_shell = shell.clone();
+                let retry_app = app.clone();
+                std::thread::spawn(move || {
+                    if !retry_shell.quitting.load(Ordering::SeqCst) {
+                        if let Err(error) = retry_shell.model.run(&retry_shell.download_launch()) {
+                            model_event(&retry_app, json!({"event": "error", "message": error}));
+                        }
+                    }
+                });
                 json!({"state": "checking"})
             } else {
                 json!({"state": "failed", "message": "the download stopped"})
@@ -2292,44 +2756,75 @@ fn model_event(app: &AppHandle, event: Value) {
         _ => return,
     };
     let ready = state["state"] == "ready";
+    let transitioned_to_ready = ready && before["state"] != "ready";
     *shell.model_state.lock().unwrap() = state.clone();
     let _ = app.emit("model", state);
     changed(app);
-    if ready {
-        let wait_quiet = !shell.device_switch.swap(false, Ordering::SeqCst);
-        measure_then_index(app, wait_quiet);
+    if ready && !shell.quitting.load(Ordering::SeqCst) {
+        let switched = shell.device_switch.swap(false, Ordering::SeqCst);
+        let ready_app = app.clone();
+        let ready_shell = shell.clone();
+        std::thread::spawn(move || {
+            // Stop any startup `search-service` that booted before models/NPU were ready (or latched `unavailable`)
+            // so the next query immediately gets semantic search on the newly available models.
+            if transitioned_to_ready && !ready_shell.quitting.load(Ordering::SeqCst) {
+                ready_shell.search.stop();
+            }
+            if !ready_shell.quitting.load(Ordering::SeqCst) {
+                trigger_speed_check(&ready_app, !switched, switched);
+            }
+        });
     }
 }
 
-/// Once the model is in: this computer's speed with the model (`digup speed --model --if-needed`: once, kept beside
-/// the index; estimates on Linux and Windows go by it until indexing has measured enough itself), then indexing.
-fn measure_then_index(app: &AppHandle, wait_quiet: bool) {
-    run_speed_check(app, wait_quiet, false);
-}
-
-fn run_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
+/// Claims the `measuring` flag and spawns the speed check (`digup speed --model`); if a forced check is requested while
+/// another check is already running (e.g. device switch mid-benchmark), queues one immediate re-run after completion.
+fn trigger_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
+    if shell.quitting.load(Ordering::SeqCst) {
+        return;
+    }
     // A Mac times itself without the model (Metal, and Vision for the OCR that indexing runs there).
     if cfg!(target_os = "macos") && !force {
         return run_index(app);
     }
     if shell.measuring.swap(true, Ordering::SeqCst) {
+        if force {
+            shell.speed_rerun.store(true, Ordering::SeqCst);
+        }
         return;
     }
     shell.status.lock().unwrap().measuring = true;
     changed(app);
+    spawn_speed_check(app, wait_quiet, force);
+}
+
+/// Runs `digup speed --model` on a worker thread. Callers must already hold `shell.measuring == true`.
+fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
     let app = app.clone();
     std::thread::spawn(move || {
         // Setup's folder estimates (walking folders, reading PDFs and media) would slow the check, and DigUp would then
         // take this computer for slower than it is: they go first (two minutes at most).
         let waiting = Instant::now();
         while shell.estimating.load(Ordering::SeqCst) > 0 && waiting.elapsed() < Duration::from_secs(120) {
+            if shell.quitting.load(Ordering::SeqCst) {
+                shell.measuring.store(false, Ordering::SeqCst);
+                shell.status.lock().unwrap().measuring = false;
+                return;
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
+        if shell.quitting.load(Ordering::SeqCst) {
+            shell.measuring.store(false, Ordering::SeqCst);
+            shell.status.lock().unwrap().measuring = false;
+            return;
+        }
+        let device_before = active_device(&shell);
         // At startup / first download, wait (a minute at most) for virus scanners and login noise to settle.
         // When the user explicitly switches compute device or clicks Re-run Benchmark, measure immediately.
         let quiet_seconds = if wait_quiet { "60" } else { "0" };
-        let mut command = std::process::Command::new(&shell.options.helper);
+        let mut command = helper::command(&shell.options.helper);
         let mut args = vec!["speed", "--model"];
         if !force {
             args.push("--if-needed");
@@ -2338,7 +2833,7 @@ fn run_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
         command.args(args).args(shell.index_arguments());
         command.envs(shell.helper_env());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();
+        let log = helper::open_log(&shell.logs.join("speed.log")).ok();
         if let Some(log) = log.as_ref().and_then(|log| log.try_clone().ok()) {
             command.stderr(log);
         }
@@ -2365,15 +2860,30 @@ fn run_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
         if cfg!(debug_assertions) {
             println!("speed: {reply}");
         }
+        *shell.doctor_cache.lock().unwrap() = None;
+        let device_after = active_device(&shell);
+        // Restart `search-service` if `costs.json`'s chosen device changed or a fresh measurement updated it so
+        // semantic search uses the same device/encoder source as `index-service` (e.g. Intel NPU on first launch).
+        if !shell.quitting.load(Ordering::SeqCst) && (device_after != device_before || reply["measured"] == true) {
+            shell.search.stop();
+        }
         shell.measuring.store(false, Ordering::SeqCst);
         shell.status.lock().unwrap().measuring = false;
         let _ = app.emit("speed", reply);
         changed(&app);
-        run_index(&app);
+        if shell.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        if shell.speed_rerun.swap(false, Ordering::SeqCst) {
+            trigger_speed_check(&app, false, true);
+        } else {
+            run_index(&app);
+        }
     });
 }
 
-/// Has the search service read the index again: at once when indexing settles, else at most every three seconds.
+/// Has the search service read the index again (only if it is already running — never spawns an idle helper):
+/// at once when indexing settles, else at most every three seconds.
 fn reload(app: &AppHandle, now: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     if shell.quitting.load(Ordering::SeqCst) {
@@ -2387,7 +2897,7 @@ fn reload(app: &AppHandle, now: bool) {
         *reloaded = Instant::now();
     }
     tauri::async_runtime::spawn(async move {
-        let reply = shell.search.ask(json!({"op": "reload"})).await;
+        let reply = shell.search.ask_if_running(json!({"op": "reload"})).await;
         if cfg!(debug_assertions) {
             println!("search: reload {reply:?}");
         }
@@ -2396,10 +2906,59 @@ fn reload(app: &AppHandle, now: bool) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     #[test]
     fn login_entry_exec_is_replaced() {
         let entry = "[Desktop Entry]\nType=Application\nExec=/home/me/.local/opt/digup/usr/bin/digup-shell --at-login\nName=DigUp\n";
         let fixed = super::with_exec(entry, "\"/home/me/.local/opt/digup/AppRun\" --at-login");
         assert_eq!(fixed, "[Desktop Entry]\nType=Application\nExec=\"/home/me/.local/opt/digup/AppRun\" --at-login\nName=DigUp\n");
+    }
+
+    #[test]
+    fn merge_local_hits_respects_score_tiers() {
+        let file_reply = Ok(json!({
+            "hits": [
+                {"name": "strong-file.pdf", "score": 0.85},
+                {"name": "weak-file.txt", "score": 0.40},
+            ],
+            "strong": 1,
+            "meaning": true
+        }));
+        let local_hits = vec![
+            json!({"name": "Exact App", "score": 0.95}),
+            json!({"name": "Mid App", "score": 0.80}),
+            json!({"name": "Weak Setting", "score": 0.60}),
+        ];
+        let merged = super::merge_local_hits(file_reply, local_hits);
+        let names: Vec<&str> = merged["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Exact App", "strong-file.pdf", "Mid App", "weak-file.txt", "Weak Setting"]);
+        assert_eq!(merged["strong"], 3);
+    }
+
+    #[test]
+    fn read_log_tail_handles_missing_and_existing_files() {
+        let dir = std::env::temp_dir().join(format!("digup-tail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = super::read_log_tail(&dir.join("absent.log"), 10);
+        assert_eq!(missing["exists"], false);
+        assert_eq!(missing["tail"].as_array().unwrap().len(), 0);
+
+        let log = dir.join("sample.log");
+        let lines: Vec<String> = (1..=20).map(|i| format!("line {i}")).collect();
+        std::fs::write(&log, lines.join("\n")).unwrap();
+        let tail = super::read_log_tail(&log, 5);
+        assert_eq!(tail["exists"], true);
+        let got: Vec<&str> = tail["tail"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(got, vec!["line 16", "line 17", "line 18", "line 19", "line 20"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

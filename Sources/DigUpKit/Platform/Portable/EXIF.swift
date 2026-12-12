@@ -26,7 +26,9 @@ struct EXIF {
     /// The APP1 segment that starts with "Exif\0\0", among the headers before the image data.
     private static func jpeg(_ file: FileBytes) -> EXIF? {
         var i = 2
-        while i < 1 << 20, file.byte(i) == 0xFF, let marker = file.byte(i + 1) {
+        while i < 1 << 20, file.byte(i) == 0xFF {
+            while i < 1 << 20, file.byte(i + 1) == 0xFF { i += 1 }
+            guard let marker = file.byte(i + 1), marker != 0x00 else { return nil }
             if marker == 0xD8 || marker == 0x01 || (0xD0...0xD7).contains(marker) {   // markers without a length
                 i += 2
                 continue
@@ -120,16 +122,28 @@ struct EXIF {
     /// bytes kept anywhere but the file itself.
     private static func extent(ofItem wanted: Int, in iloc: Range<Int>, _ file: FileBytes)
         -> (start: Int, length: Int)? {
-        guard let version = file.byte(iloc.lowerBound), let sizes = file.byte(iloc.lowerBound + 4),
+        guard iloc.upperBound - iloc.lowerBound >= 8,
+              let version = file.byte(iloc.lowerBound), version <= 2,
+              let sizes = file.byte(iloc.lowerBound + 4),
               let more = file.byte(iloc.lowerBound + 5) else { return nil }
         let offsetSize = Int(sizes >> 4), lengthSize = Int(sizes & 15), baseSize = Int(more >> 4)
         let indexSize = version == 1 || version == 2 ? Int(more & 15) : 0
+        func validSize(_ s: Int) -> Bool { s == 0 || s == 4 || s == 8 }
+        guard validSize(offsetSize), validSize(lengthSize), validSize(baseSize), validSize(indexSize) else {
+            return nil
+        }
+        let idWidth = version < 2 ? 2 : 4
         var i = iloc.lowerBound + 6
-        guard let count = file.uint(i, version < 2 ? 2 : 4) else { return nil }
-        i += version < 2 ? 2 : 4
+        guard idWidth <= iloc.upperBound - i, let count = file.uint(i, idWidth) else { return nil }
+        i += idWidth
+        let extentStride = indexSize + offsetSize + lengthSize
+        let itemHeaderSize = idWidth + (version == 1 || version == 2 ? 2 : 0) + 2 + baseSize + 2
+        let maxTotalExtents = 100_000
+        var totalExtents = 0
         for _ in 0..<min(count, 100_000) {
-            guard let id = file.uint(i, version < 2 ? 2 : 4) else { return nil }
-            i += version < 2 ? 2 : 4
+            guard itemHeaderSize <= iloc.upperBound - i else { return nil }
+            guard let id = file.uint(i, idWidth) else { return nil }
+            i += idWidth
             var method = 0
             if version == 1 || version == 2 {
                 guard let value = file.uint(i, 2) else { return nil }
@@ -139,20 +153,31 @@ struct EXIF {
             i += 2   // data_reference_index
             guard let base = file.uint(i, baseSize), let extents = file.uint(i + baseSize, 2) else { return nil }
             i += baseSize + 2
-            var first: (start: Int, length: Int)?
-            for _ in 0..<extents {
-                i += indexSize
-                guard let offset = file.uint(i, offsetSize), let length = file.uint(i + offsetSize, lengthSize)
-                else { return nil }
-                i += offsetSize + lengthSize
-                if first == nil {
-                    guard let start = file.offset(base, by: offset), file.offset(start, by: length) != nil
-                    else { return nil }
-                    first = (start, length)
-                }
+            if extents > 1, extentStride == 0 { return nil }
+            totalExtents += extents
+            guard totalExtents <= maxTotalExtents else { return nil }
+            if extentStride > 0 {
+                guard extents <= (iloc.upperBound - i) / extentStride else { return nil }
             }
-            if id == wanted { return method == 0 ? first : nil }
-            guard i < iloc.upperBound else { return nil }
+            var first: (start: Int, length: Int)?
+            if id == wanted {
+                for _ in 0..<extents {
+                    guard extentStride <= iloc.upperBound - i else { return nil }
+                    i += indexSize
+                    guard let offset = file.uint(i, offsetSize), let length = file.uint(i + offsetSize, lengthSize)
+                    else { return nil }
+                    i += offsetSize + lengthSize
+                    if first == nil {
+                        guard let start = file.offset(base, by: offset), file.offset(start, by: length) != nil
+                        else { return nil }
+                        first = (start, length)
+                    }
+                }
+                return method == 0 ? first : nil
+            }
+            i += extents * extentStride
+            guard i <= iloc.upperBound else { return nil }
+            if i == iloc.upperBound { break }
         }
         return nil
     }
@@ -252,7 +277,8 @@ private final class FileBytes {
 
     /// An unsigned big-endian number of `width` bytes (0, 1, 2, 4 or 8; 0 reads as 0, as iloc means it).
     func uint(_ at: Int, _ width: Int) -> Int? {
-        guard width > 0 else { return 0 }
+        guard width >= 0 else { return nil }
+        guard width > 0 else { return at >= 0 && at <= size ? 0 : nil }
         guard width <= 8, let raw = bytes(at, width) else { return nil }
         let value = raw.reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         return value <= UInt64(Int.max) ? Int(value) : nil

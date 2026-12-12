@@ -9,6 +9,11 @@ use std::collections::HashMap;
 #[cfg(windows)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::sync::{Mutex, OnceLock};
 use std::sync::{Arc, RwLock};
 #[cfg(windows)]
 use std::time::UNIX_EPOCH;
@@ -25,15 +30,29 @@ pub struct AppEntry {
     pub aliases: Vec<String>,
     /// Where it was found ("Start Menu", "Program Files", "WindowsApps", folder name).
     pub source: String,
-    /// Cached PNG icon path (populated lazily on match/scan on Windows).
+    /// Cached PNG icon path (populated from disk cache during scan or asynchronously off the search thread).
     pub icon_path: Option<String>,
     pub modified: u64,
     pub size: u64,
 }
 
+#[cfg(windows)]
+struct IconJob {
+    exe_path: String,
+    cache_filename: String,
+    icon_cache: PathBuf,
+}
+
 pub struct AppCatalog {
     entries: RwLock<Vec<AppEntry>>,
     icon_cache: PathBuf,
+    generation: AtomicU64,
+    /// In-memory cache of `cache_filename -> Some(png_path)` (or `None` for negative-cached iconless apps).
+    icon_memo: Arc<RwLock<HashMap<String, Option<String>>>>,
+    #[cfg(windows)]
+    icon_in_flight: Arc<Mutex<HashSet<String>>>,
+    #[cfg(windows)]
+    icon_tx: OnceLock<std::sync::mpsc::SyncSender<IconJob>>,
 }
 
 impl AppCatalog {
@@ -41,11 +60,58 @@ impl AppCatalog {
         Arc::new(Self {
             entries: RwLock::new(Vec::new()),
             icon_cache,
+            generation: AtomicU64::new(0),
+            icon_memo: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(windows)]
+            icon_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(windows)]
+            icon_tx: OnceLock::new(),
         })
     }
 
     pub fn icon_cache_dir(&self) -> &Path {
         &self.icon_cache
+    }
+
+    /// Queues icon extraction onto a dedicated STA COM worker thread without blocking search or Tokio workers.
+    #[cfg(windows)]
+    fn enqueue_icon(&self, exe_path: String, cache_filename: String) {
+        {
+            let mut in_flight = self.icon_in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if !in_flight.insert(cache_filename.clone()) {
+                return;
+            }
+        }
+        let tx = self.icon_tx.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<IconJob>(256);
+            let memo = self.icon_memo.clone();
+            let in_flight = self.icon_in_flight.clone();
+            let _ = std::thread::Builder::new().name("digup-icon-sta".into()).spawn(move || {
+                let _com = StaComGuard::enter();
+                while let Ok(job) = rx.recv() {
+                    let extracted = ensure_icon_png(&job.exe_path, &job.cache_filename, &job.icon_cache);
+                    memo.write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(job.cache_filename.clone(), extracted);
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job.cache_filename);
+                }
+            });
+            tx
+        });
+        let job = IconJob {
+            exe_path,
+            cache_filename: cache_filename.clone(),
+            icon_cache: self.icon_cache.clone(),
+        };
+        if tx.try_send(job).is_err() {
+            self.icon_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cache_filename);
+        }
     }
 
     /// Scans all Windows app locations + user indexed folders in the background and swaps the catalog atomically.
@@ -56,86 +122,198 @@ impl AppCatalog {
         }
         #[cfg(windows)]
         {
+            let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             let catalog = self.clone();
             std::thread::spawn(move || {
-                let discovered = discover_windows_apps(&extra_folders, &skipped, &catalog.icon_cache);
-                if let Ok(mut guard) = catalog.entries.write() {
+                let mut discovered = discover_windows_apps(&extra_folders, &skipped, &catalog.icon_cache);
+                // Pre-populate cached icon paths with a single `read_dir` instead of per-keystroke `stat` calls.
+                let existing_pngs: HashSet<String> = std::fs::read_dir(&catalog.icon_cache)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|name| name.ends_with(".png"))
+                    .collect();
+                let mut warm_memo: Vec<(String, String)> = Vec::new();
+                let mut to_preextract: Vec<(String, String)> = Vec::new();
+                for entry in &mut discovered {
+                    let cache_file = icon_cache_filename(&entry.path, entry.modified, entry.size);
+                    if existing_pngs.contains(&cache_file) {
+                        let full = catalog.icon_cache.join(&cache_file).display().to_string();
+                        entry.icon_path = Some(full.clone());
+                        warm_memo.push((cache_file, full));
+                    } else if matches!(entry.source.as_str(), "Start Menu" | "Installed App")
+                        && to_preextract.len() < 128
+                    {
+                        to_preextract.push((entry.path.clone(), cache_file));
+                    }
+                }
+                {
+                    let mut guard = catalog.entries.write().unwrap_or_else(|e| e.into_inner());
+                    if catalog.generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     *guard = discovered;
+                }
+                if !warm_memo.is_empty() {
+                    let mut memo = catalog.icon_memo.write().unwrap_or_else(|e| e.into_inner());
+                    for (key, path) in warm_memo {
+                        memo.insert(key, Some(path));
+                    }
+                }
+                for (exe_path, cache_file) in to_preextract {
+                    catalog.enqueue_icon(exe_path, cache_file);
                 }
             });
         }
     }
 
     /// Instant in-memory search over discovered apps, strongest matches first.
+    /// Never blocks on synchronous `SHGetFileInfoW` or disk `stat`: returns already-cached icon paths immediately
+    /// and kicks off off-thread STA COM extraction for uncached icons.
     pub fn search(&self, query: &str, limit: usize) -> Vec<Value> {
         if limit == 0 {
             return Vec::new();
         }
-        let guard = match self.entries.read() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
+        // Score, sort, and clone the top `limit` entries while holding `entries.read()`, then release the lock.
+        let top: Vec<(f64, AppEntry)> = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            let mut scored: Vec<(f64, &AppEntry)> = guard
+                .iter()
+                .filter_map(|entry| score_app(entry, query).map(|s| (s, entry)))
+                .collect();
+            scored.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
+                    .then_with(|| a.1.name.cmp(&b.1.name))
+            });
+            scored.truncate(limit);
+            scored.into_iter().map(|(s, e)| (s, e.clone())).collect()
         };
-        let mut scored: Vec<(f64, &AppEntry)> = guard
-            .iter()
-            .filter_map(|entry| score_app(entry, query).map(|s| (s, entry)))
-            .collect();
-        scored.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
-                .then_with(|| a.1.name.cmp(&b.1.name))
-        });
-        scored.truncate(limit);
 
-        scored
-            .into_iter()
-            .enumerate()
-            .map(|(index, (score, entry))| {
-                #[cfg(windows)]
-                let icon = entry
-                    .icon_path
-                    .clone()
-                    .or_else(|| ensure_icon_png(&entry.path, &self.icon_cache));
-                #[cfg(not(windows))]
-                let icon = entry.icon_path.clone();
+        let mut to_extract: Vec<(String, String)> = Vec::new();
+        let results = {
+            let memo = self.icon_memo.read().unwrap_or_else(|e| e.into_inner());
+            top.into_iter()
+                .enumerate()
+                .map(|(index, (score, entry))| {
+                    let cache_file = icon_cache_filename(&entry.path, entry.modified, entry.size);
+                    let icon = if entry.icon_path.is_some() {
+                        entry.icon_path.clone()
+                    } else if let Some(cached) = memo.get(&cache_file) {
+                        cached.clone()
+                    } else {
+                        to_extract.push((entry.path.clone(), cache_file));
+                        None
+                    };
 
-                let mut info = json!({
-                    "source": entry.source,
-                    "launch": entry.launch_path,
-                });
-                if let Some(icon_file) = icon {
-                    info["icon"] = json!(icon_file);
-                }
-                let folder = Path::new(&entry.path)
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| entry.source.clone());
-                json!({
-                    "path": entry.path,
-                    "kind": "app",
-                    "segment": "app",
-                    "title": entry.name,
-                    "subtitle": folder,
-                    "excerpt": format!("App · {}", entry.source),
-                    "score": score,
-                    "z": 1.0,
-                    "keyword_rank": index + 1,
-                    "modified": entry.modified,
-                    "size": entry.size,
-                    "info": info,
+                    let mut info = json!({
+                        "source": entry.source,
+                        "launch": entry.launch_path,
+                    });
+                    if let Some(icon_file) = icon {
+                        info["icon"] = json!(icon_file);
+                    }
+                    let folder = Path::new(&entry.path)
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| entry.source.clone());
+                    json!({
+                        "path": entry.path,
+                        "kind": "app",
+                        "segment": "app",
+                        "title": entry.name,
+                        "subtitle": folder,
+                        "excerpt": format!("App · {}", entry.source),
+                        "score": score,
+                        "z": 1.0,
+                        "keyword_rank": index + 1,
+                        "modified": entry.modified,
+                        "size": entry.size,
+                        "info": info,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        };
+
+        #[cfg(windows)]
+        for (exe_path, cache_file) in to_extract {
+            self.enqueue_icon(exe_path, cache_file);
+        }
+        #[cfg(not(windows))]
+        let _ = to_extract;
+
+        results
     }
+}
+
+/// Normalizes a Windows path for deduplication and icon cache keys (`/` → `\`, collapses duplicate `\`, trims
+/// trailing `\`, lowercases, while preserving a UNC `\\server\share` prefix).
+pub fn normalize_path_key(path: &str) -> String {
+    let replaced = path.replace('/', "\\");
+    let is_unc = replaced.starts_with(r"\\");
+    let body = replaced.trim_start_matches('\\');
+    let mut collapsed = String::with_capacity(replaced.len());
+    if is_unc {
+        collapsed.push_str(r"\\");
+    }
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                collapsed.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+    while collapsed.ends_with('\\') && collapsed.len() > if is_unc { 2 } else { 0 } {
+        collapsed.pop();
+    }
+    collapsed.to_lowercase()
+}
+
+/// Deterministic cache filename `<fnv1a-64>.png` incorporating normalized path, mtime, and file size so updated app
+/// binaries automatically invalidate stale cached icons.
+pub fn icon_cache_filename(path: &str, modified: u64, size: u64) -> String {
+    let normalized = normalize_path_key(path);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain([0xff])
+        .chain(modified.to_le_bytes())
+        .chain(size.to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}.png")
 }
 
 /// Scores an app against `query` using its friendly name and aliases (e.g. `.exe` stem).
 pub fn score_app(entry: &AppEntry, query: &str) -> Option<f64> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.len() < 2 {
+    let q = query.trim().to_lowercase();
+    let q_chars = q.chars().count();
+    if q_chars < 2 {
         return None;
     }
-    let name = entry.name.to_ascii_lowercase();
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let token_matches = |t: &str, words: &[&str], haystack: &str| -> bool {
+        let t_chars = t.chars().count();
+        words.iter().any(|w| *w == t)
+            || (t_chars >= 2 && words.iter().any(|w| w.starts_with(t)))
+            || (t_chars >= 3 && haystack.contains(t))
+    };
+
     let best_single = |candidate: &str, penalty: f64| -> Option<f64> {
         if candidate == q {
             return Some((1.0 - penalty).max(0.5));
@@ -144,7 +322,7 @@ pub fn score_app(entry: &AppEntry, query: &str) -> Option<f64> {
             return Some((0.95 - penalty).max(0.5));
         }
         let words: Vec<&str> = candidate
-            .split(|c: char| !c.is_ascii_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
             .collect();
         if words.iter().any(|w| *w == q) {
@@ -154,37 +332,48 @@ pub fn score_app(entry: &AppEntry, query: &str) -> Option<f64> {
             return Some((0.84 - penalty).max(0.5));
         }
         // Acronym match ("vsc" → "Visual Studio Code", "obs" → "OBS Studio").
-        if words.len() >= 2 && q.len() >= 2 && q.len() <= words.len() {
+        if words.len() >= 2 && q_chars >= 2 && q_chars <= words.len() {
             let acronym: String = words.iter().filter_map(|w| w.chars().next()).collect();
             if acronym.starts_with(&q) {
                 return Some((0.82 - penalty).max(0.5));
             }
         }
-        if candidate.contains(&q) && q.len() >= 3 {
+        if q_chars >= 3 && candidate.contains(&q) {
             return Some((0.74 - penalty).max(0.5));
         }
-        // Multi-token match across words.
-        let tokens: Vec<&str> = q
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.len() >= 2
-            && tokens
-                .iter()
-                .all(|t| words.iter().any(|w| w.starts_with(t)) || candidate.contains(t))
-        {
+        // Multi-token match across words with min-length guards so queries like "a b" don't match every app.
+        if tokens.len() >= 2 && tokens.iter().all(|t| token_matches(t, &words, candidate)) {
             return Some((0.82 - penalty).max(0.5));
         }
         None
     };
 
+    let name = entry.name.to_lowercase();
     let mut best = best_single(&name, 0.0);
-    for alias in &entry.aliases {
-        let lower = alias.to_ascii_lowercase();
-        if let Some(s) = best_single(&lower, 0.03) {
+    let lower_aliases: Vec<String> = entry.aliases.iter().map(|a| a.to_lowercase()).collect();
+    for lower in &lower_aliases {
+        if let Some(s) = best_single(lower, 0.03) {
             best = Some(best.map_or(s, |cur| cur.max(s)));
         }
     }
+
+    // Cross-field multi-token fallback across `name` + `aliases` (e.g. "adobe ps" matching "Adobe Photoshop" + "ps").
+    if best.is_none() && tokens.len() >= 2 && !lower_aliases.is_empty() {
+        let mut combined = String::with_capacity(name.len() + 32);
+        combined.push_str(&name);
+        for alias in &lower_aliases {
+            combined.push(' ');
+            combined.push_str(alias);
+        }
+        let all_words: Vec<&str> = combined
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if tokens.iter().all(|t| token_matches(t, &all_words, &combined)) {
+            best = Some(0.78);
+        }
+    }
+
     best
 }
 
@@ -289,11 +478,20 @@ pub fn clean_exe_stem(stem: &str) -> String {
     }
 }
 
+fn push_unique_alias(existing: &mut AppEntry, candidate: String) {
+    if !candidate.is_empty()
+        && !candidate.eq_ignore_ascii_case(&existing.name)
+        && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&candidate))
+    {
+        existing.aliases.push(candidate);
+    }
+}
+
 /// Merges candidate entries by canonicalized path (case-insensitive), keeping the best display name and all aliases.
 pub fn deduplicate_apps(candidates: Vec<AppEntry>) -> Vec<AppEntry> {
     let mut by_key: HashMap<String, AppEntry> = HashMap::new();
     for entry in candidates {
-        let key = entry.path.replace('/', "\\").to_ascii_lowercase();
+        let key = normalize_path_key(&entry.path);
         match by_key.get_mut(&key) {
             Some(existing) => {
                 // Prefer Start Menu / Registry display names over raw folder scans.
@@ -302,23 +500,17 @@ pub fn deduplicate_apps(candidates: Vec<AppEntry>) -> Vec<AppEntry> {
                         && entry.name.len() > existing.name.len());
                 if prefer_new {
                     let old_name = std::mem::replace(&mut existing.name, entry.name);
-                    if !old_name.eq_ignore_ascii_case(&existing.name) {
-                        existing.aliases.push(old_name);
-                    }
+                    push_unique_alias(existing, old_name);
                     existing.source = entry.source;
                     // Prefer `.lnk` launch_path from Start Menu when present so arguments/AUMIDs work.
                     if entry.launch_path.to_ascii_lowercase().ends_with(".lnk") {
                         existing.launch_path = entry.launch_path;
                     }
-                } else if !entry.name.eq_ignore_ascii_case(&existing.name) {
-                    existing.aliases.push(entry.name);
+                } else {
+                    push_unique_alias(existing, entry.name);
                 }
                 for alias in entry.aliases {
-                    if !alias.eq_ignore_ascii_case(&existing.name)
-                        && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
-                    {
-                        existing.aliases.push(alias);
-                    }
+                    push_unique_alias(existing, alias);
                 }
                 if existing.icon_path.is_none() {
                     existing.icon_path = entry.icon_path;
@@ -330,7 +522,7 @@ pub fn deduplicate_apps(candidates: Vec<AppEntry>) -> Vec<AppEntry> {
         }
     }
     let mut out: Vec<AppEntry> = by_key.into_values().collect();
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
 
@@ -344,71 +536,211 @@ fn source_priority(source: &str) -> u8 {
     }
 }
 
-/// Best-effort pure-Rust parser for Windows `.lnk` (MS-SHLLINK) files to extract the local `.exe` target path
-/// (without requiring COM initialization). Returns `None` for non-local/UWP/malformed links.
-pub fn parse_lnk_target_exe(bytes: &[u8]) -> Option<String> {
+/// Classification of a Windows `.lnk` (MS-SHLLINK) shortcut target.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum LnkTarget {
+    /// Local filesystem `.exe` path (may contain `%ENV%` references from `EnvironmentVariableDataBlock`).
+    Exe(String),
+    /// Local filesystem target that is NOT an `.exe` (e.g. `.pdf`, `.html`, `.chm`, folder).
+    NonExe(String),
+    /// Non-local / virtual shell target (e.g. UWP / Microsoft Store app shortcut without a filesystem path).
+    Virtual,
+}
+
+fn classify_lnk_path(path: String) -> LnkTarget {
+    if path.to_ascii_lowercase().ends_with(".exe") {
+        LnkTarget::Exe(path)
+    } else {
+        LnkTarget::NonExe(path)
+    }
+}
+
+/// Pure-Rust parser for Windows `.lnk` (MS-SHLLINK) files: validates `LinkInfo` offsets against `LinkInfoHeaderSize`,
+/// supports Unicode and Windows ANSI paths as well as `EnvironmentVariableDataBlock` (`0xA0000001`), and distinguishes
+/// non-local UWP shortcuts from non-exe local shortcuts.
+fn parse_lnk_target(bytes: &[u8]) -> LnkTarget {
     if bytes.len() < 0x4C {
-        return None;
+        return LnkTarget::Virtual;
     }
-    // HeaderSize == 0x4C, LinkCLSID == 00021401-0000-0000-C000-000000000046
-    let header_size = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    // HeaderSize == 0x4C
+    let header_size = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     if header_size != 0x4C {
-        return None;
+        return LnkTarget::Virtual;
     }
-    let flags = u32::from_le_bytes(bytes[0x14..0x18].try_into().ok()?);
+    let flags = u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap());
     let has_link_target_id_list = (flags & 0x01) != 0;
     let has_link_info = (flags & 0x02) != 0;
-    if !has_link_info {
-        return None;
-    }
+    let is_unicode_strings = (flags & 0x80) != 0;
 
     let mut pos = 0x4Cusize;
     if has_link_target_id_list {
         if pos + 2 > bytes.len() {
-            return None;
+            return LnkTarget::Virtual;
         }
-        let id_list_size = u16::from_le_bytes(bytes[pos..pos + 2].try_into().ok()?) as usize;
-        pos = pos.checked_add(2)?.checked_add(id_list_size)?;
+        let id_list_size = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+        let Some(next) = pos.checked_add(2).and_then(|p| p.checked_add(id_list_size)) else {
+            return LnkTarget::Virtual;
+        };
+        if next > bytes.len() {
+            return LnkTarget::Virtual;
+        }
+        pos = next;
     }
-    if pos + 0x1C > bytes.len() {
-        return None;
+
+    if has_link_info && pos + 0x1C <= bytes.len() {
+        let link_info_size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let link_info_header_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let link_info_flags = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
+        if link_info_size >= 0x1C && link_info_header_size >= 0x1C && link_info_header_size <= link_info_size {
+            if let Some(raw_end) = pos.checked_add(link_info_size) {
+                let end = raw_end.min(bytes.len());
+                let info = &bytes[pos..end];
+                // VolumeIDAndLocalBasePath == 0x01
+                if (link_info_flags & 0x01) != 0 {
+                    let unicode_path = if link_info_header_size >= 0x24 && info.len() >= 0x24 {
+                        let base_off = u32::from_le_bytes(info[0x1C..0x20].try_into().unwrap()) as usize;
+                        let suffix_off = u32::from_le_bytes(info[0x20..0x24].try_into().unwrap()) as usize;
+                        if base_off >= link_info_header_size && base_off < info.len() {
+                            let base = read_utf16_nul(info, base_off);
+                            let suffix = if suffix_off >= link_info_header_size && suffix_off < info.len() {
+                                read_utf16_nul(info, suffix_off).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            base.filter(|b| !b.is_empty()).map(|b| format!("{b}{suffix}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(path) = unicode_path {
+                        return classify_lnk_path(path);
+                    }
+
+                    let base_off = u32::from_le_bytes(info[0x10..0x14].try_into().unwrap()) as usize;
+                    let suffix_off = u32::from_le_bytes(info[0x18..0x1C].try_into().unwrap()) as usize;
+                    if base_off >= link_info_header_size && base_off < info.len() {
+                        if let Some(base) = read_ansi_nul(info, base_off).filter(|b| !b.is_empty()) {
+                            let suffix = if suffix_off >= link_info_header_size && suffix_off < info.len() {
+                                read_ansi_nul(info, suffix_off).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            return classify_lnk_path(format!("{base}{suffix}"));
+                        }
+                    }
+                }
+                pos = end;
+            }
+        }
     }
-    let link_info_size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
-    let link_info_header_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
-    let link_info_flags = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
-    let end = pos.checked_add(link_info_size)?.min(bytes.len());
-    // VolumeIDAndLocalBasePath == 0x01
-    if (link_info_flags & 0x01) == 0 {
-        return None;
+
+    // Skip StringData sections (Name, RelativePath, WorkingDir, Arguments, IconLocation) to reach ExtraData.
+    let unit_bytes = if is_unicode_strings { 2usize } else { 1usize };
+    for flag in [0x04u32, 0x08, 0x10, 0x20, 0x40] {
+        if (flags & flag) != 0 {
+            if pos + 2 > bytes.len() {
+                return LnkTarget::Virtual;
+            }
+            let count = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+            let Some(next) = count
+                .checked_mul(unit_bytes)
+                .and_then(|n| pos.checked_add(2)?.checked_add(n))
+            else {
+                return LnkTarget::Virtual;
+            };
+            if next > bytes.len() {
+                return LnkTarget::Virtual;
+            }
+            pos = next;
+        }
     }
-    // Prefer Unicode LocalBasePathOffsetUnicode when header >= 0x24.
-    let path = if link_info_header_size >= 0x24 && pos + 0x24 <= end {
-        let base_off = u32::from_le_bytes(bytes[pos + 0x1C..pos + 0x20].try_into().ok()?) as usize;
-        let suffix_off = u32::from_le_bytes(bytes[pos + 0x20..pos + 0x24].try_into().ok()?) as usize;
-        let base = read_utf16_nul(&bytes[pos..end], base_off)?;
-        let suffix = read_utf16_nul(&bytes[pos..end], suffix_off).unwrap_or_default();
-        format!("{base}{suffix}")
-    } else {
-        let base_off = u32::from_le_bytes(bytes[pos + 0x10..pos + 0x14].try_into().ok()?) as usize;
-        let suffix_off = u32::from_le_bytes(bytes[pos + 0x18..pos + 0x1C].try_into().ok()?) as usize;
-        let base = read_ascii_nul(&bytes[pos..end], base_off)?;
-        let suffix = read_ascii_nul(&bytes[pos..end], suffix_off).unwrap_or_default();
-        format!("{base}{suffix}")
-    };
-    if path.to_ascii_lowercase().ends_with(".exe") {
-        Some(path)
-    } else {
-        None
+
+    // Scan ExtraData blocks for EnvironmentVariableDataBlock (signature 0xA0000001, size 0x314).
+    while pos + 4 <= bytes.len() {
+        let block_size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        if block_size < 4 {
+            break;
+        }
+        let Some(next) = pos.checked_add(block_size) else { break };
+        if next > bytes.len() {
+            break;
+        }
+        if block_size >= 0x314 {
+            let sig = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+            if sig == 0xA000_0001 {
+                let target = read_utf16_nul(&bytes[pos + 268..pos + 788], 0)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| read_ansi_nul(&bytes[pos + 8..pos + 268], 0).filter(|s| !s.is_empty()));
+                if let Some(path) = target {
+                    return classify_lnk_path(path);
+                }
+            }
+        }
+        pos = next;
+    }
+
+    LnkTarget::Virtual
+}
+
+/// Best-effort pure-Rust parser for Windows `.lnk` (MS-SHLLINK) files to extract the local `.exe` target path
+/// (without requiring COM initialization). Returns `None` for non-local/UWP/non-exe/malformed links.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_lnk_target_exe(bytes: &[u8]) -> Option<String> {
+    match parse_lnk_target(bytes) {
+        LnkTarget::Exe(path) => Some(path),
+        _ => None,
     }
 }
 
-fn read_ascii_nul(slice: &[u8], offset: usize) -> Option<String> {
+fn read_ansi_nul(slice: &[u8], offset: usize) -> Option<String> {
     if offset >= slice.len() {
         return None;
     }
     let tail = &slice[offset..];
     let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    Some(String::from_utf8_lossy(&tail[..len]).into_owned())
+    let raw = &tail[..len];
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    #[cfg(windows)]
+    {
+        if !raw.is_ascii() {
+            if let Some(decoded) = decode_windows_ansi(raw) {
+                return Some(decoded);
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
+#[cfg(windows)]
+fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    let byte_len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), byte_len, std::ptr::null_mut(), 0) };
+    if needed <= 0 || needed > 32_768 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), byte_len, wide.as_mut_ptr(), needed) };
+    if written <= 0 || written > needed {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
 }
 
 fn read_utf16_nul(slice: &[u8], offset: usize) -> Option<String> {
@@ -426,6 +758,28 @@ fn read_utf16_nul(slice: &[u8], offset: usize) -> Option<String> {
         i += 2;
     }
     Some(String::from_utf16_lossy(&units))
+}
+
+/// Safely decodes up to `max_units` little-endian `u16` values from an arbitrarily aligned byte slice.
+fn read_unaligned_u16s(bytes: &[u8], max_units: usize) -> Vec<u16> {
+    let units = (bytes.len() / 2).min(max_units);
+    let mut out = Vec::with_capacity(units);
+    for chunk in bytes[..units * 2].chunks_exact(2) {
+        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    out
+}
+
+/// Decodes a NUL-terminated UTF-16LE PE version string from arbitrarily aligned bytes and validates it as a display name.
+fn decode_pe_string_bytes(bytes: &[u8], max_units: usize) -> Option<String> {
+    let units = read_unaligned_u16s(bytes, max_units);
+    let nul = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let text = String::from_utf16_lossy(&units[..nul]).trim().to_string();
+    if text.chars().count() >= 2 && !text.eq_ignore_ascii_case("application") {
+        Some(text)
+    } else {
+        None
+    }
 }
 
 /// Encodes an RGBA image (`width * height * 4` bytes) into a valid PNG byte buffer using uncompressed zlib blocks
@@ -522,11 +876,38 @@ fn file_stats(path: &Path) -> (u64, u64) {
     }
 }
 
+/// Expands Windows 8.3 short paths (`PROGRA~1` → `Program Files`) so Start Menu/Registry/folder entries deduplicate.
+#[cfg(windows)]
+fn normalize_long_path(path: &str) -> String {
+    if !path.contains('~') {
+        return path.to_string();
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLongPathNameW(lpsz_short_path: *const u16, lpsz_long_path: *mut u16, cch_buffer: u32) -> u32;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return path.to_string();
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return path.to_string();
+    }
+    String::from_utf16_lossy(&buf[..written as usize])
+}
+
 #[cfg(windows)]
 fn discover_windows_apps(extra_folders: &[String], skipped: &[String], icon_cache: &Path) -> Vec<AppEntry> {
     let _ = std::fs::create_dir_all(icon_cache);
     let mut candidates = Vec::new();
-    let skipped_lower: Vec<String> = skipped.iter().map(|s| s.replace('/', "\\").to_ascii_lowercase()).collect();
+    let skipped_lower: Vec<String> = skipped
+        .iter()
+        .map(|s| normalize_path_key(s))
+        .filter(|s| !s.is_empty())
+        .collect();
 
     // 1. Start Menu (.lnk shortcuts)
     for var in ["ProgramData", "APPDATA"] {
@@ -545,10 +926,10 @@ fn discover_windows_apps(extra_folders: &[String], skipped: &[String], icon_cach
     // 3. Direct `.exe` scanning in standard install & portable locations
     let mut exe_roots: Vec<(PathBuf, usize, String)> = Vec::new();
     if let Ok(pf) = std::env::var("ProgramFiles") {
-        exe_roots.push((PathBuf::from(pf), 2, "Program Files".into()));
+        exe_roots.push((PathBuf::from(pf), 3, "Program Files".into()));
     }
     if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-        exe_roots.push((PathBuf::from(pf86), 2, "Program Files (x86)".into()));
+        exe_roots.push((PathBuf::from(pf86), 3, "Program Files (x86)".into()));
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let local_path = PathBuf::from(&local);
@@ -565,11 +946,11 @@ fn discover_windows_apps(extra_folders: &[String], skipped: &[String], icon_cach
     // 4. Standalone `.exe` apps inside user's chosen indexed folders
     let mut seen_roots = HashSet::new();
     for (root, _, _) in &exe_roots {
-        seen_roots.insert(root.display().to_string().to_ascii_lowercase());
+        seen_roots.insert(normalize_path_key(&root.display().to_string()));
     }
     for folder in extra_folders {
         let p = PathBuf::from(folder);
-        let key = p.display().to_string().to_ascii_lowercase();
+        let key = normalize_path_key(&p.display().to_string());
         if p.is_dir() && seen_roots.insert(key) {
             let label = p
                 .file_name()
@@ -615,17 +996,25 @@ fn scan_start_menu(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<App
         {
             continue;
         }
-        let target = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| parse_lnk_target_exe(&bytes))
-            .filter(|t| Path::new(t).is_file());
-        if let Some(ref exe) = target {
-            if let Some(exe_name) = Path::new(exe).file_name().and_then(|n| n.to_str()) {
-                if is_noise_exe(exe_name) {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let target = match parse_lnk_target(&bytes) {
+            LnkTarget::NonExe(_) => continue,
+            LnkTarget::Exe(raw_exe) => {
+                let expanded = if raw_exe.contains('%') { expand_env_vars(&raw_exe) } else { raw_exe };
+                let exe = normalize_long_path(&expanded);
+                if !Path::new(&exe).is_file() {
+                    // Broken shortcut pointing to a deleted `.exe`: skip rather than indexing as a ghost app.
                     continue;
                 }
+                if let Some(exe_name) = Path::new(&exe).file_name().and_then(|n| n.to_str()) {
+                    if is_noise_exe(exe_name) {
+                        continue;
+                    }
+                }
+                Some(exe)
             }
-        }
+            LnkTarget::Virtual => None,
+        };
         let canonical = target.clone().unwrap_or_else(|| path.display().to_string());
         let mut aliases = Vec::new();
         if let Some(ref exe) = target {
@@ -661,7 +1050,7 @@ fn scan_exes(
     if depth > max_depth {
         return;
     }
-    let dir_lower = dir.display().to_string().replace('/', "\\").to_ascii_lowercase();
+    let dir_lower = normalize_path_key(&dir.display().to_string());
     if skipped_lower
         .iter()
         .any(|s| dir_lower == *s || dir_lower.starts_with(&format!("{s}\\")))
@@ -704,7 +1093,7 @@ fn scan_exes(
             aliases.push(stem.to_string());
         }
         let (modified, size) = file_stats(&path);
-        let full = path.display().to_string();
+        let full = normalize_long_path(&path.display().to_string());
         out.push(AppEntry {
             name,
             path: full.clone(),
@@ -729,7 +1118,7 @@ fn scan_registry_app_paths(out: &mut Vec<AppEntry>) {
             }
             let key_path = format!(r"{subkey}\{name}");
             let Some(raw) = reg_read_string(root, &key_path, "") else { continue };
-            let exe = clean_reg_exe_path(&raw);
+            let exe = normalize_long_path(&clean_reg_exe_path(&raw));
             let p = Path::new(&exe);
             if !p.is_file() {
                 continue;
@@ -772,7 +1161,7 @@ fn scan_registry_uninstall(out: &mut Vec<AppEntry>) {
                 continue;
             }
             let Some(raw_icon) = reg_read_string(root, &key_path, "DisplayIcon") else { continue };
-            let exe = clean_reg_exe_path(&raw_icon);
+            let exe = normalize_long_path(&clean_reg_exe_path(&raw_icon));
             if !exe.to_ascii_lowercase().ends_with(".exe") {
                 continue;
             }
@@ -806,36 +1195,78 @@ fn scan_registry_uninstall(out: &mut Vec<AppEntry>) {
     }
 }
 
-/// Strips quotes and trailing icon index (e.g. `"C:\App\foo.exe",0` → `C:\App\foo.exe`).
+fn strip_trailing_icon_index(s: &str) -> &str {
+    match s.rfind(',') {
+        Some(idx) => {
+            let suffix = s[idx + 1..].trim();
+            let digits = suffix.strip_prefix('-').unwrap_or(suffix);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                s[..idx].trim()
+            } else {
+                s
+            }
+        }
+        None => s,
+    }
+}
+
+/// Strips quotes, trailing icon index (both `"C:\App\foo.exe",0` and `"C:\App\foo.exe,0"`), and trailing CLI args
+/// (e.g. `"C:\App\foo.exe" /silent` or `C:\App\foo.exe --flag`).
 pub fn clean_reg_exe_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    let without_idx = match trimmed.rfind(',') {
-        Some(idx) if trimmed[idx + 1..].trim().chars().all(|c| c.is_ascii_digit() || c == '-') => {
-            &trimmed[..idx]
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let inside = match after_open.find('"') {
+            Some(close) => &after_open[..close],
+            None => after_open,
+        };
+        return strip_trailing_icon_index(inside.trim()).trim().to_string();
+    }
+    let without_idx = strip_trailing_icon_index(trimmed);
+    let lower = without_idx.to_ascii_lowercase();
+    if let Some(exe_pos) = lower.find(".exe") {
+        let after_exe = exe_pos + 4;
+        if after_exe == without_idx.len()
+            || without_idx[after_exe..].starts_with(|c: char| c.is_whitespace())
+        {
+            return without_idx[..after_exe].trim().to_string();
         }
-        _ => trimmed,
-    };
+    }
     without_idx.trim().trim_matches('"').to_string()
 }
 
 #[cfg(windows)]
+struct RegKey(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(windows)]
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn reg_enum_subkeys(root: windows_sys::Win32::System::Registry::HKEY, subkey: &str) -> Vec<String> {
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ};
     let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let opened = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if opened != ERROR_SUCCESS || hkey.is_null() {
+    let mut raw_hkey: HKEY = std::ptr::null_mut();
+    let opened = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut raw_hkey) };
+    if opened != ERROR_SUCCESS || raw_hkey.is_null() {
         return Vec::new();
     }
+    let key = RegKey(raw_hkey);
     let mut names = Vec::new();
     let mut index = 0u32;
-    let mut buf = [0u16; 256];
+    let mut buf = vec![0u16; 256];
     loop {
         let mut len = buf.len() as u32;
         let status = unsafe {
             RegEnumKeyExW(
-                hkey,
+                key.0,
                 index,
                 buf.as_mut_ptr(),
                 &mut len,
@@ -845,15 +1276,26 @@ fn reg_enum_subkeys(root: windows_sys::Win32::System::Registry::HKEY, subkey: &s
                 std::ptr::null_mut(),
             )
         };
-        if status == ERROR_NO_MORE_ITEMS {
+        if status == ERROR_SUCCESS {
+            let actual = (len as usize).min(buf.len());
+            names.push(String::from_utf16_lossy(&buf[..actual]));
+            let Some(next) = index.checked_add(1) else { break };
+            index = next;
+        } else if status == ERROR_MORE_DATA {
+            if buf.len() < 1024 {
+                buf.resize(buf.len() * 2, 0);
+            } else {
+                let Some(next) = index.checked_add(1) else { break };
+                index = next;
+            }
+        } else if status == ERROR_NO_MORE_ITEMS {
+            break;
+        } else {
+            // Break immediately on any unexpected registry error (e.g. ERROR_KEY_DELETED / ERROR_ACCESS_DENIED)
+            // instead of spinning to u32::MAX and leaking the key handle.
             break;
         }
-        index += 1;
-        if status == ERROR_SUCCESS {
-            names.push(String::from_utf16_lossy(&buf[..len as usize]));
-        }
     }
-    unsafe { RegCloseKey(hkey) };
     names
 }
 
@@ -865,41 +1307,43 @@ fn reg_read_string(
 ) -> Option<String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
     };
     let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut hkey: HKEY = std::ptr::null_mut();
-    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS || hkey.is_null() {
+    let mut raw_hkey: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut raw_hkey) } != ERROR_SUCCESS || raw_hkey.is_null() {
         return None;
     }
+    let key = RegKey(raw_hkey);
     let val_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut kind = 0u32;
     let mut size = 0u32;
     let first = unsafe {
-        RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null(), &mut kind, std::ptr::null_mut(), &mut size)
+        RegQueryValueExW(key.0, val_w.as_ptr(), std::ptr::null(), &mut kind, std::ptr::null_mut(), &mut size)
     };
-    if first != ERROR_SUCCESS || size == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
-        unsafe { RegCloseKey(hkey) };
+    if first != ERROR_SUCCESS || size == 0 || size > 65_536 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
         return None;
     }
-    let mut buf = vec![0u16; (size as usize / 2) + 1];
+    let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+    let mut buf_bytes = (buf.len() * 2) as u32;
     let second = unsafe {
         RegQueryValueExW(
-            hkey,
+            key.0,
             val_w.as_ptr(),
             std::ptr::null(),
             &mut kind,
             buf.as_mut_ptr() as *mut u8,
-            &mut size,
+            &mut buf_bytes,
         )
     };
-    unsafe { RegCloseKey(hkey) };
     if second != ERROR_SUCCESS {
         return None;
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let mut text = String::from_utf16_lossy(&buf[..len]);
-    if kind == REG_EXPAND_SZ {
+    let valid_units = (buf_bytes as usize / 2).min(buf.len());
+    let slice = &buf[..valid_units];
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let mut text = String::from_utf16_lossy(&slice[..len]);
+    if kind == REG_EXPAND_SZ || text.contains('%') {
         text = expand_env_vars(&text);
     }
     Some(text)
@@ -907,34 +1351,29 @@ fn reg_read_string(
 
 #[cfg(windows)]
 fn expand_env_vars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        if let Some(end) = after.find('%') {
-            let var = &after[..end];
-            if !var.is_empty() {
-                if let Ok(val) = std::env::var(var) {
-                    out.push_str(&val);
-                    rest = &after[end + 1..];
-                    continue;
-                }
-            }
-            out.push('%');
-            out.push_str(var);
-            out.push('%');
-            rest = &after[end + 1..];
-        } else {
-            out.push('%');
-            rest = after;
-        }
+    if !input.contains('%') {
+        return input.to_string();
     }
-    out.push_str(rest);
-    out
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
+    let wide: Vec<u16> = input.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return input.to_string();
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written > needed {
+        return input.to_string();
+    }
+    let slice = &buf[..(written as usize).saturating_sub(1)];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end])
 }
 
-/// Reads `FileDescription` or `ProductName` from a Windows PE executable's version resource.
+/// Reads `FileDescription` or `ProductName` from a Windows PE executable's version resource without unaligned `u16` UB.
 #[cfg(windows)]
 fn pe_display_name(path: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -944,21 +1383,42 @@ fn pe_display_name(path: &Path) -> Option<String> {
     if size == 0 || size > 4 * 1024 * 1024 {
         return None;
     }
-    let mut data = vec![0u8; size as usize];
+    // Allocate 4-byte aligned storage for GetFileVersionInfoW and bound all VerQueryValueW pointers inside it.
+    let mut data = vec![0u32; (size as usize).div_ceil(4)];
     if unsafe { GetFileVersionInfoW(wide.as_ptr(), handle, size, data.as_mut_ptr() as *mut _) } == 0 {
         return None;
     }
+    let buf_base = data.as_ptr() as usize;
+    let buf_end = buf_base + size as usize;
+
+    let bounded_bytes = |ptr: *const core::ffi::c_void, req_bytes: usize| -> Option<&[u8]> {
+        if ptr.is_null() {
+            return None;
+        }
+        let addr = ptr as usize;
+        if addr < buf_base || addr > buf_end {
+            return None;
+        }
+        let avail = buf_end - addr;
+        let len = req_bytes.min(avail);
+        // SAFETY: `[addr .. addr + len]` lies strictly within `data`'s live byte range and `u8` has alignment 1.
+        Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) })
+    };
+
     // Look up the first translation (lang, codepage) pair, falling back to US English UTF-16 (040904B0).
     let mut lang_cp = "040904B0".to_string();
     let trans_q: Vec<u16> = r"\VarFileInfo\Translation".encode_utf16().chain(std::iter::once(0)).collect();
     let mut trans_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut trans_len = 0u32;
     if unsafe { VerQueryValueW(data.as_ptr() as *const _, trans_q.as_ptr(), &mut trans_ptr, &mut trans_len) } != 0
-        && !trans_ptr.is_null()
         && trans_len >= 4
     {
-        let pair = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, 2) };
-        lang_cp = format!("{:04X}{:04X}", pair[0], pair[1]);
+        if let Some(raw) = bounded_bytes(trans_ptr, trans_len as usize) {
+            let pair = read_unaligned_u16s(raw, 2);
+            if pair.len() == 2 {
+                lang_cp = format!("{:04X}{:04X}", pair[0], pair[1]);
+            }
+        }
     }
 
     for field in ["FileDescription", "ProductName"] {
@@ -970,14 +1430,13 @@ fn pe_display_name(path: &Path) -> Option<String> {
             let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut len = 0u32;
             if unsafe { VerQueryValueW(data.as_ptr() as *const _, query.as_ptr(), &mut ptr, &mut len) } != 0
-                && !ptr.is_null()
                 && len > 1
             {
-                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
-                let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                let text = String::from_utf16_lossy(&slice[..nul]).trim().to_string();
-                if text.len() >= 2 && !text.eq_ignore_ascii_case("application") {
-                    return Some(text);
+                let req_bytes = (len as usize).saturating_mul(2);
+                if let Some(raw) = bounded_bytes(ptr, req_bytes) {
+                    if let Some(text) = decode_pe_string_bytes(raw, len as usize) {
+                        return Some(text);
+                    }
                 }
             }
         }
@@ -985,26 +1444,66 @@ fn pe_display_name(path: &Path) -> Option<String> {
     None
 }
 
-/// Extracts the native 32×32 icon of `exe_path` into `<icon_cache>/<hash>.png` and returns its path.
 #[cfg(windows)]
-fn ensure_icon_png(exe_path: &str, icon_cache: &Path) -> Option<String> {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in exe_path.to_ascii_lowercase().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+struct StaComGuard {
+    initialized: bool,
+}
+
+#[cfg(windows)]
+impl StaComGuard {
+    fn enter() -> Self {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+        }
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+        const S_OK: i32 = 0;
+        const S_FALSE: i32 = 1;
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self { initialized: hr == S_OK || hr == S_FALSE }
     }
-    let out_file = icon_cache.join(format!("{hash:016x}.png"));
+}
+
+#[cfg(windows)]
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoUninitialize();
+            }
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Extracts the native 32×32 icon of `exe_path` into `<icon_cache>/<cache_filename>` atomically via a unique temp file.
+#[cfg(windows)]
+fn ensure_icon_png(exe_path: &str, cache_filename: &str, icon_cache: &Path) -> Option<String> {
+    static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+    let out_file = icon_cache.join(cache_filename);
     if out_file.is_file() {
         return Some(out_file.display().to_string());
     }
     let (w, h, rgba) = extract_icon_rgba(exe_path)?;
     let png = encode_rgba_png(w, h, &rgba)?;
     let _ = std::fs::create_dir_all(icon_cache);
-    let tmp = out_file.with_extension("png.new");
-    if std::fs::write(&tmp, &png).is_ok() && std::fs::rename(&tmp, &out_file).is_ok() {
-        return Some(out_file.display().to_string());
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = icon_cache.join(format!("{cache_filename}.{}.{nonce}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &png).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
     }
-    None
+    match std::fs::rename(&tmp, &out_file) {
+        Ok(()) => Some(out_file.display().to_string()),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            out_file.is_file().then(|| out_file.display().to_string())
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1069,7 +1568,8 @@ fn extract_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
             biCompression: BI_RGB,
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let mut bgra = vec![0u8; byte_len];
         let lines = unsafe {
             GetDIBits(
                 hdc,
@@ -1081,16 +1581,63 @@ fn extract_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
                 DIB_RGB_COLORS,
             )
         };
-        unsafe { DeleteDC(hdc) };
-        if lines == 0 {
+        if lines != height as i32 {
+            unsafe { DeleteDC(hdc) };
             return None;
         }
-        // Convert BGRA → RGBA; if every alpha byte is 0 (legacy non-alpha icon), make non-black pixels opaque.
+        // Convert BGRA → RGBA; for legacy icons without an alpha channel, apply the Win32 AND mask (`hbmMask`) so
+        // pure-black foreground pixels remain opaque while masked background pixels become transparent.
         let any_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
-        for px in bgra.chunks_exact_mut(4) {
+        let mask_bgra = if !any_alpha && !icon_info.hbmMask.is_null() {
+            let mut mask_bmp: BITMAP = unsafe { std::mem::zeroed() };
+            let got_mask = unsafe {
+                GetObjectW(
+                    icon_info.hbmMask as *mut _,
+                    std::mem::size_of::<BITMAP>() as i32,
+                    &mut mask_bmp as *mut _ as *mut _,
+                )
+            };
+            if got_mask != 0 && mask_bmp.bmWidth == bmp.bmWidth && mask_bmp.bmHeight == bmp.bmHeight {
+                let mut mask_bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+                mask_bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: bmp.bmWidth,
+                    biHeight: -bmp.bmHeight,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                };
+                let mut buf = vec![0u8; byte_len];
+                let mask_lines = unsafe {
+                    GetDIBits(
+                        hdc,
+                        icon_info.hbmMask,
+                        0,
+                        height,
+                        buf.as_mut_ptr() as *mut _,
+                        &mut mask_bmi,
+                        DIB_RGB_COLORS,
+                    )
+                };
+                (mask_lines == height as i32).then_some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        unsafe { DeleteDC(hdc) };
+
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
             px.swap(0, 2); // B ↔ R
             if !any_alpha {
-                px[3] = if px[0] != 0 || px[1] != 0 || px[2] != 0 { 255 } else { 0 };
+                if let Some(ref mask) = mask_bgra {
+                    // In Win32 icon AND masks, 0 = opaque foreground, non-zero (0xFF) = transparent background.
+                    px[3] = if mask[i * 4] == 0 { 255 } else { 0 };
+                } else {
+                    px[3] = if px[0] != 0 || px[1] != 0 || px[2] != 0 { 255 } else { 0 };
+                }
             }
         }
         Some((width, height, bgra))
@@ -1142,7 +1689,7 @@ mod tests {
         };
         let lnk_entry = AppEntry {
             name: "Visual Studio Code".into(),
-            path: r"c:\users\me\appdata\local\programs\microsoft vs code\code.exe".into(),
+            path: r"c:\users\me\appdata\local\programs\microsoft vs code\\code.exe".into(),
             launch_path: r"C:\Users\Me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into(),
             aliases: vec!["Code".into()],
             source: "Start Menu".into(),
@@ -1154,16 +1701,129 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].name, "Visual Studio Code");
         assert!(merged[0].launch_path.ends_with(".lnk"));
+        // Aliases must not contain duplicates of "Code".
+        assert_eq!(merged[0].aliases.iter().filter(|a| a.eq_ignore_ascii_case("code")).count(), 1);
         assert!(score_app(&merged[0], "code").unwrap() > 0.85);
         assert!(score_app(&merged[0], "vsc").unwrap() > 0.75);
         assert!(score_app(&merged[0], "visual studio").unwrap() > 0.90);
     }
 
     #[test]
+    fn score_app_guards_noise_tokens_and_supports_unicode_and_cross_field_tokens() {
+        let app = AppEntry {
+            name: "Visual Studio Code".into(),
+            path: r"C:\Apps\Code.exe".into(),
+            launch_path: r"C:\Apps\Code.exe".into(),
+            aliases: vec!["vscode".into(), "editor".into()],
+            source: "Start Menu".into(),
+            icon_path: None,
+            modified: 0,
+            size: 0,
+        };
+        // "a b" / "v s" must not match arbitrary apps via 1-char substring or prefix.
+        assert_eq!(score_app(&app, "a b"), None);
+        assert_eq!(score_app(&app, "v s"), None);
+        assert_eq!(score_app(&app, "is"), None);
+        // Cross-field multi-token match across `name` + `aliases`.
+        assert!(score_app(&app, "visual editor").is_some());
+
+        // Non-ASCII app name & query.
+        let unicode_app = AppEntry {
+            name: "Über Editor".into(),
+            path: r"C:\Apps\uber.exe".into(),
+            launch_path: r"C:\Apps\uber.exe".into(),
+            aliases: vec![],
+            source: "Start Menu".into(),
+            icon_path: None,
+            modified: 0,
+            size: 0,
+        };
+        assert!(score_app(&unicode_app, "über").unwrap() >= 0.90);
+    }
+
+    #[test]
     fn cleans_registry_icon_paths() {
         assert_eq!(clean_reg_exe_path(r#""C:\Program Files\App\app.exe",0"#), r"C:\Program Files\App\app.exe");
+        assert_eq!(clean_reg_exe_path(r#""C:\Program Files\App\app.exe,0""#), r"C:\Program Files\App\app.exe");
+        assert_eq!(clean_reg_exe_path(r#""C:\Program Files\App\app.exe,-101""#), r"C:\Program Files\App\app.exe");
+        assert_eq!(clean_reg_exe_path(r#""C:\Program Files\App\app.exe" /silent --arg"#), r"C:\Program Files\App\app.exe");
         assert_eq!(clean_reg_exe_path(r"C:\Tools\foo.exe,-101"), r"C:\Tools\foo.exe");
+        assert_eq!(clean_reg_exe_path(r"C:\Tools\foo.exe /arg"), r"C:\Tools\foo.exe");
         assert_eq!(clean_reg_exe_path(r#""C:\Tools\foo.exe""#), r"C:\Tools\foo.exe");
+        assert_eq!(clean_reg_exe_path(r"C:\Program Files\My,App\foo.exe"), r"C:\Program Files\My,App\foo.exe");
+    }
+
+    #[test]
+    fn decodes_pe_strings_from_unaligned_bytes() {
+        let mut raw = vec![0xAAu8]; // force odd alignment at offset 1
+        for unit in "OBS Studio\0".encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        let unaligned = &raw[1..];
+        assert_eq!((unaligned.as_ptr() as usize) % 2, 1);
+        assert_eq!(decode_pe_string_bytes(unaligned, 64), Some("OBS Studio".into()));
+        assert_eq!(read_unaligned_u16s(&[0x09, 0x04, 0xB0, 0x04], 2), vec![0x0409, 0x04B0]);
+    }
+
+    #[test]
+    fn lnk_parser_guards_zero_offsets_and_classifies_targets() {
+        // Construct a minimal MS-SHLLINK with LinkInfo where base_off = 0x1C and suffix_off = 0 (must NOT read header!).
+        let mut lnk = vec![0u8; 0x4C];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes()); // HasLinkInfo
+        let path_bytes = b"C:\\Apps\\Tool.exe\0";
+        let link_info_header_size = 0x1Cu32;
+        let link_info_size = link_info_header_size + path_bytes.len() as u32;
+        let mut info = vec![0u8; link_info_header_size as usize];
+        info[0..4].copy_from_slice(&link_info_size.to_le_bytes());
+        info[4..8].copy_from_slice(&link_info_header_size.to_le_bytes());
+        info[8..12].copy_from_slice(&0x01u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        info[0x10..0x14].copy_from_slice(&link_info_header_size.to_le_bytes()); // LocalBasePathOffset
+        info[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes()); // CommonPathSuffixOffset = 0 (must be ignored!)
+        info.extend_from_slice(path_bytes);
+        lnk.extend_from_slice(&info);
+        assert_eq!(parse_lnk_target_exe(&lnk), Some(r"C:\Apps\Tool.exe".into()));
+
+        // Base offset 0 must be rejected (never reading LinkInfoSize header as path).
+        let mut bad_base = lnk.clone();
+        bad_base[0x4C + 0x10..0x4C + 0x14].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_lnk_target_exe(&bad_base), None);
+
+        // Non-exe local target classified as NonExe (not Virtual).
+        let mut pdf_lnk = vec![0u8; 0x4C];
+        pdf_lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        pdf_lnk[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes());
+        let pdf_bytes = b"C:\\Docs\\Manual.pdf\0";
+        let mut pdf_info = vec![0u8; 0x1C];
+        pdf_info[0..4].copy_from_slice(&(0x1Cu32 + pdf_bytes.len() as u32).to_le_bytes());
+        pdf_info[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        pdf_info[8..12].copy_from_slice(&0x01u32.to_le_bytes());
+        pdf_info[0x10..0x14].copy_from_slice(&0x1Cu32.to_le_bytes());
+        pdf_info.extend_from_slice(pdf_bytes);
+        pdf_lnk.extend_from_slice(&pdf_info);
+        assert_eq!(parse_lnk_target(&pdf_lnk), LnkTarget::NonExe(r"C:\Docs\Manual.pdf".into()));
+        assert_eq!(parse_lnk_target_exe(&pdf_lnk), None);
+
+        // UWP-style shortcut without LinkInfo classified as Virtual.
+        let mut uwp_lnk = vec![0u8; 0x4C];
+        uwp_lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&uwp_lnk), LnkTarget::Virtual);
+    }
+
+    #[test]
+    fn icon_cache_key_normalizes_slashes_and_invalidates_on_stat_change() {
+        assert_eq!(
+            icon_cache_filename("C:/Program Files/App/app.exe", 100, 2048),
+            icon_cache_filename(r"c:\program files\\app\app.exe", 100, 2048)
+        );
+        assert_ne!(
+            icon_cache_filename(r"C:\Apps\app.exe", 100, 2048),
+            icon_cache_filename(r"C:\Apps\app.exe", 101, 2048)
+        );
+        assert_ne!(
+            icon_cache_filename(r"C:\Apps\app.exe", 100, 2048),
+            icon_cache_filename(r"C:\Apps\app.exe", 100, 4096)
+        );
     }
 
     #[test]

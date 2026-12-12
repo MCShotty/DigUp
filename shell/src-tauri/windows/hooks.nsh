@@ -8,13 +8,15 @@
   ${EndIf}
 !macroend
 
-; "Delete the application data" also takes DigUp's model (865 MB) and its index: the app keeps them in
-; %LOCALAPPDATA%\DigUp, not in the data folders named after its identifier, which Tauri deletes. Never on an update.
+; "Delete the application data" also takes DigUp's model (865 MB), its index, and any Intel NPU runtime
+; (npu-worker): the app keeps them in %LOCALAPPDATA%\DigUp, not in the data folders named after its identifier,
+; which Tauri deletes. Never on an update.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
     RMDir /r "$LOCALAPPDATA\DigUp\Models"
     RMDir /r "$LOCALAPPDATA\DigUp\index"
+    RMDir /r "$LOCALAPPDATA\DigUp\npu-worker"
     RMDir "$LOCALAPPDATA\DigUp"
   ${EndIf}
 !macroend

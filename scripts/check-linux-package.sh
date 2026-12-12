@@ -6,7 +6,7 @@
 # preview starts WebKit's media player. The packages workflow runs it on each distribution on the AppImage, then on the
 # .deb once installed.
 #   MODELS=<folder> scripts/check-linux-package.sh [/usr/bin/digup-shell | <DigUp.AppImage>]
-# Needs xvfb-run (xvfb, xauth) and dbus-run-session (dbus).
+# Needs xvfb-run (xvfb, xauth), dbus-run-session (dbus), and jq (or python3).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app=$(realpath "${1:-/usr/bin/digup-shell}")
@@ -15,12 +15,34 @@ mkdir -p "$models"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+helper_ld_path=
+notices_file=
 if [[ $app == *.AppImage ]]; then
+  mkdir -p "$work/appimage"
+  (cd "$work/appimage" && env -u APPIMAGE_EXTRACT_AND_RUN "$app" --appimage-extract > /dev/null)
+  appdir=$work/appimage/squashfs-root
+  helper=$appdir/usr/lib/DigUp/helper/digup
+  [[ -x $helper ]] || { echo "missing helper in AppImage: $helper"; exit 1; }
+  notices_file=$appdir/usr/lib/DigUp/THIRD-PARTY-NOTICES.txt
+  grep -q "GNU LESSER GENERAL PUBLIC LICENSE" "$notices_file" || {
+    echo "no license notices in $notices_file"; exit 1;
+  }
+  # The AppImage carries libcurl.so.4 and libgomp.so.1 under usr/lib; check helper libraries against it.
+  helper_ld_path="$appdir/usr/lib:$appdir/usr/lib/$(uname -m)-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  missing=$(for file in "$(dirname "$helper")"/*; do
+    [[ -f $file && ! -L $file ]] && LD_LIBRARY_PATH="$helper_ld_path" ldd "$file" 2>&1 \
+      | grep "not found" | grep -v "libvulkan.so.1" | sed "s|^|$file: |"
+  done || true)
+  if [[ -n $missing ]]; then
+    echo "missing libraries in AppImage helper:"
+    echo "$missing"
+    exit 1
+  fi
   # A container has no FUSE to mount it: the AppImage unpacks itself instead.
   export APPIMAGE_EXTRACT_AND_RUN=1
-  helper=
 else
   helper=$(dirname "$app")/../lib/DigUp/helper/digup
+  [[ -x $helper ]] || { echo "missing helper: $helper"; exit 1; }
   missing=$(for file in "$app" "$(dirname "$helper")"/*; do
     # ffmpeg and ffprobe are static: ldd has nothing to say about them. The Vulkan backend is loaded only where
     # Vulkan is (the package recommends it).
@@ -32,10 +54,69 @@ else
     exit 1
   fi
   # The licenses of what the package carries: beside the app, and where Debian keeps a package's.
-  for notices in "$(dirname "$app")/../lib/DigUp/THIRD-PARTY-NOTICES.txt" "$(dirname "$app")/../share/doc/dig-up/copyright"; do
+  notices_file="$(dirname "$app")/../lib/DigUp/THIRD-PARTY-NOTICES.txt"
+  for notices in "$notices_file" "$(dirname "$app")/../share/doc/dig-up/copyright"; do
     grep -q "GNU LESSER GENERAL PUBLIC LICENSE" "$notices" || { echo "no license notices in $notices"; exit 1; }
   done
 fi
+
+npu_worker_dir="$(dirname "$helper")/npu-worker"
+[[ -f "$npu_worker_dir/digup_npu_worker.py" ]] || {
+  echo "missing Intel NPU worker script: $npu_worker_dir/digup_npu_worker.py"; exit 1;
+}
+if [[ -d "$npu_worker_dir/python" ]]; then
+  if find "$npu_worker_dir" -name 'pyvenv.cfg' | grep -q .; then
+    echo "bundled NPU worker contains non-relocatable pyvenv.cfg"
+    exit 1
+  fi
+  abs_links=$(find "$npu_worker_dir/python" -type l -lname '/*' || true)
+  if [[ -n $abs_links ]]; then
+    echo "bundled NPU worker contains non-relocatable absolute symlinks:"
+    echo "$abs_links"
+    exit 1
+  fi
+  "$npu_worker_dir/python/bin/python3" -I -c \
+    "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+  grep -q "OpenVINO" "$notices_file" || { echo "missing OpenVINO notice in $notices_file"; exit 1; }
+  grep -q "CPython" "$notices_file" || { echo "missing CPython notice in $notices_file"; exit 1; }
+fi
+
+run_helper() {
+  if [[ -n $helper_ld_path ]]; then
+    LD_LIBRARY_PATH="$helper_ld_path" "$helper" "$@"
+  else
+    "$helper" "$@"
+  fi
+}
+
+check_doctor_json() {
+  local json_file=$1
+  if command -v jq > /dev/null 2>&1; then
+    jq -e '
+      .event == "doctor"
+      and (.tools.ffmpeg | type == "string" and length > 0)
+      and (.tools.ffprobe | type == "string" and length > 0)
+      and (.npu.worker_dir | type == "string" and length > 0)
+    ' "$json_file" > /dev/null || { echo "invalid doctor JSON:"; cat "$json_file"; exit 1; }
+    echo "doctor ok: $(jq -r '"ffmpeg=\(.tools.ffmpeg) ffprobe=\(.tools.ffprobe) npu_worker=\(.npu.worker_dir)"' "$json_file")"
+  elif command -v python3 > /dev/null 2>&1; then
+    python3 - "$json_file" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+assert data.get("event") == "doctor", f"unexpected doctor event: {data.get('event')!r}"
+tools = data.get("tools") or {}
+for name in ("ffmpeg", "ffprobe"):
+    assert isinstance(tools.get(name), str) and tools[name], f"doctor report missing tools.{name}"
+npu = data.get("npu") or {}
+assert isinstance(npu.get("worker_dir"), str) and npu["worker_dir"], "doctor report missing npu.worker_dir"
+print(f"doctor ok: ffmpeg={tools['ffmpeg']} ffprobe={tools['ffprobe']} npu_worker={npu['worker_dir']}")
+PY
+  else
+    echo "error: install jq or python3 to validate digup doctor --json" >&2
+    exit 1
+  fi
+}
 
 mkdir -p "$work/files"
 cp Tests/LlamaRuntimeTests/Reference/photo.jpg Tests/LlamaRuntimeTests/Reference/screen.png \
@@ -73,11 +154,11 @@ if [[ $report != *'"recipe.txt"'* ]]; then
   echo "the panel didn't find recipe.txt"
   exit 1
 fi
-if [[ -n $helper ]]; then
-  "$helper" status --index "$work/index" | tee "$work/status.txt"
-  # Every file has its vector: the pictures (with the logo), the recording and the note.
-  grep -Eq '^vectors: 5 in 5 segments' "$work/status.txt" || { echo "not every file has a vector"; exit 1; }
-fi
+run_helper status --index "$work/index" | tee "$work/status.txt"
+# Every file has its vector: the pictures (with the logo), the recording and the note.
+grep -Eq '^vectors: 5 in 5 segments' "$work/status.txt" || { echo "not every file has a vector"; exit 1; }
+run_helper doctor --json --index "$work/index" --models "$models" > "$work/doctor.json"
+check_doctor_json "$work/doctor.json"
 
 # The recording's preview starts WebKit's media player, on GStreamer (the AppImage's own, the system's for the .deb):
 # without the plugins it asks for, WebKit's page dies and the panel stops answering. (The preview itself doesn't load:

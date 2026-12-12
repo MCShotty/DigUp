@@ -6,6 +6,12 @@ import Testing
 @testable import DigUpKit
 #if os(Windows)
 import WinSDK
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 @Suite struct IndexStoreTests {
@@ -107,7 +113,7 @@ import WinSDK
 
     @Test func missingModelFilesInDownloadOrder() throws {
         #expect(ModelFiles.missing(in: folder) == [ModelFiles.text, ModelFiles.media])
-        FileManager.default.createFile(atPath: folder.appendingPathComponent(ModelFiles.text.name).path, contents: nil)
+        _ = FileManager.default.createFile(atPath: folder.appendingPathComponent(ModelFiles.text.name).path, contents: nil)
         #expect(ModelFiles.missing(in: folder) == [ModelFiles.media])
         #expect(ModelFiles.totalBytes == 864_676_480)
     }
@@ -120,7 +126,7 @@ import WinSDK
         try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
         let blob = blobs.appendingPathComponent("2188ac1d")
-        FileManager.default.createFile(atPath: blob.path, contents: nil)
+        _ = FileManager.default.createFile(atPath: blob.path, contents: nil)
         try FileHandle(forWritingTo: blob).truncate(atOffset: UInt64(ModelFiles.text.bytes))
         try FileManager.default.createSymbolicLink(at: snapshot.appendingPathComponent(ModelFiles.text.name),
                                                    withDestinationURL: blob)
@@ -173,6 +179,172 @@ import WinSDK
         store.scope = chosen.map(\.path)
         #expect(try store.pendingCount() == 2)
         #expect(try store.prune(keepingUnder: chosen.map(\.path)) == 0)
+    }
+
+    @Test func markStoppedPreservesPartialInfoAndNeverDowngradesDone() throws {
+        let store = try IndexStore(directory: folder.appendingPathComponent("mark-\(UUID().uuidString)"))
+        let book = try store.insert(Candidate(path: "/a/book.pdf", kind: .pdf, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.finish(book, state: "partial", info: ["pages": "400", "scanned_pages": "12", "read_to": "30", "read_end": "400"])
+        let finished = try store.insert(Candidate(path: "/a/done.pdf", kind: .pdf, size: 1, mtime: 1, inode: 2, device: 1))
+        try store.finish(finished, state: "done", info: ["pages": "10"])
+
+        #expect(try store.markStopped("/a/book.pdf", why: "ran out of memory"))
+        let bookInfo = try store.info(of: book)
+        #expect(bookInfo["pages"] == "400" && bookInfo["scanned_pages"] == "12")
+        #expect(bookInfo["read_to"] == nil && bookInfo["read_end"] == nil)
+
+        // Already-done files must never be downgraded to failed.
+        #expect(try store.markStopped("/a/done.pdf", why: "ran out of memory"))
+        let doneRecord = try store.files(under: ["/a"]).first { $0.id == finished }
+        #expect(doneRecord?.state == "done")
+    }
+
+    @Test func failedFilesRespectsScopeAndCountsMatchCoveringIndex() throws {
+        let store = try IndexStore(directory: folder.appendingPathComponent("scope-\(UUID().uuidString)"))
+        let a = try store.insert(Candidate(path: "/a/bad.pdf", kind: .pdf, size: 1, mtime: 1, inode: 1, device: 1))
+        let b = try store.insert(Candidate(path: "/b/bad.pdf", kind: .pdf, size: 1, mtime: 1, inode: 2, device: 1))
+        let c = try store.insert(Candidate(path: "/a/good.txt", kind: .doc, size: 1, mtime: 1, inode: 3, device: 1))
+        try store.finish(a, state: "failed", detail: "corrupt")
+        try store.finish(b, state: "failed", detail: "corrupt")
+        try store.addSegment(file: c, kind: .chunk, modality: .text, loc: 1, text: "hello", vector: FakeEmbedder.vector(for: "hi"))
+        try store.addSegment(file: c, kind: .chunk, modality: .text, loc: 2, text: "12345", vector: nil)
+        try store.addSegment(file: c, kind: .chunk, modality: .text, loc: 3, text: "badvec", vector: [])   // empty → nil
+
+        let allCounts = try store.counts()
+        #expect(allCounts.segments == 3 && allCounts.vectors == 1)
+
+        store.scope = ["/a"]
+        #expect(try store.failedFiles().map(\.path) == ["/a/bad.pdf"])
+        let scopedCounts = try store.counts()
+        #expect(scopedCounts.segments == 3 && scopedCounts.vectors == 1)
+        store.scope = ["/b"]
+        let bCounts = try store.counts()
+        #expect(bCounts.segments == 0 && bCounts.vectors == 0)
+    }
+
+    @Test func databasePreservesEmbeddedNulAndZeroByteBlob() throws {
+        let db = try Database(path: folder.appendingPathComponent("nul-\(UUID().uuidString).sqlite").path)
+        try db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT, b BLOB)")
+        let withNul = "before\u{0}after"
+        try db.run("INSERT INTO t(s, b) VALUES(?, ?)", [.text(withNul), .blob(Data())])
+        var gotText: String?
+        var gotBlob: Data?
+        var blobWasNull = true
+        try db.query("SELECT s, b FROM t") { row in
+            gotText = row.text(0)
+            blobWasNull = row.isNull(1)
+            gotBlob = row.blob(1)
+        }
+        #expect(gotText == withNul)
+        #expect(!blobWasNull)
+        #expect(gotBlob == Data())
+    }
+
+    @Test func folderTextRespectsHomeBoundary() {
+        #expect(IndexStore.folderText("/Users/me/Downloads/Invoices/a.pdf", home: "/Users/me") == "Downloads Invoices")
+        #expect(IndexStore.folderText("/Users/me/a.pdf", home: "/Users/me") == "")
+        #expect(IndexStore.folderText("/Users/me2/docs/a.pdf", home: "/Users/me") == "Users me2 docs")
+    }
+
+    @Test func migrateLongFilesHandlesMissingPagesAndCharsWithoutJsonNull() throws {
+        let dir = folder.appendingPathComponent("mig4-\(UUID().uuidString)")
+        var store: IndexStore? = try IndexStore(directory: dir)
+        let pdf = try store!.insert(Candidate(path: "/m/book.pdf", kind: .pdf, size: 1, mtime: 1, inode: 1, device: 1))
+        let doc = try store!.insert(Candidate(path: "/m/doc.txt", kind: .doc, size: 1, mtime: 1, inode: 2, device: 1))
+        try store!.db.execute("""
+            UPDATE files SET state = 'partial', info = '{"scanned_pages":"2"}' WHERE id = \(pdf);
+            UPDATE files SET state = 'done', info = '{"chunks":"40"}' WHERE id = \(doc);
+            PRAGMA user_version = 4;
+            """)
+        store = nil
+        let migrated = try IndexStore(directory: dir)
+        let pdfInfo = try migrated.info(of: pdf)
+        let docInfo = try migrated.info(of: doc)
+        #expect(pdfInfo["scanned_pages"] == "2" && pdfInfo["read_end"] != nil)
+        #expect(docInfo["chunks"] == "40" && docInfo["read_end"] == "41")
+    }
+
+    @Test func syncZeroInodeNeverMatchesUnrelatedMoveAndKindChangeReindexes() throws {
+        let base = URL(fileURLWithPath: FolderSelection.realPath(folder.path))
+            .appendingPathComponent("inode-\(UUID().uuidString)")
+        let shots = base.appendingPathComponent("Screenshots")
+        try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
+        let store = try IndexStore(directory: base.appendingPathComponent("index"))
+        let indexer = try Indexer(store: store, options: IndexOptions(),
+                                  makeEmbedder: { throw WorkerError.notFound("no model needed") })
+        // Pre-insert a deleted row with inode == 0, matching size and mtime of a brand new file.
+        let file = base.appendingPathComponent("new.txt")
+        try Data("hello".utf8).write(to: file)
+        let info = try #require(FileSystem.info(of: file.path))
+        try store.insert(Candidate(path: base.appendingPathComponent("old.txt").path, kind: .doc, size: info.size,
+                                   mtime: info.mtime, inode: 0, device: 0))
+        let summary = try indexer.sync([base])
+        #expect(summary.moved == 0 && summary.added == 1 && summary.removed == 1)
+
+        // Moving an image into Screenshots/ changes kind (.image → .screenshot) so it must NOT move-preserve stale kind.
+        let photo = base.appendingPathComponent("pic.png")
+        try Data("pngdata".utf8).write(to: photo)
+        #expect(try indexer.sync([base]).added == 1)
+        let moved = shots.appendingPathComponent("pic.png")
+        try FileManager.default.moveItem(at: photo, to: moved)
+        let moveSync = try indexer.sync([base])
+        #expect(moveSync.moved == 0 && moveSync.added == 1 && moveSync.removed == 1)
+        #expect(try store.files(under: [shots.path]).first?.kind == .screenshot)
+    }
+
+    #if !os(Windows)
+    @Test func syncProtectsVanishedSymlinkedRootAndUnreadableSubfolder() throws {
+        let base = URL(fileURLWithPath: FolderSelection.realPath(folder.path))
+            .appendingPathComponent("protect-\(UUID().uuidString)")
+        let target = base.appendingPathComponent("target")
+        let link = base.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("important".utf8).write(to: target.appendingPathComponent("doc.txt"))
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let store = try IndexStore(directory: base.appendingPathComponent("index"))
+        let indexer = try Indexer(store: store, options: IndexOptions(),
+                                  makeEmbedder: { throw WorkerError.notFound("no model needed") })
+        #expect(try indexer.sync([link]).added == 1)
+        // Eject symlink target: link now dangles, rows under it must be kept (stored under real path on macOS, link path on Linux).
+        try FileManager.default.moveItem(at: target, to: base.appendingPathComponent("ejected"))
+        #expect(try indexer.sync([link]).removed == 0)
+        #expect(try store.files(under: [link.path, target.path]).count == 1)
+
+        // Unreadable subfolder (skip chmod test if running as root, since root bypasses 000 permissions).
+        if geteuid() != 0 {
+            let root = base.appendingPathComponent("root")
+            let secret = root.appendingPathComponent("secret")
+            let pub = root.appendingPathComponent("public")
+            try FileManager.default.createDirectory(at: secret, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: pub, withIntermediateDirectories: true)
+            try Data("keep".utf8).write(to: secret.appendingPathComponent("keep.txt"))
+            try Data("delete".utf8).write(to: pub.appendingPathComponent("gone.txt"))
+            #expect(try indexer.sync([root]).added == 2)
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: secret.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: secret.path) }
+            try FileManager.default.removeItem(at: pub.appendingPathComponent("gone.txt"))
+
+            let resync = try indexer.sync([root])
+            #expect(resync.removed == 1)   // public/gone.txt removed, secret/keep.txt protected!
+            #expect(try store.files(under: [root.path]).map { ($0.path as NSString).lastPathComponent } == ["keep.txt"])
+        }
+    }
+    #endif
+
+    @Test func previewImagesSanitizesBadLocCreatesFolderAndCleansUpOnFailure() throws {
+        let outDir = folder.appendingPathComponent("previews-\(UUID().uuidString)/nested")
+        let missing = folder.appendingPathComponent("does-not-exist.pdf").path
+        for badLoc: Double? in [.nan, .infinity, -.infinity, -5, 1e20, nil] {
+            #expect(throws: (any Error).self) {
+                _ = try PreviewImages.make(.pdf, of: missing, at: badLoc, pixels: 0, in: outDir)
+            }
+        }
+        // Output folder was created and no empty/partial .jpg files were left behind.
+        #expect(FileManager.default.fileExists(atPath: outDir.path))
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: outDir.path)) ?? []
+        #expect(leftovers.isEmpty)
     }
 }
 

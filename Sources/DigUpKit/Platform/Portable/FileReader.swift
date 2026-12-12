@@ -19,8 +19,13 @@ final class FileReader {
     func read(at offset: UInt64, into buffer: UnsafeMutableRawPointer, count: Int) -> Int {
         guard count > 0, (try? handle.seek(toOffset: offset)) != nil,
               let data = try? handle.read(upToCount: count) else { return 0 }
-        data.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: data.count)
-        return data.count
+        let copied = min(data.count, count)
+        if copied > 0 {
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { buffer.copyMemory(from: base, byteCount: copied) }
+            }
+        }
+        return copied
     }
 
     /// Itself as a C callback's context (it must outlive the C library's use of it).

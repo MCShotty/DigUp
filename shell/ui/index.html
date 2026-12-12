@@ -11,7 +11,9 @@
       <svg class="glass" viewBox="0 0 24 24" aria-hidden="true">
         <circle cx="10" cy="10" r="6.5"/><path d="M15 15 L20.5 20.5"/>
       </svg>
-      <input id="query" type="text" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search"
+      <input id="query" type="text" autocomplete="off" autocorrect="off" spellcheck="false"
+             role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="list"
+             aria-label="Search"
              placeholder="Describe it: “payment error screenshot”, “zebra in a video”…">
       <span id="activity" class="activity" hidden></span>
     </header>
@@ -20,8 +22,8 @@
       <div id="preview" class="preview" aria-live="polite"></div>
     </section>
     <footer id="footer" class="footer" hidden>
-      <span id="summary" class="summary"></span>
-      <span id="keys" class="keys"></span>
+      <span id="summary" class="summary" role="status" aria-live="polite"></span>
+      <span id="keys" class="keys" aria-hidden="true"></span>
     </footer>
   </main>
   <script src="results.js"></script>

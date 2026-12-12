@@ -14,7 +14,34 @@ const isWindows = /Win/.test(navigator.platform);
 // A first launch that finds code in the home folder also asks about code search, after the folders (`code`).
 let PAGES = ["welcome", "folders", "shortcut", "ready"];
 const SHORT_LIST = 6;   // subfolders shown before "Show N more"
-const CHEVRON = '<svg viewBox="0 0 16 16"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+const NPU_STAGES = {
+  downloading_uv: {
+    step: 1,
+    short: "Downloading installer (1/4)",
+    label: "Downloading NPU runtime installer",
+    note: "Step 1 of 4 · Downloading the uv runtime tool once (verified by SHA-256).",
+  },
+  installing_python: {
+    step: 2,
+    short: "Installing Python (2/4)",
+    label: "Installing NPU Python runtime",
+    note: "Step 2 of 4 · Setting up an isolated Python 3.12 environment for your Intel NPU.",
+  },
+  installing_packages: {
+    step: 3,
+    short: "Installing OpenVINO (3/4)",
+    label: "Installing OpenVINO for Intel NPU",
+    note: "Step 3 of 4 · Installing OpenVINO and tokenizer packages. This may take a couple of minutes.",
+  },
+  probing: {
+    step: 4,
+    short: "Checking NPU hardware (4/4)",
+    label: "Checking Intel NPU hardware",
+    note: "Step 4 of 4 · Verifying OpenVINO access to your Intel NPU.",
+  },
+};
 
 const $ = (id) => document.getElementById(id);
 let page = 0;
@@ -23,6 +50,12 @@ let firstTime = true;
 // it would (Choose Folders… later opens on the folders page, and starts at once).
 let estimatesStarted = false;
 let codeEstimatesStarted = false;
+let codeEstimating = false;
+let saving = false;
+let retryingModel = false;
+let cancelShortcut = null;
+let gotLiveState = false;
+let gotLiveModel = false;
 let info = { offered: [], chosen: [], skipped: [], hotkey: "", model: { state: "checking" }, state: {}, auto: false };
 const codeMode = new URLSearchParams(location.search).has("code");
 
@@ -30,13 +63,35 @@ const codeMode = new URLSearchParams(location.search).has("code");
 // The helper reports folders with forward slashes; on Windows the shell gives them with backslashes, and case doesn't
 // matter. Folders are kept as the helper spells them and handed back as the system does.
 
-function canon(path) { return (path || "").replaceAll("\\", "/").replace(/(.)\/+$/, "$1"); }
+function canon(path) {
+  const s = (path || "").replaceAll("\\", "/");
+  if (/^[A-Za-z]:\/+$/.test(s)) return s.slice(0, 2) + "/";
+  if (/^\/+$/.test(s)) return "/";
+  return s.replace(/\/+$/, "");
+}
 function key(path) { return isWindows ? canon(path).toLowerCase() : canon(path); }
 function same(a, b) { return key(a) === key(b); }
-function inside(path, folder) { return key(path).startsWith(key(folder) + "/"); }
-function parentOf(path) { const c = canon(path); return c.slice(0, c.lastIndexOf("/")) || c; }
+function inside(path, folder) {
+  const p = key(path), f = key(folder);
+  if (!p || !f || p === f) return false;
+  return f.endsWith("/") ? p.startsWith(f) : p.startsWith(f + "/");
+}
+function parentOf(path) {
+  const c = canon(path);
+  if (c === "/" || /^[A-Za-z]:\/$/.test(c)) return c;
+  const idx = c.lastIndexOf("/");
+  if (idx < 0) return c;
+  if (idx === 0) return "/";
+  const head = c.slice(0, idx);
+  return /^[A-Za-z]:$/.test(head) ? head + "/" : head;
+}
 function native(path) { return isWindows ? canon(path).replaceAll("/", "\\") : canon(path); }
-function nameOf(path) { return canon(path).split("/").filter(Boolean).pop() || path; }
+function nameOf(path) {
+  const c = canon(path);
+  if (c === "/") return "/";
+  if (/^[A-Za-z]:\/$/.test(c)) return isWindows ? c.replace("/", "\\") : c;
+  return c.split("/").filter(Boolean).pop() || path;
+}
 function unique(paths) { return paths.filter((path, index) => paths.findIndex((other) => same(other, path)) === index); }
 // Folders the crawl never enters from above (the engine's Rules.skippedFolderNames), with hidden and .noindex ones.
 const UNWALKED = new Set(["node_modules", "bower_components", "venv", "site-packages", "__pycache__", "DerivedData", "Pods", "Carthage"]);
@@ -44,8 +99,44 @@ const UNWALKED = new Set(["node_modules", "bower_components", "venv", "site-pack
 /// on their own those are read whole, so a choice of one inside a chosen folder stands (the engine's FolderSelection).
 function reaches(path, folder) {
   if (!inside(path, folder)) return false;
-  return !canon(path).slice(canon(folder).length + 1).split("/")
+  const base = canon(folder);
+  const start = base.endsWith("/") ? base.length : base.length + 1;
+  return !canon(path).slice(start).split("/")
     .some((part) => part.startsWith(".") || part.endsWith(".noindex") || UNWALKED.has(part));
+}
+
+// MARK: Errors & Focus helpers
+
+function showPageError(message) {
+  const el = $("page-error");
+  if (!el) return;
+  el.textContent = String(message || "");
+  el.hidden = !message;
+}
+
+function clearPageError() {
+  const el = $("page-error");
+  if (!el) return;
+  el.textContent = "";
+  el.hidden = true;
+}
+
+function captureFocusId(container) {
+  const active = document.activeElement;
+  if (active && container && container.contains(active) && active.dataset?.focusId) {
+    return active.dataset.focusId;
+  }
+  return null;
+}
+
+function restoreFocusId(container, focusId) {
+  if (!focusId || !container) return;
+  for (const el of container.querySelectorAll("[data-focus-id]")) {
+    if (el.dataset.focusId === focusId) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+  }
 }
 
 // MARK: The selection (the engine's FolderSelection): chosen folders, minus the folders skipped inside them
@@ -122,9 +213,11 @@ async function estimate(paths) {
       if (!estimates.has(key(path))) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
     }
   } catch {
-    for (const path of paths) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
+    for (const path of paths) {
+      if (!estimates.has(key(path))) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
+    }
   }
-  estimating -= 1;
+  estimating = Math.max(0, estimating - 1);
   renderFolders();
 }
 
@@ -171,36 +264,48 @@ function selectionPart() {
 
 function renderFolders() {
   const list = $("folder-list");
-  const scroll = list.closest("main").scrollTop;
+  const mainEl = list.closest("main");
+  const scroll = mainEl.scrollTop;
+  const focusId = captureFocusId(list);
   list.replaceChildren(...rows.map(folderBox));
-  if (codeMode && !rows.length) list.append(element("p", "note", "No folders with code turned up in your home folder. Add "
-                                                    + "the ones that hold your repositories."));
-  list.closest("main").scrollTop = scroll;
+  if (codeMode && !rows.length) {
+    list.append(element("p", "note", "No folders with code turned up in your home folder. Add "
+      + "the ones that hold your repositories."));
+  }
+  mainEl.scrollTop = scroll;
+  restoreFocusId(list, focusId);
   renderFooter();
 }
 
 function folderBox(row) {
-  const answer = estimates.get(key(row));
+  const rowKey = key(row);
+  const label = nameOf(row);
+  const answer = estimates.get(rowKey);
   const mark = selection.mark(row);
   const subfolders = answer?.subfolders || [];
-  const isOpen = open.has(key(row)) && subfolders.length > 0;
+  const isOpen = open.has(rowKey) && subfolders.length > 0;
   const box = element("div", "folder-box" + (mark === "off" ? " off" : ""));
   const header = element("div", "folder");
   const disclosure = element("button", "disclosure" + (isOpen ? " open" : ""));
+  disclosure.type = "button";
   disclosure.innerHTML = CHEVRON;
   disclosure.disabled = !subfolders.length;
+  disclosure.setAttribute("aria-expanded", String(isOpen));
+  disclosure.setAttribute("aria-label", isOpen ? `Hide subfolders of ${label}` : `Show subfolders of ${label}`);
   disclosure.title = isOpen ? "Hide its subfolders" : "Choose among its subfolders";
+  disclosure.dataset.focusId = `open:${rowKey}`;
   disclosure.onclick = (event) => {
     event.stopPropagation();
-    if (open.has(key(row))) open.delete(key(row)); else open.add(key(row));
+    if (open.has(rowKey)) open.delete(rowKey); else open.add(rowKey);
     renderFolders();
   };
   const check = checkbox(mark, () => {
+    clearPageError();
     selection.setFolder(row, mark !== "on");
     renderFolders();
-  });
+  }, `Include ${label}`, `check:${rowKey}`);
   const text = element("div", "text");
-  text.append(element("div", "name", nameOf(row)));
+  text.append(element("div", "name", label));
   // Unchecked, a folder shows all it holds (what checking it would take); else what's searched of it.
   const part = mark === "off" ? wholePart(answer) : partOf(row);
   if (answer?.failed) text.append(element("div", "counts", "Couldn't look inside it; it can still be searched."));
@@ -209,20 +314,23 @@ function folderBox(row) {
   else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : codeMode ? "No code here" : "Nothing DigUp searches in it") : native(row)));
   header.append(disclosure, check, text);
   if (answer && !answer.failed && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
-  else if (!answer) header.append(element("div", "time", "…"));
+  else if (!answer) header.append(element("div", "time quiet", "Checking…"));
   header.onclick = (event) => {
     if (event.target.closest("button, input")) return;
+    clearPageError();
     selection.setFolder(row, mark !== "on");
     renderFolders();
   };
   box.append(header);
   if (isOpen) {
     const list = element("div", "subfolders");
-    const all = showAll.has(key(row));
+    const all = showAll.has(rowKey);
     for (const subfolder of all ? subfolders : subfolders.slice(0, SHORT_LIST)) list.append(subfolderRow(subfolder));
     if (!all && subfolders.length > SHORT_LIST) {
       const more = element("button", "more", `Show ${subfolders.length - SHORT_LIST} more`);
-      more.onclick = () => { showAll.add(key(row)); renderFolders(); };
+      more.type = "button";
+      more.dataset.focusId = `more:${rowKey}`;
+      more.onclick = () => { showAll.add(rowKey); renderFolders(); };
       list.append(more);
     }
     box.append(list);
@@ -237,24 +345,32 @@ function wholePart(answer) {
 
 function subfolderRow(subfolder) {
   const on = selection.isSearched(subfolder.folder);
+  const label = nameOf(subfolder.folder);
+  const subKey = key(subfolder.folder);
   const item = element("div", "subfolder" + (on ? "" : " off"));
   const toggle = () => {
+    clearPageError();
     selection.setSubfolder(subfolder.folder, !on);
     renderFolders();
   };
   const counts = countsText(subfolder.files || {}) + (codeMode && subfolder.bytes ? ` · ${roughBytes(subfolder.bytes)}` : "");
-  item.append(checkbox(on ? "on" : "off", toggle), element("span", "name", nameOf(subfolder.folder)),
-              element("span", "counts", counts));
+  item.append(
+    checkbox(on ? "on" : "off", toggle, `Include subfolder ${label}`, `sub:${subKey}`),
+    element("span", "name", label),
+    element("span", "counts", counts),
+  );
   if (calibrated) item.append(timeOf({ seconds: subfolder.seconds, later: subfolder.later_seconds }, !on, true));
   item.onclick = (event) => { if (!event.target.closest("input")) toggle(); };
   return item;
 }
 
-function checkbox(mark, action) {
+function checkbox(mark, action, ariaLabel, focusId) {
   const box = document.createElement("input");
   box.type = "checkbox";
   box.checked = mark === "on";
   box.indeterminate = mark === "mixed";
+  if (ariaLabel) box.setAttribute("aria-label", ariaLabel);
+  if (focusId) box.dataset.focusId = focusId;
   box.onclick = (event) => {
     event.preventDefault();   // the selection decides what it shows
     action();
@@ -293,7 +409,7 @@ function countsText(files) {
   ].filter(Boolean).join(" · ") || "Nothing DigUp searches in it";
 }
 
-/// "360 KB", "12 MB": an index's size, roughly.
+/// "360 KB", "12 MB", "2.1 GB": an index's or model's size, roughly.
 function roughBytes(count) {
   if (count < 1e6) return `${Math.max(1, Math.round(count / 1e3))} KB`;
   if (count < 1e9) return `${Math.round(count / 1e6)} MB`;
@@ -308,20 +424,32 @@ function roughDuration(seconds) {
 }
 
 $("add-folder").addEventListener("click", async () => {
-  const picked = (await invoke("pick_folders")).map(canon);
-  const added = [];
-  for (const path of picked) {
-    // A subfolder of a folder listed opens there, checked; any other folder is listed, checked.
-    const listed = rows.find((row) => inside(path, row) && same(parentOf(path), row));
-    if (listed) open.add(key(listed));
-    else if (!rows.some((row) => same(row, path))) {
-      addRow(path);
-      added.push(path);
+  const button = $("add-folder");
+  clearPageError();
+  button.disabled = true;
+  try {
+    const picked = (await invoke("pick_folders")).map(canon);
+    const added = [];
+    for (const path of picked) {
+      // A visible subfolder of a folder listed opens there, checked; otherwise list it as its own row so it's visible.
+      const listed = rows.find((row) => inside(path, row) && same(parentOf(path), row));
+      const listedSubs = listed ? (estimates.get(key(listed))?.subfolders || []) : [];
+      if (listed && listedSubs.some((sub) => same(sub.folder, path))) {
+        open.add(key(listed));
+        showAll.add(key(listed));
+      } else if (!rows.some((row) => same(row, path))) {
+        addRow(path);
+        added.push(path);
+      }
+      selection.setSubfolder(path, true);
     }
-    selection.setSubfolder(path, true);
+    renderFolders();
+    if (added.length) estimate(added);
+  } catch (error) {
+    showPageError(error);
+  } finally {
+    button.disabled = false;
   }
-  renderFolders();
-  estimate(added);
 });
 
 // MARK: The code step (a first launch that finds folders with code)
@@ -331,55 +459,95 @@ const codeEstimates = new Map();
 
 function renderCode() {
   const list = $("code-list");
-  list.replaceChildren(...info.codeOffered.map((folder) => {
+  const focusId = captureFocusId(list);
+  list.replaceChildren(...(info.codeOffered || []).map((folder) => {
+    const fKey = key(folder);
+    const label = nameOf(folder);
     const on = codeChosen.has(folder);
     const box = element("div", "folder-box" + (on ? "" : " off"));
     const row = element("div", "folder");
     const toggle = () => {
+      clearPageError();
       if (on) codeChosen.delete(folder); else codeChosen.add(folder);
       renderCode();
     };
     const text = element("div", "text");
-    text.append(element("div", "name", nameOf(folder)));
-    const answer = codeEstimates.get(key(folder));
-    text.append(element("div", "counts", answer ? (answer.files?.code ? `${answer.files.code.toLocaleString()} files of code`
-      : "No code here") : native(folder)));
-    row.append(checkbox(on ? "on" : "off", toggle), text);
-    if (answer?.files?.code) {
+    text.append(element("div", "name", label));
+    const answer = codeEstimates.get(fKey);
+    const codeCount = answer?.files?.code || 0;
+    let subtitle = native(folder);
+    if (answer?.failed) subtitle = "Couldn't estimate; can still be searched.";
+    else if (answer) subtitle = codeCount ? `${codeCount.toLocaleString()} ${codeCount === 1 ? "file" : "files"} of code` : "No code here";
+    text.append(element("div", "counts", subtitle));
+    row.append(checkbox(on ? "on" : "off", toggle, `Include code folder ${label}`, `code:${fKey}`), text);
+    if (answer && !answer.failed && codeCount) {
       const time = element("div", "time" + (on ? "" : " quiet"),
                            answer.seconds < 1 ? "under a second" : `about ${roughDuration(answer.seconds)}`);
       if (answer.bytes > 0) time.append(element("small", "", roughBytes(answer.bytes)));
       row.append(time);
     } else if (!answer) {
-      row.append(element("div", "time", "…"));
+      row.append(element("div", "time quiet", "Checking…"));
     }
     row.onclick = (event) => { if (!event.target.closest("input")) toggle(); };
     box.append(row);
     return box;
   }));
+  restoreFocusId(list, focusId);
   renderFooter();
 }
 
 async function estimateCode() {
+  const offered = info.codeOffered || [];
+  if (!offered.length) return;
+  codeEstimating = true;
+  renderFooter();
   try {
-    const answers = await invoke("estimate", { folders: info.codeOffered.map(native), code: true });
+    const answers = await invoke("estimate", { folders: offered.map(native), code: true });
     for (const answer of answers) codeEstimates.set(key(answer.folder), answer);
+    for (const folder of offered) {
+      if (!codeEstimates.has(key(folder))) {
+        codeEstimates.set(key(folder), { folder, failed: true, files: {}, seconds: 0, bytes: 0 });
+      }
+    }
   } catch {
-    // The folders show without their times.
+    for (const folder of offered) {
+      if (!codeEstimates.has(key(folder))) {
+        codeEstimates.set(key(folder), { folder, failed: true, files: {}, seconds: 0, bytes: 0 });
+      }
+    }
+  } finally {
+    codeEstimating = false;
   }
   if (PAGES[page] === "code") renderCode();
+  else renderFooter();
 }
 
 // MARK: Pages
 
+function renderStepHeader() {
+  const header = $("setup-header");
+  if (!header) return;
+  if (!firstTime) {
+    header.hidden = true;
+    return;
+  }
+  header.hidden = false;
+  $("setup-step-label").textContent = `Step ${page + 1} of ${PAGES.length}`;
+  const dots = $("setup-step-dots");
+  dots.replaceChildren(...PAGES.map((_, index) => {
+    const cls = index < page ? "setup-step-dot done" : index === page ? "setup-step-dot current" : "setup-step-dot";
+    return element("span", cls);
+  }));
+}
+
 function render() {
+  if (PAGES[page] !== "shortcut") stopShortcutRecording();
+  clearPageError();
   PAGES.forEach((name, index) => { $(name).hidden = index !== page; });
+  renderStepHeader();
   $("back").hidden = firstTime ? page === 0 || page === PAGES.length - 1 : false;
   $("back").textContent = firstTime ? "Back" : "Cancel";
-  $("next").textContent = !firstTime ? "Save" : page === PAGES.length - 1 ? "Done"
-    : PAGES[page] === "folders" && selection.chosen.length ? "Start indexing" : "Continue";
-  $("next").disabled = page === 1 && !selection.folders().length;
-  $("model").hidden = codeMode || page === 0 || page === PAGES.length - 1;
+  $("model").hidden = codeMode || page === 0 || page === PAGES.length - 1 || !$("model").textContent;
   renderFooter();
   if (PAGES[page] === "ready") renderProgress();
   if (PAGES[page] === "code") renderCode();
@@ -394,44 +562,87 @@ function render() {
 }
 
 function renderFooter() {
-  $("next").disabled = page === 1 && !selection.folders().length;
+  const current = PAGES[page];
+  const hasFolders = selection.folders().length > 0;
+  $("next").disabled = saving || (current === "folders" && !hasFolders);
+  $("back").disabled = saving;
+  if (saving) {
+    $("next").textContent = current === "ready" ? "Finishing…" : "Saving…";
+  } else if (!firstTime) {
+    $("next").textContent = "Save";
+  } else if (page === PAGES.length - 1) {
+    $("next").textContent = "Done";
+  } else if (current === "folders" && hasFolders) {
+    $("next").textContent = "Start indexing";
+  } else {
+    $("next").textContent = "Continue";
+  }
+
   let summary = "";
-  if (PAGES[page] === "folders") {
-    if (!selection.folders().length) summary = "Choose at least one folder";
+  if (current === "folders") {
+    if (!hasFolders) summary = "Choose at least one folder";
     else if (estimating > 0 || rows.some((row) => selection.isSearched(row) && !estimates.has(key(row)))) summary = "Looking at your folders…";
     // Turning code search on: what reading the code takes, and its index.
     else if (codeMode && !info.chosen.length) {
       const total = selectionPart();
-      summary = calibrated ? `About ${roughDuration(total.seconds)} to read, an index of about ${roughBytes(total.bytes)}` : "";
+      if (calibrated && total.seconds > 0) {
+        summary = total.bytes > 0
+          ? `About ${roughDuration(total.seconds)} to read, an index of about ${roughBytes(total.bytes)}`
+          : `About ${roughDuration(total.seconds)} to read`;
+      }
     }
     // Later (Choose Folders…) the folders searched already aren't read again: no first pass to tell.
     else if (!firstTime) summary = "";
     else if (calibrated) summary = `First pass: about ${roughDuration(selectionPart().seconds)}`;
     else summary = "Times show once DigUp has timed this computer";
   }
-  if (PAGES[page] === "code") {
-    const chosen = [...codeChosen].map((folder) => codeEstimates.get(key(folder))).filter(Boolean);
-    const seconds = chosen.reduce((sum, answer) => sum + (answer.seconds || 0), 0);
-    const size = chosen.reduce((sum, answer) => sum + (answer.bytes || 0), 0);
-    summary = !codeChosen.size ? "Code search stays off for now"
-      : `Reading the code: about ${roughDuration(Math.max(1, seconds))}, an index of about ${roughBytes(size)}`;
+  if (current === "code") {
+    if (!codeChosen.size) {
+      summary = "Code search stays off for now";
+    } else {
+      const chosenAnswers = [...codeChosen].map((folder) => codeEstimates.get(key(folder)));
+      const waiting = codeEstimating || chosenAnswers.some((answer) => !answer);
+      if (waiting) {
+        summary = "Looking at your code folders…";
+      } else {
+        const valid = chosenAnswers.filter((answer) => answer && !answer.failed);
+        if (!valid.length) {
+          summary = `${codeChosen.size} ${codeChosen.size === 1 ? "folder" : "folders"} selected`;
+        } else {
+          const seconds = valid.reduce((sum, answer) => sum + (answer.seconds || 0), 0);
+          const size = valid.reduce((sum, answer) => sum + (answer.bytes || 0), 0);
+          summary = size > 0
+            ? `Reading the code: about ${roughDuration(Math.max(1, seconds))}, an index of about ${roughBytes(size)}`
+            : `Reading the code: about ${roughDuration(Math.max(1, seconds))}`;
+        }
+      }
+    }
   }
-  $("summary").textContent = summary;
+  const summaryEl = $("summary");
+  summaryEl.textContent = summary;
+  summaryEl.title = summary;
+  summaryEl.hidden = !summary;
 }
 
 $("next").addEventListener("click", async () => {
+  if (saving) return;
+  stopShortcutRecording();
+  clearPageError();
   const name = PAGES[page];
   if (name === "folders") {
-    $("next").disabled = true;
+    saving = true;
+    renderFooter();
     try {
       // Indexing starts now (once the model is in), while the rest of setup goes on.
       await invoke(codeMode ? "set_code_folders" : "apply_setup_folders",
                    { folders: selection.folders().map(native), skipped: selection.skips().map(native) });
     } catch (error) {
-      $("summary").textContent = String(error);
-      $("next").disabled = false;
+      saving = false;
+      renderFooter();
+      showPageError(error);
       return;
     }
+    saving = false;
     if (!firstTime) {
       invoke("close_window").catch(() => {});
       return;
@@ -440,23 +651,28 @@ $("next").addEventListener("click", async () => {
   if (name === "code") {
     const folders = [...codeChosen];
     if (folders.length) {
-      $("next").disabled = true;
+      saving = true;
+      renderFooter();
       try {
         await invoke("set_code_folders", { folders: folders.map(native), skipped: [] });
       } catch (error) {
-        $("summary").textContent = String(error);
-        $("next").disabled = false;
+        saving = false;
+        renderFooter();
+        showPageError(error);
         return;
       }
+      saving = false;
     }
   }
   if (name === "ready") {
-    $("next").disabled = true;
+    saving = true;
+    renderFooter();
     try {
       await invoke("finish_setup");
     } catch (error) {
-      $("progress-note").textContent = String(error);
-      $("next").disabled = false;
+      saving = false;
+      renderFooter();
+      showPageError(error);
     }
     return;
   }
@@ -465,6 +681,9 @@ $("next").addEventListener("click", async () => {
 });
 
 $("back").addEventListener("click", () => {
+  if (saving) return;
+  stopShortcutRecording();
+  clearPageError();
   if (!firstTime) {
     invoke("close_window").catch(() => {});
     return;
@@ -492,46 +711,112 @@ const progress = {
   rest: null,                // the rest of long files: {done, total, files}
 };
 
+function expectedModelSizeText() {
+  const expected = info.expectedModelBytes;
+  if (expected > 0) return roughBytes(expected);
+  return info.hasIntelNpu ? "2.1 GB" : "865 MB";
+}
+
+function renderWelcomeModelSize() {
+  const el = $("welcome-model-size");
+  if (!el) return;
+  const size = expectedModelSizeText();
+  el.textContent = info.hasIntelNpu ? `about ${size}, including Intel NPU support` : `about ${size}`;
+}
+
+function renderNpuStageTrack(stageKey) {
+  const track = $("npu-stage-track");
+  if (!track) return;
+  const stage = NPU_STAGES[stageKey];
+  if (!stage) {
+    track.hidden = true;
+    return;
+  }
+  track.hidden = false;
+  const segs = track.querySelectorAll(".npu-stage-seg");
+  segs.forEach((seg, idx) => {
+    const stepNum = idx + 1;
+    seg.className = "npu-stage-seg" + (stepNum < stage.step ? " done" : stepNum === stage.step ? " active" : "");
+  });
+}
+
 function renderProgress() {
   const { state, model } = progress;
   const what = $("progress-what"), left = $("progress-left"), bar = $("bar"), fill = $("bar-fill");
-  let fraction = null, busy = false, done = false, label = "", time = "", note = "";
+  const noteEl = $("progress-note"), actionsEl = $("progress-actions"), retryBtn = $("retry-model");
+  let fraction = null, busy = false, done = false, isError = false, label = "", time = "", note = "";
+  let showNpuTrack = false;
+  let showRetry = false;
+
   if (model.state === "npu_setup") {
-    label = "Setting up Intel NPU";
+    const stage = NPU_STAGES[model.stage];
+    label = stage ? stage.label : "Setting up Intel NPU";
+    time = stage ? `Step ${stage.step} of 4` : "";
     busy = true;
-    note = "Installing the Intel NPU runtime once, so DigUp can accelerate indexing on your NPU.";
+    showNpuTrack = Boolean(stage);
+    note = stage
+      ? stage.note
+      : "Installing the Intel NPU runtime once, so DigUp can accelerate indexing on your NPU.";
+  } else if (model.state === "checking") {
+    const verifying = Number(model.total) > 0;
+    label = verifying ? "Verifying the model download" : "Checking model files";
+    busy = true;
+    note = verifying
+      ? "Checking SHA-256 integrity of the downloaded model files…"
+      : "Checking whether the AI model is already installed on this computer…";
   } else if (model.state === "downloading") {
     label = "Downloading the model";
-    fraction = model.total ? model.bytes / model.total : 0;
+    fraction = model.total ? Math.max(0, Math.min(1, model.bytes / model.total)) : 0;
+    const pct = Math.max(0, Math.min(100, Math.floor(fraction * 100)));
     const rate = downloadRate();
-    time = `${Math.floor(fraction * 100)}%` + (rate > 0 && model.total ? ` · about ${roughDuration((model.total - model.bytes) / rate)} left` : "");
-    note = model.total
-      ? `${Math.round(model.total / 1e6).toLocaleString()} MB, once. DigUp starts reading your files when it's in; until then, search finds files by name.`
-      : "865 MB, once. DigUp starts reading your files when it's in; until then, search finds files by name.";
+    time = `${pct}%` + (rate > 0 && model.total && model.total > model.bytes
+      ? ` · about ${roughDuration((model.total - model.bytes) / rate)} left` : "");
+    const sizeText = model.total ? roughBytes(model.total) : expectedModelSizeText();
+    note = `${sizeText}, once. DigUp starts reading your files when it's in; until then, search finds files by name.`;
     if (model.problem) note = `${model.problem}; trying again.`;
   } else if (model.state === "waiting") {
     label = "Waiting for the network to download the model";
     busy = true;
+    note = "DigUp will resume automatically once your internet connection is back.";
   } else if (model.state === "failed") {
     label = "The model couldn't download";
-    note = model.message || "";
+    isError = true;
+    showRetry = true;
+    note = model.message || "The download stopped before finishing. Check your connection and try again.";
   } else if (state.measuring) {
     label = "Checking this computer's speed";
     busy = true;
-    note = "DigUp times its model on this computer once, to tell how long indexing takes here.";
+    note = "DigUp times its model on this computer once, to pick the fastest device and estimate indexing time.";
   } else if (state.activity === "indexing" && state.indexing) {
     const { done: count, total } = state.indexing;
     label = "Reading your files";
-    fraction = total ? count / total : 0;
+    fraction = total ? Math.max(0, Math.min(1, count / total)) : 0;
     const seconds = timeLeft();
     time = `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
     note = "You can search right away: results fill in as DigUp reads your files, newest first.";
-  } else if (state.activity === "finishing" && progress.rest) {
-    const { done: count, total, files } = progress.rest;
-    label = `Reading the rest of ${files.toLocaleString()} long ${files === 1 ? "file" : "files"}`;
-    fraction = total ? count / total : 0;
-    const later = selectionPart().later, pace = progress.pace || 1;
-    time = `${Math.floor(fraction * 100)}%` + (later > 0 ? ` · ${leftText(later * (1 - fraction) * pace)}` : "");
+  } else if (state.activity === "finishing") {
+    const rest = progress.rest || state.rest || state.finishing;
+    if (rest && rest.total > 0) {
+      const files = rest.files || state.unfinished || 0;
+      label = files > 0
+        ? `Reading the rest of ${files.toLocaleString()} long ${files === 1 ? "file" : "files"}`
+        : "Reading the rest of long files";
+      fraction = Math.max(0, Math.min(1, (rest.done || 0) / rest.total));
+      const pct = Math.max(0, Math.min(100, Math.floor(fraction * 100)));
+      const later = selectionPart().later, pace = progress.pace || 1;
+      time = `${pct}%` + (later > 0 ? ` · ${leftText(later * (1 - fraction) * pace)}` : "");
+    } else {
+      const files = state.unfinished || 0;
+      label = files > 0
+        ? `Reading the rest of ${files.toLocaleString()} long ${files === 1 ? "file" : "files"}`
+        : "Reading the rest of long files";
+      if (state.progress != null) {
+        fraction = Math.max(0, Math.min(1, state.progress));
+        time = `${Math.max(0, Math.min(100, Math.floor(fraction * 100)))}%`;
+      } else {
+        busy = true;
+      }
+    }
     note = "Everything is searchable; long PDFs and documents are being read past their first pages.";
   } else if (state.activity === "idle" || (state.activity === "starting" && state.searchable > 0 && !state.pending)) {
     label = state.searchable ? `${state.searchable.toLocaleString()} ${state.searchable === 1 ? "file" : "files"} indexed` : "Up to date";
@@ -539,23 +824,49 @@ function renderProgress() {
     note = "Search from the window, or press the shortcut in any app.";
   } else if (state.activity === "failed") {
     label = state.line || "Indexing stopped";
+    isError = true;
+    note = state.lastError || "Open Settings → Diagnostics to inspect what went wrong.";
   } else {
     label = "Looking at your folders";
     busy = true;
   }
+
   what.textContent = label;
   left.textContent = time;
-  bar.className = "bar" + (busy ? " busy" : "") + (done ? " done" : "");
-  fill.style.width = busy || done ? "" : `${Math.round(100 * Math.max(0, Math.min(1, fraction ?? 0)))}%`;
-  $("progress-note").textContent = note;
+  bar.hidden = showNpuTrack;
+  bar.className = "bar" + (busy ? " busy" : "") + (done ? " done" : "") + (isError ? " error" : "");
+  fill.style.width = busy || done || isError ? "" : `${Math.round(100 * Math.max(0, Math.min(1, fraction ?? 0)))}%`;
+  renderNpuStageTrack(showNpuTrack ? model.stage : null);
+  noteEl.textContent = note;
+  noteEl.classList.toggle("error", isError);
+  if (actionsEl) actionsEl.hidden = !showRetry;
+  if (retryBtn) {
+    retryBtn.disabled = retryingModel;
+    retryBtn.textContent = retryingModel ? "Retrying…" : "Retry Download";
+  }
 }
+
+$("retry-model")?.addEventListener("click", async () => {
+  if (retryingModel) return;
+  retryingModel = true;
+  clearPageError();
+  renderProgress();
+  try {
+    await invoke("retry_model_download");
+  } catch (error) {
+    showPageError(error);
+  } finally {
+    retryingModel = false;
+    renderProgress();
+  }
+});
 
 /// The download's bytes a second over the last few seconds.
 function downloadRate() {
   const samples = progress.samples;
   if (samples.length < 2) return 0;
   const [firstTime, firstBytes] = samples[0], [lastTime, lastBytes] = samples[samples.length - 1];
-  return lastTime > firstTime ? (lastBytes - firstBytes) / ((lastTime - firstTime) / 1000) : 0;
+  return lastTime > firstTime && lastBytes > firstBytes ? (lastBytes - firstBytes) / ((lastTime - firstTime) / 1000) : 0;
 }
 
 /// Seconds left in this pass: what's still to come of each kind, at its estimated cost, at the pace this computer
@@ -586,14 +897,57 @@ function leftText(seconds) {
   return seconds < 60 ? "less than a minute left" : `about ${roughDuration(seconds)} left`;
 }
 
+// The model for the footer, and the download's pace.
+function showModel(model) {
+  const next = model || { state: "checking" };
+  progress.model = next;
+  if (next.state === "downloading" && next.bytes != null) {
+    const prev = progress.samples[progress.samples.length - 1];
+    if (prev && next.bytes < prev[1]) progress.samples = [];
+    progress.samples.push([Date.now(), next.bytes]);
+    while (progress.samples.length > 2 && Date.now() - progress.samples[0][0] > 8000) progress.samples.shift();
+  } else {
+    progress.samples = [];
+  }
+  const npuStage = NPU_STAGES[next.stage];
+  const lines = {
+    checking: Number(next.total) > 0 ? "Verifying the model download…" : "Checking model files…",
+    npu_setup: npuStage ? `Intel NPU setup · ${npuStage.short}` : "Setting up Intel NPU…",
+    waiting: "Waiting for the network to download the model",
+    ready: "Model ready",
+    failed: `Model download stopped: ${next.message || "unknown error"}`,
+  };
+  let text = lines[next.state] || "";
+  if (next.state === "downloading") {
+    const pct = next.total ? Math.max(0, Math.min(100, Math.floor((100 * next.bytes) / next.total))) : 0;
+    text = next.total
+      ? `Downloading model · ${pct}% of ${roughBytes(next.total)}`
+      : "Downloading the model…";
+    if (next.problem) text += ` (${next.problem}, retrying)`;
+  }
+  const modelEl = $("model");
+  modelEl.textContent = text;
+  modelEl.title = text;
+  modelEl.classList.toggle("error", next.state === "failed");
+  modelEl.hidden = codeMode || page === 0 || page === PAGES.length - 1 || !text;
+  if (PAGES[page] === "ready") renderProgress();
+}
+
+// Attach listeners before setup_info resolves so early live events are never missed.
 tauri.event.listen("state", ({ payload }) => {
-  progress.state = payload;
+  gotLiveState = true;
+  progress.state = payload || {};
   if (PAGES[page] === "ready") renderProgress();
 });
 
+tauri.event.listen("model", ({ payload }) => {
+  gotLiveModel = true;
+  if (!codeMode) showModel(payload);
+});
+
 tauri.event.listen("helper", ({ payload }) => {
-  const { from, event } = payload;
-  if (from !== "index" || event.code) return;
+  const { from, event } = payload || {};
+  if (from !== "index" || !event || event.code) return;
   if (event.event === "sync" && event.new > 0) {
     progress.pass = { start: Date.now(), done: {}, doneFiles: 0 };
   } else if (event.event === "file") {
@@ -606,32 +960,6 @@ tauri.event.listen("helper", ({ payload }) => {
   }
 });
 
-// The model for the footer, and the download's pace.
-function showModel(model) {
-  progress.model = model;
-  if (model.state === "downloading" && model.bytes != null) {
-    progress.samples.push([Date.now(), model.bytes]);
-    while (progress.samples.length > 2 && Date.now() - progress.samples[0][0] > 8000) progress.samples.shift();
-  }
-  const megabytes = (bytes) => Math.round(bytes / 1e6).toLocaleString();
-  const lines = {
-    checking: "Checking the model…",
-    npu_setup: "Setting up Intel NPU…",
-    waiting: "Waiting for the network to download the model",
-    ready: "Model ready",
-    failed: `The model couldn't download: ${model.message || "unknown error"}`,
-  };
-  let text = lines[model.state] || "";
-  if (model.state === "downloading") {
-    text = model.total
-      ? `Downloading the model · ${Math.floor((100 * model.bytes) / model.total)}% of ${megabytes(model.total)} MB`
-      : "Downloading the model…";
-    if (model.problem) text += ` (${model.problem}, trying again)`;
-  }
-  $("model").textContent = text;
-  if (PAGES[page] === "ready") renderProgress();
-}
-
 // This computer was timed: the folders' times are its own now.
 tauri.event.listen("speed", () => {
   if (rows.length && estimatesStarted) estimate([...rows]);
@@ -640,8 +968,9 @@ tauri.event.listen("speed", () => {
 // MARK: The shortcut
 
 function showKeys(hotkey) {
-  const keys = isMac ? [...hotkey.replace(/[^⌃⌥⇧⌘]/g, "")].concat(hotkey.replace(/[⌃⌥⇧⌘]/g, "")) : hotkey.split("+");
-  $("keys").replaceChildren(...keys.filter(Boolean).map((key) => element("span", "key", key)));
+  const raw = hotkey || "";
+  const keys = isMac ? [...raw.replace(/[^⌃⌥⇧⌘]/g, "")].concat(raw.replace(/[⌃⌥⇧⌘]/g, "")) : raw.split("+");
+  $("keys").replaceChildren(...keys.filter(Boolean).map((k) => element("span", "key", k)));
   $("reveal-key").textContent = isMac ? "⌘↩" : "Ctrl+↩";
   $("reveal-text").textContent = isMac ? "shows it in Finder" : isWindows ? "shows it in Explorer" : "shows it in its folder";
 }
@@ -664,17 +993,34 @@ function showShortcut(shortcut) {
   $("change-shortcut").hidden = shortcut?.method !== "grab";
 }
 
+function stopShortcutRecording() {
+  if (cancelShortcut) {
+    const stop = cancelShortcut;
+    cancelShortcut = null;
+    stop();
+  }
+  if ($("recording") && !$("recording").hidden && $("change-shortcut").hidden) {
+    $("recording").textContent = "";
+    $("recording").hidden = true;
+    if (info.shortcut?.method === "grab") $("change-shortcut").hidden = false;
+  }
+}
+
 // Where DigUp grabs the shortcut itself (Windows, X11), it can be changed here (shortcut.js).
 $("change-shortcut").addEventListener("click", () => {
+  stopShortcutRecording();
   $("change-shortcut").hidden = true;
   $("recording").hidden = false;
-  recordShortcut((text) => { $("recording").textContent = text; }, (shown, problem) => {
+  cancelShortcut = recordShortcut((text) => { $("recording").textContent = text; }, (shown, problem) => {
+    cancelShortcut = null;
     if (shown) showKeys(shown);
     $("recording").textContent = problem || "";
     $("recording").hidden = !problem;
-    $("change-shortcut").hidden = false;
-  });
+    $("change-shortcut").hidden = info.shortcut?.method !== "grab";
+  }) || null;
 });
+
+window.addEventListener("beforeunload", stopShortcutRecording);
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -684,7 +1030,12 @@ function element(tag, className, text) {
 }
 
 async function start() {
-  info = await invoke(codeMode ? "code_setup_info" : "setup_info");
+  try {
+    info = await invoke(codeMode ? "code_setup_info" : "setup_info");
+  } catch (error) {
+    showPageError(`Couldn't load setup info: ${error}`);
+    return;
+  }
   firstTime = !info.setUp;
   if (firstTime && info.codeOffered?.length) PAGES = ["welcome", "folders", "code", "shortcut", "ready"];
   if (codeMode) {
@@ -693,15 +1044,17 @@ async function start() {
       + "repositories. DigUp reads what git keeps (not dependencies or build output) into an index of its own, so "
       + "code shows up only when you search for code.";
   }
-  progress.state = info.state || {};
+  if (!gotLiveState) progress.state = info.state || {};
+  renderWelcomeModelSize();
+
   // The usual folders, then any chosen before (a chosen subfolder of a folder listed shows inside it). On a first
   // launch they start checked, all but Downloads (much of what lands there is passing through).
-  for (const path of info.offered) addRow(path);
-  for (const path of info.chosen) if (!rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(path);
-  if (firstTime && !info.chosen.length) {
-    selection.chosen = info.offered.filter((path) => info.auto || !/[\\/]Downloads$/i.test(path)).map(canon);
+  for (const path of info.offered || []) addRow(path);
+  for (const path of info.chosen || []) if (!rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(path);
+  if (firstTime && !(info.chosen || []).length) {
+    selection.chosen = (info.offered || []).filter((path) => info.auto || !/[\\/]Downloads$/i.test(path)).map(canon);
   } else {
-    selection.chosen = info.chosen.map(canon);
+    selection.chosen = (info.chosen || []).map(canon);
     selection.skipped = (info.skipped || []).map(canon);
   }
   // A folder with some of its subfolders chosen or skipped starts open, so it shows which.
@@ -709,8 +1062,7 @@ async function start() {
     if ([...selection.chosen, ...selection.skipped].some((path) => same(parentOf(path), row))) open.add(key(row));
   }
   if (!codeMode) {
-    showModel(info.model);
-    tauri.event.listen("model", ({ payload }) => showModel(payload));
+    if (!gotLiveModel) showModel(info.model);
     showKeys(info.hotkey);
     showShortcut(info.shortcut);
   }

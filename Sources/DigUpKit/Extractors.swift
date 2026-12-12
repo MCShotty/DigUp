@@ -60,47 +60,266 @@ enum DocExtractor {
         }
     }
 
+    /// Maximum bytes read from a plain-text, Markdown, HTML or RTF file: well above `IndexOptions.maxChunks` (5,000
+    /// chunks ≈ 9 MB), preventing OOM on huge log/data dumps or crafted files.
+    static let maxTextBytes = 32 << 20
+
     static func readText(_ url: URL) throws -> String {
-        var encoding = String.Encoding.utf8
-        if let text = try? String(contentsOf: url, usedEncoding: &encoding) { return text }
-        return try String(contentsOf: url, encoding: .isoLatin1)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maxTextBytes) ?? Data()
+        if data.isEmpty { return "" }
+        if data.count >= 2 {
+            let b0 = data[data.startIndex], b1 = data[data.index(after: data.startIndex)]
+            if b0 == 0xFF, b1 == 0xFE {
+                let even = data.count & ~1
+                if let text = String(data: data.prefix(even), encoding: .utf16LittleEndian) {
+                    return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                }
+            } else if b0 == 0xFE, b1 == 0xFF {
+                let even = data.count & ~1
+                if let text = String(data: data.prefix(even), encoding: .utf16BigEndian) {
+                    return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                }
+            }
+        }
+        var utf8Slice = data[...]
+        if data.count == maxTextBytes {
+            // Avoid falling back to Latin-1 if the 32 MB cap landed mid-UTF-8 scalar.
+            var end = utf8Slice.endIndex
+            var dropped = 0
+            while end > utf8Slice.startIndex, dropped < 4 {
+                let prev = utf8Slice.index(before: end)
+                let byte = utf8Slice[prev]
+                if byte & 0x80 == 0 { break }
+                end = prev
+                dropped += 1
+                if byte & 0xC0 != 0x80 {
+                    let expected = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+                    if dropped == expected { end = utf8Slice.endIndex }
+                    break
+                }
+            }
+            utf8Slice = utf8Slice[..<end]
+        }
+        if let text = String(data: utf8Slice, encoding: .utf8) {
+            return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        }
+        return String(data: data, encoding: .isoLatin1) ?? ""
     }
 
-    /// Good enough for search: drops scripts, styles and comments, turns block ends into line breaks, strips the
-    /// remaining tags, and decodes common entities.
+    private static let htmlBlockTags: Set<String> = [
+        "br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article", "header", "footer",
+        "nav", "aside", "main", "blockquote", "pre", "hr", "dt", "dd", "ul", "ol", "table", "caption", "figcaption",
+        "figure", "address", "details", "summary", "option", "title",
+    ]
+    private static let htmlSpaceTags: Set<String> = ["td", "th", "input", "button", "img", "textarea", "select"]
+
+    /// Good enough for search: drops scripts, styles, head and comments, turns block tags into line breaks, strips
+    /// inline tags without splitting words, and decodes entities in a single linear pass.
     static func plainText(fromHTML html: String) -> String {
-        var text = html
-        for pattern in [#"(?is)<script\b.*?</script\s*>"#, #"(?is)<style\b.*?</style\s*>"#, #"(?s)<!--.*?-->"#,
-                        #"(?is)<head\b.*?</head\s*>"#] {
-            text = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        let bytes = Array(html.utf8)
+        let count = bytes.count
+        var raw = ""
+        raw.reserveCapacity(min(count, 1 << 20))
+        var i = 0
+        func lowerASCII(_ b: UInt8) -> UInt8 { (b >= 0x41 && b <= 0x5A) ? b + 32 : b }
+        func isASCIILetter(_ b: UInt8) -> Bool { (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) }
+        func isTagNameByte(_ b: UInt8) -> Bool {
+            isASCIILetter(b) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x3A
         }
-        text = text.replacingOccurrences(of: #"(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>"#,
-                                         with: "\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
-        let entities = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'",
-                        "&apos;": "'", "&mdash;": "—", "&ndash;": "–", "&hellip;": "…"]
-        for (entity, character) in entities { text = text.replacingOccurrences(of: entity, with: character) }
-        text = decodeNumericEntities(text)
-        return text.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s*\n\s*"#, with: "\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        func isSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D }
+        func matchesASCII(_ prefix: [UInt8], at pos: Int) -> Bool {
+            guard pos + prefix.count <= count else { return false }
+            for k in 0..<prefix.count where bytes[pos + k] != prefix[k] { return false }
+            return true
+        }
+        func findClosingTag(_ tag: [UInt8], from start: Int, stopBeforeBody: Bool) -> Int {
+            var pos = start
+            let body: [UInt8] = [0x62, 0x6F, 0x64, 0x79]   // "body"
+            while pos < count {
+                if bytes[pos] == 0x3C {   // '<'
+                    if pos + 2 + tag.count <= count, bytes[pos + 1] == 0x2F {   // "</"
+                        var match = true
+                        for k in 0..<tag.count where lowerASCII(bytes[pos + 2 + k]) != tag[k] {
+                            match = false
+                            break
+                        }
+                        if match {
+                            var j = pos + 2 + tag.count
+                            while j < count, isSpace(bytes[j]) { j += 1 }
+                            if j < count, bytes[j] == 0x3E { return j + 1 }
+                        }
+                    } else if stopBeforeBody, pos + 1 + body.count < count {
+                        var match = true
+                        for k in 0..<body.count where lowerASCII(bytes[pos + 1 + k]) != body[k] {
+                            match = false
+                            break
+                        }
+                        if match, !isTagNameByte(bytes[pos + 1 + body.count]) { return pos }
+                    }
+                }
+                pos += 1
+            }
+            return count
+        }
+
+        let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]                   // <!--
+        let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]                         // -->
+        let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]   // <![CDATA[
+        let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]                           // ]]>
+
+        while i < count {
+            if bytes[i] == 0x3C {   // '<'
+                if matchesASCII(commentOpen, at: i) {
+                    var j = i + 4
+                    while j + 3 <= count, !matchesASCII(commentClose, at: j) { j += 1 }
+                    i = j + 3 <= count ? j + 3 : count
+                    continue
+                }
+                if matchesASCII(cdataOpen, at: i) {
+                    let bodyStart = i + 9
+                    var j = bodyStart
+                    while j + 3 <= count, !matchesASCII(cdataClose, at: j) { j += 1 }
+                    let bodyEnd = j + 3 <= count ? j : count
+                    raw += String(decoding: bytes[bodyStart..<bodyEnd], as: UTF8.self)
+                    i = j + 3 <= count ? j + 3 : count
+                    continue
+                }
+                if i + 1 < count, bytes[i + 1] == 0x21 || bytes[i + 1] == 0x3F {   // <! or <?
+                    var j = i + 2
+                    while j < count, bytes[j] != 0x3E { j += 1 }
+                    i = j < count ? j + 1 : count
+                    continue
+                }
+                let closing = i + 1 < count && bytes[i + 1] == 0x2F
+                let nameStart = i + (closing ? 2 : 1)
+                guard nameStart < count, isASCIILetter(bytes[nameStart]) else {
+                    raw.append("<")
+                    i += 1
+                    continue
+                }
+                var nameEnd = nameStart
+                var tagBytes: [UInt8] = []
+                tagBytes.reserveCapacity(16)
+                while nameEnd < count, isTagNameByte(bytes[nameEnd]) {
+                    if tagBytes.count < 32 { tagBytes.append(lowerASCII(bytes[nameEnd])) }
+                    nameEnd += 1
+                }
+                var end = nameEnd
+                var firstGT: Int?
+                var quote: UInt8 = 0
+                while end < count {
+                    let b = bytes[end]
+                    if quote != 0 {
+                        if b == quote { quote = 0 }
+                        else if b == 0x3E, firstGT == nil { firstGT = end }
+                    } else if b == 0x22 || b == 0x27 {
+                        quote = b
+                    } else if b == 0x3E {
+                        break
+                    }
+                    end += 1
+                }
+                if end == count {
+                    if let gt = firstGT {
+                        end = gt
+                    } else {
+                        break
+                    }
+                }
+                let selfClosing = end > nameEnd && bytes[end - 1] == 0x2F
+                i = end + 1
+                let tagName = String(decoding: tagBytes, as: UTF8.self)
+                if !closing, !selfClosing, (tagName == "script" || tagName == "style" || tagName == "head") {
+                    i = findClosingTag(tagBytes, from: i, stopBeforeBody: tagName == "head")
+                    raw.append(" ")
+                    continue
+                }
+                if htmlBlockTags.contains(tagName) {
+                    raw.append("\n")
+                } else if htmlSpaceTags.contains(tagName) {
+                    raw.append(" ")
+                }
+                continue
+            }
+            let textStart = i
+            while i < count, bytes[i] != 0x3C { i += 1 }
+            let slice = bytes[textStart..<i]
+            let decoded = String(decoding: slice, as: UTF8.self)
+            raw += slice.contains(0x26) ? decodeHTMLEntities(decoded) : decoded
+        }
+        return normalizeHTMLWhitespace(raw)
     }
 
-    private static func decodeNumericEntities(_ text: String) -> String {
-        guard text.contains("&#") else { return text }
-        let pattern = try! NSRegularExpression(pattern: "&#(x[0-9a-fA-F]+|[0-9]+);")
-        var result = ""
-        var last = text.startIndex
-        for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            guard let range = Range(match.range, in: text), let codeRange = Range(match.range(at: 1), in: text)
-            else { continue }
-            let code = text[codeRange]
-            let value = code.hasPrefix("x") ? UInt32(code.dropFirst(), radix: 16) : UInt32(code)
-            result += text[last..<range.lowerBound]
-            result += value.flatMap(Unicode.Scalar.init).map { String(Character($0)) } ?? " "
-            last = range.upperBound
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.utf8.count)
+        var rest = text[...]
+        while let amp = rest.firstIndex(of: "&") {
+            out += rest[..<amp]
+            guard let semicolon = rest[amp...].prefix(16).firstIndex(of: ";") else {
+                out += "&"
+                rest = rest[rest.index(after: amp)...]
+                continue
+            }
+            let entity = rest[rest.index(after: amp)..<semicolon]
+            let decoded: String? = switch entity {
+            case "nbsp": " "
+            case "amp": "&"
+            case "lt": "<"
+            case "gt": ">"
+            case "quot": "\""
+            case "apos": "'"
+            case "mdash": "—"
+            case "ndash": "–"
+            case "hellip": "…"
+            default:
+                if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
+                    UInt32(entity.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+                } else if entity.hasPrefix("#") {
+                    UInt32(entity.dropFirst()).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+                } else {
+                    nil
+                }
+            }
+            if let decoded {
+                out += decoded
+                rest = rest[rest.index(after: semicolon)...]
+            } else {
+                out += "&"
+                rest = rest[rest.index(after: amp)...]
+            }
         }
-        return result + text[last...]
+        return out + rest
+    }
+
+    private static func normalizeHTMLWhitespace(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        var pendingSpace = false
+        var pendingNewline = false
+        var hasOutput = false
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" {
+                if hasOutput { pendingNewline = true }
+                pendingSpace = false
+            } else if scalar == " " || scalar == "\t" || scalar.properties.isWhitespace {
+                if hasOutput, !pendingNewline { pendingSpace = true }
+            } else {
+                if pendingNewline {
+                    out.append("\n")
+                    pendingNewline = false
+                    pendingSpace = false
+                } else if pendingSpace {
+                    out.append(" ")
+                    pendingSpace = false
+                }
+                out.append(scalar)
+                hasOutput = true
+            }
+        }
+        return String(out)
     }
 
     /// Splits text into ~`size`-character pieces (~450 tokens) that overlap a little, breaking at whitespace.
@@ -136,7 +355,22 @@ enum DocExtractor {
 func excerpt(_ text: String, limit: Int = 240) -> String {
     // Only the start is shown, so only the start is cleaned up (a page or a chunk can be thousands of characters).
     let start = text.prefix(limit * 8)
-    let line = String(start).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        .trimmingCharacters(in: .whitespaces)
+    var out = String.UnicodeScalarView()
+    out.reserveCapacity(min(start.unicodeScalars.count, limit + 16))
+    var pendingSpace = false
+    var hasOutput = false
+    for scalar in start.unicodeScalars {
+        if scalar.properties.isWhitespace {
+            if hasOutput { pendingSpace = true }
+        } else {
+            if pendingSpace {
+                out.append(" ")
+                pendingSpace = false
+            }
+            out.append(scalar)
+            hasOutput = true
+        }
+    }
+    let line = String(out)
     return line.count > limit || start.endIndex < text.endIndex ? String(line.prefix(limit)) + "…" : line
 }

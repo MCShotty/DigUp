@@ -64,11 +64,97 @@ enum FileSystem {
         url.hasDirectoryPath && packageExtensions.contains(url.pathExtension.lowercased())
     }
 
+    /// Normalizes a Windows path for Win32 wide APIs (`\\?\` or `\\?\UNC\`), trimming non-root trailing backslashes.
+    static func win32Path(_ path: String) -> String {
+        guard !path.isEmpty else { return path }
+        var native = path.replacingOccurrences(of: "/", with: "\\")
+        func normalizeSegments(_ tail: Substring, preservePrefixCount: Int) -> [Substring] {
+            var parts: [Substring] = []
+            for segment in tail.split(separator: "\\", omittingEmptySubsequences: true) {
+                if segment == "." { continue }
+                if segment == ".." {
+                    if parts.count > preservePrefixCount { parts.removeLast() }
+                    continue
+                }
+                parts.append(segment)
+            }
+            return parts
+        }
+        func isDrivePrefix(_ text: Substring) -> Bool {
+            guard text.count >= 3 else { return false }
+            let i0 = text.startIndex
+            let i1 = text.index(after: i0)
+            let i2 = text.index(after: i1)
+            let c0 = text[i0]
+            return ((c0 >= "A" && c0 <= "Z") || (c0 >= "a" && c0 <= "z")) && text[i1] == ":" && text[i2] == "\\"
+        }
+        if native.first == "\\", isDrivePrefix(native.dropFirst()) {
+            native.removeFirst()
+        }
+        if native.hasPrefix("\\\\?\\UNC\\") {
+            let rest = native.dropFirst(8)
+            let parts = normalizeSegments(rest, preservePrefixCount: 2)
+            return parts.count >= 2 ? "\\\\?\\UNC\\" + parts.joined(separator: "\\") : native
+        }
+        if native.hasPrefix("\\\\?\\") {
+            let rest = native.dropFirst(4)
+            if isDrivePrefix(rest) {
+                let drive = rest.prefix(2)
+                let parts = normalizeSegments(rest.dropFirst(3), preservePrefixCount: 0)
+                return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
+            }
+            var trimmed = native
+            while trimmed.count > 4, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+            return trimmed
+        }
+        if native.hasPrefix("\\\\.\\") {
+            var trimmed = native
+            while trimmed.count > 4, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+            return trimmed
+        }
+        if native.hasPrefix("\\\\") {
+            let parts = normalizeSegments(native.dropFirst(2), preservePrefixCount: 2)
+            if parts.count >= 2 { return "\\\\?\\UNC\\" + parts.joined(separator: "\\") }
+            var trimmed = native
+            while trimmed.count > 2, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+            return trimmed
+        }
+        if isDrivePrefix(native[...]) {
+            let drive = native.prefix(2)
+            let parts = normalizeSegments(native.dropFirst(3), preservePrefixCount: 0)
+            return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
+        }
+        var trimmed = native
+        while trimmed.count > 1, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+        return trimmed
+    }
+
+    /// Wildcard search pattern for `FindFirstFileExW`, avoiding double backslashes on drive roots (`\\?\C:\*`).
+    static func win32SearchPattern(_ folder: String) -> String {
+        let base = win32Path(folder)
+        return base.hasSuffix("\\") ? base + "*" : base + "\\*"
+    }
+
+    /// Windows reparse-point link check: any name-surrogate reparse tag (bit `0x2000_0000`: symlinks, junctions,
+    /// WSL symlinks, container links) or App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK = 0x8000_001B`).
+    /// OneDrive cloud placeholders (`0x9000_*`) do not set `0x2000_0000` and are not treated as links.
+    static func isReparseLink(attributes: UInt32, tag: UInt32) -> Bool {
+        (attributes & 0x0000_0400) != 0 && ((tag & 0x2000_0000) != 0 || tag == 0x8000_001B)
+    }
+
+    /// Converts Windows FILETIME (100 ns ticks since 1601-01-01) to Unix seconds with `Int64` epoch subtraction first.
+    static func unixTime(fileTimeTicks ticks: Int64) -> Double {
+        let epoch: Int64 = 116_444_736_000_000_000
+        let (diff, overflow) = ticks.subtractingReportingOverflow(epoch)
+        if overflow { return (Double(ticks) - Double(epoch)) / 10_000_000 }
+        return Double(diff) / 10_000_000
+    }
+
     #if os(Windows)
     /// The file's own facts, without following a link. OneDrive's Files On-Demand placeholders are `dataless` (their
     /// attributes say the contents would be downloaded on read, or on open), and they're never opened here.
     static func info(of path: String) -> FileInfo? {
-        let native = path.replacingOccurrences(of: "/", with: "\\")
+        let native = win32Path(path)
         var found = WIN32_FIND_DATAW()
         let search = native.withCString(encodedAs: UTF16.self) {
             FindFirstFileExW($0, FindExInfoBasic, &found, FindExSearchNameMatch, nil, 0)
@@ -76,13 +162,11 @@ enum FileSystem {
         guard let search, search != INVALID_HANDLE_VALUE else { return nil }
         FindClose(search)
         let attributes = found.dwFileAttributes
-        let symlink: DWORD = 0xA000_000C, junction: DWORD = 0xA000_0003   // IO_REPARSE_TAG_SYMLINK, _MOUNT_POINT
-        let link = attributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            && (found.dwReserved0 == symlink || found.dwReserved0 == junction)
+        let link = isReparseLink(attributes: UInt32(attributes), tag: UInt32(found.dwReserved0))
         let isRegular = attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE) == 0 && !link
         // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_OFFLINE
         let dataless = attributes & (0x0040_0000 | 0x0004_0000 | DWORD(FILE_ATTRIBUTE_OFFLINE)) != 0
-        let ticks = UInt64(found.ftLastWriteTime.dwHighDateTime) << 32 | UInt64(found.ftLastWriteTime.dwLowDateTime)
+        let ticks = Int64(bitPattern: UInt64(found.ftLastWriteTime.dwHighDateTime) << 32 | UInt64(found.ftLastWriteTime.dwLowDateTime))
         // The file's id on its volume stands in for the inode: it's what lets a moved file keep its vectors.
         var (inode, device): (UInt64, UInt64) = (0, 0)
         if isRegular, !dataless {
@@ -100,7 +184,7 @@ enum FileSystem {
             }
         }
         return FileInfo(isRegular: isRegular, size: Int64(found.nFileSizeHigh) << 32 | Int64(found.nFileSizeLow),
-                        mtime: (Double(ticks) - 116_444_736_000_000_000) / 10_000_000,   // from 1601, in 100 ns
+                        mtime: unixTime(fileTimeTicks: ticks),
                         inode: inode, device: device, dataless: dataless)
     }
     #else
@@ -125,7 +209,7 @@ enum FileSystem {
     /// The folder opens for listing. Cheaper than listing it: a cloud folder's top level can hold thousands of entries.
     static func canList(_ path: String) -> Bool {
         #if os(Windows)
-        let pattern = path.replacingOccurrences(of: "/", with: "\\") + "\\*"
+        let pattern = win32SearchPattern(path)
         var found = WIN32_FIND_DATAW()
         let search = pattern.withCString(encodedAs: UTF16.self) {
             FindFirstFileExW($0, FindExInfoBasic, &found, FindExSearchNameMatch, nil, 0)
@@ -152,19 +236,44 @@ enum FileSystem {
         #endif
     }
 
+    /// True only for an executable file, never for an executable directory.
+    static func isExecutableRegularFile(atPath path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return false
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
+    }
+
     /// `name` on PATH.
     static func executable(_ name: String) -> String? {
         #if os(Windows)
         // Windows calls it "Path", and names are case-insensitive.
-        let path = ProcessInfo.processInfo.environment.first { $0.key.uppercased() == "PATH" }?.value ?? ""
+        let path = ProcessInfo.processInfo.environment.first {
+            $0.key.uppercased() == "PATH" && !$0.value.isEmpty
+        }?.value ?? ""
         let separator: Character = ";"
         #else
         let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin"
         let separator: Character = ":"
         #endif
-        for folder in path.split(separator: separator) where !folder.isEmpty {
-            let candidate = "\(folder)/\(program(name))"
-            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        return executable(name, inPath: path, separator: separator)
+    }
+
+    static func executable(_ name: String, inPath path: String, separator: Character) -> String? {
+        let binary = program(name)
+        for rawFolder in path.split(separator: separator) where !rawFolder.isEmpty {
+            var folder = String(rawFolder)
+            if folder.hasPrefix("\"") { folder.removeFirst() }
+            if folder.hasSuffix("\"") { folder.removeLast() }
+            while folder.count > 1, folder.hasSuffix("/") || folder.hasSuffix("\\") {
+                if folder.count == 3, folder.dropFirst().hasPrefix(":\\") || folder.dropFirst().hasPrefix(":/") { break }
+                folder.removeLast()
+            }
+            guard !folder.isEmpty else { continue }
+            let joiner = folder.hasSuffix("/") || folder.hasSuffix("\\") ? "" : "/"
+            let candidate = "\(folder)\(joiner)\(binary)"
+            if isExecutableRegularFile(atPath: candidate) { return candidate }
         }
         return nil
     }
@@ -184,13 +293,20 @@ final class DirectoryWalk {
         let info: FileInfo?
     }
 
+    private static let batchBufferSize = 64 * 1024
+    private let batchBuffer: UnsafeMutableRawPointer
     private var pending: [Entry]   // what's next, last first
     private var opened: URL?       // the folder just returned: its contents come next, unless skipped
     private(set) var currentInfo: FileInfo?
 
     init(_ root: URL) {
+        batchBuffer = UnsafeMutableRawPointer.allocate(byteCount: Self.batchBufferSize, alignment: 8)
         pending = []
         pending = contents(of: root).reversed()
+    }
+
+    deinit {
+        batchBuffer.deallocate()
     }
 
     func nextObject() -> Any? {
@@ -217,7 +333,7 @@ final class DirectoryWalk {
     }
 
     private func contentsBatched(of folder: URL) -> [Entry]? {
-        let native = folder.path.replacingOccurrences(of: "/", with: "\\")
+        let native = FileSystem.win32Path(folder.path)
         let handle = native.withCString(encodedAs: UTF16.self) {
             CreateFileW(
                 $0,
@@ -235,20 +351,20 @@ final class DirectoryWalk {
         var volInfo = BY_HANDLE_FILE_INFORMATION()
         let device: UInt64 = GetFileInformationByHandle(handle, &volInfo) ? UInt64(volInfo.dwVolumeSerialNumber) : 0
 
-        let bufferSize = 64 * 1024
-        let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
-        defer { rawBuffer.deallocate() }
-        guard let nameOffset = MemoryLayout<FILE_ID_BOTH_DIR_INFO>.offset(of: \.FileName) else { return nil }
+        let bufferSize = Self.batchBufferSize
+        let recordSize = MemoryLayout<FILE_ID_BOTH_DIR_INFO>.size
+        guard let nameOffset = MemoryLayout<FILE_ID_BOTH_DIR_INFO>.offset(of: \.FileName),
+              recordSize <= bufferSize else { return nil }
 
         var entries: [Entry] = []
         var gotAnyBatch = false
-        let symlink: DWORD = 0xA000_000C, junction: DWORD = 0xA000_0003
         let datalessMask: DWORD = 0x0040_0000 | 0x0004_0000 | DWORD(FILE_ATTRIBUTE_OFFLINE)
 
         while true {
-            let ok = GetFileInformationByHandleEx(handle, FileIdBothDirectoryInfo, rawBuffer, DWORD(bufferSize))
+            let ok = GetFileInformationByHandleEx(handle, FileIdBothDirectoryInfo, batchBuffer, DWORD(bufferSize))
             if !ok {
-                if gotAnyBatch || GetLastError() == DWORD(18) { // ERROR_NO_MORE_FILES
+                let err = GetLastError()
+                if err == DWORD(18) || (!gotAnyBatch && err == DWORD(2)) { // ERROR_NO_MORE_FILES, ERROR_FILE_NOT_FOUND
                     return entries
                 }
                 return nil
@@ -256,16 +372,23 @@ final class DirectoryWalk {
             gotAnyBatch = true
             var offset = 0
             while true {
-                let ptr = rawBuffer.advanced(by: offset)
-                let rec = ptr.bindMemory(to: FILE_ID_BOTH_DIR_INFO.self, capacity: 1).pointee
-                let nameUnits = Int(rec.FileNameLength) / MemoryLayout<WCHAR>.stride
-                if nameUnits > 0 && offset + nameOffset + Int(rec.FileNameLength) <= bufferSize {
-                    let namePtr = ptr.advanced(by: nameOffset).bindMemory(to: WCHAR.self, capacity: nameUnits)
-                    let name = String(decoding: UnsafeBufferPointer(start: namePtr, count: nameUnits), as: UTF16.self)
+                guard (offset & 7) == 0, offset <= bufferSize - recordSize else { return nil }
+                let ptr = batchBuffer.advanced(by: offset)
+                let rec = ptr.loadUnaligned(as: FILE_ID_BOTH_DIR_INFO.self)
+                let nameBytes = Int(clamping: rec.FileNameLength)
+                let nameUnits = nameBytes / MemoryLayout<WCHAR>.stride
+                let remainingForName = bufferSize - offset - nameOffset
+                if nameUnits > 0, nameBytes <= remainingForName {
+                    let name = withUnsafeTemporaryAllocation(of: WCHAR.self, capacity: nameUnits) { buffer in
+                        let byteCount = nameUnits * MemoryLayout<WCHAR>.stride
+                        UnsafeMutableRawBufferPointer(buffer).copyMemory(
+                            from: UnsafeRawBufferPointer(start: ptr.advanced(by: nameOffset), count: byteCount)
+                        )
+                        return String(decoding: buffer, as: UTF16.self)
+                    }
                     let attributes = rec.FileAttributes
                     if !name.hasPrefix(".") && (attributes & DWORD(FILE_ATTRIBUTE_HIDDEN)) == 0 {
-                        let link = (attributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT)) != 0
-                            && (rec.EaSize == symlink || rec.EaSize == junction)
+                        let link = FileSystem.isReparseLink(attributes: UInt32(attributes), tag: UInt32(rec.EaSize))
                         let directory = (attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY)) != 0
                         if !(directory && link) {
                             let url = folder.appendingPathComponent(name, isDirectory: directory)
@@ -275,8 +398,7 @@ final class DirectoryWalk {
                             } else {
                                 let isRegular = (attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0 && !link
                                 let dataless = (attributes & datalessMask) != 0
-                                let ticks = UInt64(bitPattern: rec.LastWriteTime.QuadPart)
-                                let mtime = (Double(ticks) - 116_444_736_000_000_000) / 10_000_000
+                                let mtime = FileSystem.unixTime(fileTimeTicks: rec.LastWriteTime.QuadPart)
                                 let inode = UInt64(bitPattern: rec.FileId.QuadPart)
                                 info = FileInfo(
                                     isRegular: isRegular,
@@ -292,8 +414,9 @@ final class DirectoryWalk {
                     }
                 }
                 if rec.NextEntryOffset == 0 { break }
-                offset += Int(rec.NextEntryOffset)
-                if offset >= bufferSize { break }
+                let step = Int(clamping: rec.NextEntryOffset)
+                guard step > 0, step <= bufferSize - offset else { return nil }
+                offset += step
             }
         }
     }
@@ -301,7 +424,7 @@ final class DirectoryWalk {
     private func contentsFindFirst(of folder: URL) -> [Entry] {
         // Even asking Foundation only for directory/hidden flags reads the file size internally and can
         // trap when its low DWORD does not fit Int32 (swift-foundation#2096). Keep the whole walk native.
-        let pattern = folder.path.replacingOccurrences(of: "/", with: "\\") + "\\*"
+        let pattern = FileSystem.win32SearchPattern(folder.path)
         var found = WIN32_FIND_DATAW()
         let largeFetch: DWORD = 0x0000_0002 // FIND_FIRST_EX_LARGE_FETCH
         let search = pattern.withCString(encodedAs: UTF16.self) {
@@ -318,9 +441,8 @@ final class DirectoryWalk {
             }
             let attributes = found.dwFileAttributes
             if name.hasPrefix(".") || attributes & DWORD(FILE_ATTRIBUTE_HIDDEN) != 0 { continue }
-            // Do not walk directory symlinks or junctions, which can lead outside a root or back into it.
-            let link = attributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                && (found.dwReserved0 == 0xA000_000C || found.dwReserved0 == 0xA000_0003)
+            // Do not walk directory symlinks, junctions, or other name-surrogate reparse points.
+            let link = FileSystem.isReparseLink(attributes: UInt32(attributes), tag: UInt32(found.dwReserved0))
             let directory = attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY) != 0
             if directory && link { continue }
             entries.append(Entry(url: folder.appendingPathComponent(name, isDirectory: directory), info: nil))

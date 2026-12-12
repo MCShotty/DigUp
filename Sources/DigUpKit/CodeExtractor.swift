@@ -57,7 +57,8 @@ public enum CodeExtractor {
         }
         // Minified: few lines, and long ones (a bundle can be one line of 100,000 characters).
         let lines = max(1, lineCount(text)), characters = text.count
-        if characters / lines > 300, text.split(separator: "\n").contains(where: { $0.count > 3000 }) {
+        if characters / lines > 300,
+           text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }).contains(where: { $0.count > 3000 }) {
             throw ExtractError.leftOut("minified (\(characters / lines) characters a line)")
         }
     }
@@ -65,7 +66,7 @@ public enum CodeExtractor {
     static func lineCount(_ text: String) -> Int {
         var count = 0
         for byte in text.utf8 where byte == 0x0A { count += 1 }
-        return text.hasSuffix("\n") || text.isEmpty ? count : count + 1
+        return text.utf8.last == 0x0A || text.isEmpty ? count : count + 1
     }
 
     // MARK: Stretches of lines
@@ -196,6 +197,44 @@ public enum CodeExtractor {
 
     // MARK: Where it is
 
+    private final class RepoRootCache: @unchecked Sendable {
+        private struct Entry {
+            let isRoot: Bool
+            let mtime: Double?
+            let checkedAt: TimeInterval
+        }
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func isRepoRoot(_ folder: String) -> Bool {
+            let now = Date().timeIntervalSinceReferenceDate
+            if let info = FileSystem.info(of: folder) {
+                if let cached = lock.withLock({ entries[folder] }),
+                   cached.mtime == info.mtime,
+                   now - cached.checkedAt < 5 {
+                    return cached.isRoot
+                }
+                let isRoot = FileManager.default.fileExists(atPath: folder + "/.git") || Rules.isProjectRoot(folder)
+                lock.withLock {
+                    if entries.count >= 1024 { entries.removeAll(keepingCapacity: true) }
+                    entries[folder] = Entry(isRoot: isRoot, mtime: info.mtime, checkedAt: now)
+                }
+                return isRoot
+            }
+            return FileManager.default.fileExists(atPath: folder + "/.git") || Rules.isProjectRoot(folder)
+        }
+    }
+
+    private static let repoRootCache = RepoRootCache()
+
+    /// Title of `path` inside `repo`: its path starting with the repo's own folder name, without clipping root repos.
+    static func repoTitle(of path: String, inRepo repo: String) -> String {
+        let parent = (repo as NSString).deletingLastPathComponent
+        let prefixLength = parent.isEmpty ? 0
+            : (parent.hasSuffix("/") || parent.hasSuffix("\\") ? parent.count : parent.count + 1)
+        return String(path.dropFirst(prefixLength))
+    }
+
     /// The repo (or code project) `path` is in, and the file's title: its path from the repo's folder, the repo's name
     /// first. Outside any: its folder's name and its own.
     static func place(of path: String) -> (repo: String?, title: String) {
@@ -203,15 +242,17 @@ public enum CodeExtractor {
         var folder = (path as NSString).deletingLastPathComponent
         var repo: String?
         while folder.count > 1, folder != home {
-            if FileManager.default.fileExists(atPath: folder + "/.git") || Rules.isProjectRoot(folder) {
+            let parent = (folder as NSString).deletingLastPathComponent
+            guard parent != folder else { break }
+            if repoRootCache.isRepoRoot(folder) {
                 repo = folder
                 break
             }
-            folder = (folder as NSString).deletingLastPathComponent
+            guard !parent.isEmpty else { break }
+            folder = parent
         }
         if let repo {
-            let parent = (repo as NSString).deletingLastPathComponent
-            return (repo, String(path.dropFirst(parent.count + 1)))
+            return (repo, repoTitle(of: path, inRepo: repo))
         }
         let components = (path as NSString).pathComponents
         return (nil, components.suffix(2).joined(separator: "/"))
@@ -260,7 +301,8 @@ public enum CodeLookup {
                          options: .regularExpression) != nil else { return nil }
         let camel = name.dropFirst().contains(where: \.isUppercase) && name.contains(where: \.isLowercase)
         guard camel || name.contains(where: { "_.:#$".contains($0) || $0.isNumber }) else { return nil }
-        return name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let parts = name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts
     }
 
     /// The keyword search pattern for an identifier's words: one phrase, so they match only side by side, as written.

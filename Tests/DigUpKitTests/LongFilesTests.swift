@@ -275,6 +275,94 @@ import Testing
     }
     #endif
 
+    @Test func finishLongFilesCompletesUnderestimatedAndMissingReadEndInOnePass() throws {
+        let text = prose(characters: 150_000, special: (at: 130_000, word: "narwhal"))
+        let url = files.appendingPathComponent("Underestimated.txt")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        try text.write(to: url, atomically: false, encoding: .utf8)
+        let chunks = DocExtractor.chunks(text, limit: 10_000)
+        #expect(chunks.count > 80)
+
+        let store = try store()
+        let indexer = try indexer(store, FakeEmbedder())
+        _ = try indexer.sync([files])
+        try indexer.run()
+        // Simulate an underestimated `read_end` (45 instead of >80) as schema-4 char heuristic could produce.
+        let id = try #require(try store.files(under: [files.path]).first?.id)
+        try store.finish(id, state: "partial", detail: "read to chunk 40",
+                         info: ["chunks": "40", "read_to": "40", "read_end": "45"])
+        let states = try indexer.finishLongFiles()
+        #expect(states == ["done": 1])
+        #expect(try state(store, url.path).state == "done")
+        #expect(try places(store, url.path) == Array(1...chunks.count))
+        #expect(!((try found(store, "narwhal")).isEmpty))
+    }
+
+    @Test func finishLongFilesAbortsWithoutOrphaningWhenModelResets() throws {
+        let text = prose(characters: 150_000)
+        let url = files.appendingPathComponent("Reset.txt")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        try text.write(to: url, atomically: false, encoding: .utf8)
+
+        let store = try store()
+        let first = try indexer(store, FakeEmbedder())
+        _ = try first.sync([files])
+        try first.run()
+        #expect(try state(store, url.path).state == "partial")
+
+        // Second indexer has a different model (unknown until worker starts, `embedderSource == nil`) and resets on change.
+        final class NewerEmbedder: Embedder {
+            let info = WorkerInfo(model: "fake-v2", revision: "1111111", runtime: "test", dtype: "f32",
+                                  dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            func embedTexts(_ texts: [String]) throws -> [[Float]] { texts.map(FakeEmbedder.vector(for:)) }
+            func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] { [] }
+            func embedAudio(_ paths: [String]) throws -> [Embedding] { [] }
+            func close() {}
+        }
+        let second = try Indexer(store: store, options: IndexOptions(), makeEmbedder: { NewerEmbedder() })
+        var didReset = false
+        second.resetOnModelChange = { _, _ in didReset = true }
+        let states = try second.finishLongFiles()
+        #expect(didReset)
+        #expect(states.isEmpty)
+        // File must stay pending with 0 chunks so the next run indexes from chunk 1 (not chunk 41..80!).
+        #expect(try state(store, url.path).state == "pending")
+        #expect(try places(store, url.path).isEmpty)
+    }
+
+    @Test func activeFileTracksCommitAndFailedImageEmbedsDoNotMarkDone() throws {
+        final class FailingEmbedder: Embedder {
+            let info = WorkerInfo(model: "fail", revision: "0000000", runtime: "test", dtype: "f32",
+                                  dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            var sawActiveFile: String?
+            func embedTexts(_ texts: [String]) throws -> [[Float]] {
+                sawActiveFile = Indexer.activeFile?.path
+                return texts.map { _ in Array(repeating: Float.nan, count: Vectors.dimension) }
+            }
+            func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] {
+                sawActiveFile = Indexer.activeFile?.path
+                return paths.map { _ in Embedding(vector: nil, error: "encoder failed") }
+            }
+            func embedAudio(_ paths: [String]) throws -> [Embedding] {
+                sawActiveFile = Indexer.activeFile?.path
+                return paths.map { _ in Embedding(vector: nil, error: "audio encoder failed") }
+            }
+            func close() {}
+        }
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let note = files.appendingPathComponent("note.txt")
+        try "A real sentence with more than four English words for prose.".write(to: note, atomically: false, encoding: .utf8)
+        let store = try store()
+        let embedder = FailingEmbedder()
+        let indexer = try Indexer(store: store, options: IndexOptions(), makeEmbedder: { embedder })
+        _ = try indexer.sync([files])
+        let states = try indexer.run()
+        #expect(embedder.sawActiveFile == note.path || embedder.sawActiveFile == FolderSelection.realPath(note.path))
+        #expect(Indexer.activeFile == nil)
+        #expect(states["failed"] == 1)
+        #expect(try state(store, note.path).state == "failed")
+    }
+
     // MARK: Files
 
     /// A text PDF with `pages` pages of a few sentences each; `special` puts a word on a page (from 1).

@@ -179,4 +179,185 @@ import Testing
         let bullets = String(repeating: "\u{F0B7} Item one of the slide\n", count: 6)
         #expect(PageTextProblem.check(bullets) == nil)
     }
+
+    @Test func combiningMarkOnlyQueriesDoNotHangOrMatchAll() throws {
+        let marks = "\u{0301}\u{0301}\u{0302}"
+        #expect(Searcher.terms(marks).isEmpty)
+        #expect(SearchText.matches(of: marks, in: "café naïve résumé").isEmpty)
+        #expect(SearchText.snippet("قَالَ الْمَكْتَبَةَ", terms: [marks]) == nil)
+
+        let dir = folder.appendingPathComponent("marks-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let id = try store.insert(Candidate(path: "/notes/arabic.txt", kind: .doc, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.addSegment(file: id, kind: .chunk, modality: .text, loc: 1, text: "قَالَ الْمَكْتَبَةَ تُغْلَقُ")
+        let searcher = try Searcher(store: store, loadVectors: false)
+        #expect(try searcher.search(marks, queryVector: nil, prefixLast: true).isEmpty)
+        #expect(try searcher.search(marks, queryVector: nil, prefixLast: false).isEmpty)
+    }
+
+    @Test func nonFiniteVectorsDoNotPoisonMeaningOrSearch() throws {
+        let valid = FakeEmbedder.vector(for: "valid")
+        var withNaN = valid
+        withNaN[0] = .nan
+        var withOverflow = valid
+        withOverflow[0] = 70_000   // overflows Float16 to +Inf
+        #expect(Vectors.isValid(valid))
+        #expect(!Vectors.isValid(withNaN))
+        #expect(!Vectors.isValid(withOverflow))
+        #expect(!Vectors.isValid([]))
+
+        // Meaning normalization isolates NaN/+Inf rows instead of poisoning every row's z-score.
+        var scores: [Float] = (0..<30).map { 0.60 + Float($0 % 5) * 0.01 }
+        scores[0] = .nan
+        scores[1] = .infinity
+        scores[29] = 0.95
+        let modalities = Array(repeating: Modality.text, count: scores.count)
+        let z = Searcher.meaning(scores, modalities)
+        #expect(z[0] == -.infinity && z[1] == -.infinity)
+        #expect(z[29].isFinite && z[29] > 2.0)
+        for row in 2..<scores.count { #expect(z[row].isFinite) }
+
+        // Fallback when zero rows have setsScale == true does not inflate raw cosines 50×.
+        let allFalse = Array(repeating: false, count: 10)
+        let uniform = Array(repeating: Float(0.75), count: 10)
+        let zFallback = Searcher.meaning(uniform, Array(repeating: .text, count: 10), setsScale: allFalse)
+        #expect(zFallback.allSatisfy { abs($0) < 1e-6 })
+
+        // Search with NaN or empty query vector skips meaning without loading vectors or throwing.
+        let dir = folder.appendingPathComponent("nan-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let id = try store.insert(Candidate(path: "/notes/a.txt", kind: .doc, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.addSegment(file: id, kind: .chunk, modality: .text, loc: 1, text: "hello world", vector: valid)
+        let searcher = try Searcher(store: store, loadVectors: false)
+        #expect(try searcher.search("", queryVector: withNaN).isEmpty)
+        #expect(!searcher.vectorsLoaded)
+        #expect(try searcher.search("", queryVector: []).isEmpty)
+        #expect(!searcher.vectorsLoaded)
+    }
+
+    @Test func unspacedCJKAndThaiCountAsProse() {
+        #expect(SearchText.hasProse("今日は東京で美味しいラーメンを食べました"))
+        #expect(SearchText.hasProse("今天我们去了北京参观故宫和长城非常开心"))
+        #expect(SearchText.hasProse("วันนี้ไปเที่ยวกรุงเทพมหานครกับเพื่อนสนิท"))
+        // Very short CJK stubs still stay keyword-only.
+        #expect(!SearchText.hasProse("こんにちは"))
+        #expect(!SearchText.hasProse("会議メモ"))
+    }
+
+    @Test func snippetHandlesSmallWordWindowAndRepeatedWhitespace() {
+        let text = "one two target   \n\n\n   three four five six"
+        let small = SearchText.snippet(text, terms: ["target"], words: 2)
+        #expect(small?.contains("«target»") == true)
+        let spaced = SearchText.snippet(text, terms: ["target"], words: 6)
+        #expect(spaced?.contains("«target»") == true)
+        #expect(spaced?.contains("three") == true)
+        #expect(spaced?.contains("four") == true)
+    }
+
+    @Test func reloadFilesAndQueryVectorSourcePreventStaleMismatch() throws {
+        let dir = folder.appendingPathComponent("reload-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let searcher = try Searcher(store: store, loadVectors: false)
+        #expect(searcher.vectorSource == nil)
+
+        try store.setMeta("vector_source", "model-v1")
+        let id = try store.insert(Candidate(path: "/p/shot.png", kind: .screenshot, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.addSegment(file: id, kind: .ocr, modality: .text, text: "Invoice QX99123")
+        try store.addSegment(file: id, kind: .image, modality: .image, vector: FakeEmbedder.vector(for: "shot"))
+
+        try searcher.reloadFiles()
+        #expect(!searcher.vectorsLoaded)
+        #expect(searcher.vectorSource == "model-v1")
+        // Keyword search with kind filter finds newly added file without loading vectors.
+        let kw = try searcher.search("QX99123", queryVector: nil, kinds: [.screenshot])
+        #expect(kw.map(\.path) == ["/p/shot.png"])
+        #expect(!searcher.vectorsLoaded)
+
+        // Mismatched queryVectorSource does not mix vector spaces or load vectors.
+        let mismatched = try searcher.search("", queryVector: FakeEmbedder.vector(for: "shot"),
+                                             queryVectorSource: "model-v2")
+        #expect(mismatched.isEmpty)
+        #expect(!searcher.vectorsLoaded)
+    }
+
+    @Test func ghostAndRequeuedFilesAreFilteredOutOfSearchHits() throws {
+        let dir = folder.appendingPathComponent("ghost-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let target = FakeEmbedder.vector(for: "target")
+        // Build enough background vectors so `target` exceeds zGate.
+        for idx in 0..<25 {
+            let id = try store.insert(Candidate(path: "/bg/\(idx).png", kind: .image, size: 1, mtime: 1,
+                                                inode: UInt64(idx + 1), device: 1))
+            try store.addSegment(file: id, kind: .image, modality: .image, vector: FakeEmbedder.vector(for: "bg-\(idx)"))
+        }
+        let deletedID = try store.insert(Candidate(path: "/gone.png", kind: .image, size: 1, mtime: 1, inode: 100, device: 1))
+        try store.addSegment(file: deletedID, kind: .image, modality: .image, vector: target)
+        let requeuedID = try store.insert(Candidate(path: "/edited.png", kind: .image, size: 1, mtime: 1, inode: 101, device: 1))
+        try store.addSegment(file: requeuedID, kind: .image, modality: .image, vector: target)
+        let liveID = try store.insert(Candidate(path: "/live.png", kind: .image, size: 1, mtime: 1, inode: 102, device: 1))
+        try store.addSegment(file: liveID, kind: .image, modality: .image, vector: target)
+
+        let searcher = try Searcher(store: store, loadVectors: true)
+        // Mutate DB behind the loaded vector cache: delete one file, requeue another (dropping its segments).
+        try store.delete(deletedID)
+        try store.requeue(requeuedID, as: Candidate(path: "/edited.png", kind: .image, size: 2, mtime: 2, inode: 101, device: 1))
+
+        let hits = try searcher.search("", queryVector: target, limit: 1)
+        #expect(hits.map(\.path) == ["/live.png"])
+        #expect(hits.first?.segment == .image)
+    }
+
+    @Test func kindsFilterIsPushedIntoSQLBeforeFTSLimit() throws {
+        let dir = folder.appendingPathComponent("kinds-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        try store.db.transaction {
+            let docID = try store.insert(Candidate(path: "/huge.txt", kind: .doc, size: 1, mtime: 1, inode: 1, device: 1))
+            for idx in 1...1050 {
+                try store.addSegment(file: docID, kind: .chunk, modality: .text, loc: Double(idx),
+                                     text: "commonword commonword section \(idx)")
+            }
+            let audioID = try store.insert(Candidate(path: "/clip.mp3", kind: .audio, size: 1, mtime: 1, inode: 2, device: 1))
+            try store.addSegment(file: audioID, kind: .audio, modality: .audio, loc: 0, text: "commonword")
+        }
+        let searcher = try Searcher(store: store, loadVectors: false)
+        let hits = try searcher.search("commonword", queryVector: nil, kinds: [.audio])
+        #expect(hits.map(\.path) == ["/clip.mp3"])
+    }
+
+    @Test func codeSearchKeepsMediaWordsSupportsPrefixAndSkipsCellFocus() throws {
+        let dir = folder.appendingPathComponent("code-search-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir, file: IndexStore.codeFile)
+        let swiftID = try store.insert(Candidate(path: "/repo/PDFViewer.swift", kind: .code, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.addSegment(file: swiftID, kind: .lines, modality: .text, loc: 1, locEnd: 5,
+                             text: "// render pdf image\nfunc renderPDFImage() {\n    refreshAccessToken()\n    retry_with_backoff()\n}")
+        let nbID = try store.insert(Candidate(path: "/repo/explore.ipynb", kind: .code, size: 1, mtime: 1, inode: 2, device: 1))
+        try store.addSegment(file: nbID, kind: .cells, modality: .text, loc: 3, locEnd: 4,
+                             text: "x = 1\nrefreshAccessToken()")
+
+        let searcher = try Searcher(store: store, loadVectors: false)
+        // Media words like "pdf" and "image" are NOT dropped in code search.
+        #expect(Searcher.terms("pdf image file", isCode: true) == ["pdf", "image", "file"])
+        #expect(try searcher.search("pdf", queryVector: nil).map(\.path) == ["/repo/PDFViewer.swift"])
+
+        // Live typing prefix on camelCase and snake_case identifiers works.
+        #expect(try searcher.search("refreshA", queryVector: nil, prefixLast: true).contains { $0.path == "/repo/PDFViewer.swift" })
+        #expect(try searcher.search("retry_with_b", queryVector: nil, prefixLast: false).map(\.path) == ["/repo/PDFViewer.swift"])
+
+        // Notebook `.cells` hit never gets a line-offset focus added to its cell number.
+        let nbHit = try searcher.search("refreshAccessToken", queryVector: nil).first { $0.path == "/repo/explore.ipynb" }
+        #expect(nbHit?.segment == .cells)
+        #expect(nbHit?.focus == nil)
+    }
+
+    @Test func exactHalfCoverageDoesNotDropFromFloatDrift() throws {
+        let dir = folder.appendingPathComponent("cov-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let id = try store.insert(Candidate(path: "/notes/half.txt", kind: .doc, size: 1, mtime: 1, inode: 1, device: 1))
+        // 6 of 12 terms present: 6 * (1.0 / 12.0) drifted to 0.49999999999999994 < 0.5 with floating addition.
+        try store.addSegment(file: id, kind: .chunk, modality: .text, loc: 1,
+                             text: "alpha bravo charlie delta echo foxtrot")
+        let searcher = try Searcher(store: store, loadVectors: false)
+        let query = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"
+        #expect(try searcher.search(query, queryVector: nil).map(\.path) == ["/notes/half.txt"])
+    }
 }

@@ -17,7 +17,7 @@ let usage = """
       digup search <words>... [--kind K,K] [-n 10] [--json]
                                               "code: <words>" searches the code index
       digup status                            what's in the index
-      digup doctor [--json] [--models DIR] [--logs DIR]
+      digup doctor [--json] [--fast] [--models DIR] [--logs DIR]
                                               one-shot diagnostics and performance report (NPU probe, models, cache,
                                               failed files, benchmarks, measured speeds, and recent logs)
       digup speed [--model [--if-needed] [--when-quiet S] [--tries N]] [--json]
@@ -72,7 +72,7 @@ struct Arguments {
     static let valued: Set<String> = ["--index", "--models", "--logs", "--limit", "--kind", "-n", "--zgate",
                                       "--word-weight", "--new-limit", "--linger", "--shot-tokens", "--code-stretch",
                                       "--encoder-idle", "--to", "--memory-limit", "--time-limit", "--tries",
-                                      "--when-quiet"]
+                                      "--when-quiet", "--rival"]
     static let repeated: Set<String> = ["--exclude", "--exclude-ext", "--code-root", "--code-exclude"]
 
     init(_ raw: ArraySlice<String>) throws {
@@ -200,13 +200,20 @@ func skippedLine(_ skipped: [String: Int]) -> String {
 
 // MARK: Commands
 
-/// True when this process is running EmbeddingGemma 2 on an Intel NPU via the LiteRT-LM + OpenVINO worker.
+/// True when this process is running EmbeddingGemma 2 on an Intel NPU via the OpenVINO worker.
 nonisolated(unsafe) var useIntelNPU = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased() == "npu"
 
 /// Whether the Intel NPU OpenVINO ONNX models and worker environment are present on disk.
 func intelNPUReady(textOnly: Bool = false) -> Bool {
     guard let folder = IntelNPU.workerDirectory(), IntelNPU.pythonExecutable(in: folder) != nil else { return false }
     return ModelFiles.IntelNPU.locate(in: LlamaModels.folders, textOnly: textOnly) != nil
+}
+
+/// Whether the query encoder's model files are present on disk (without loading the model).
+func queryEncoderFilesReady() -> Bool {
+    if let dir = ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"], !dir.isEmpty { return true }
+    if useIntelNPU { return intelNPUReady(textOnly: true) }
+    return (try? LlamaModels.locate()) != nil
 }
 
 /// Starts the OpenVINO Intel NPU worker process.
@@ -227,7 +234,7 @@ func makeIntelNPUEmbedder(textOnly: Bool, log: URL, qos: QualityOfService) throw
     return try EmbeddingWorker(config, textOnly: textOnly)
 }
 
-/// The embedding runtime: mlx-vlm worker in $DIGUP_WORKER_DIR, Intel NPU LiteRT-LM worker when `useIntelNPU` is set,
+/// The embedding runtime: mlx-vlm worker in $DIGUP_WORKER_DIR, Intel NPU OpenVINO worker when `useIntelNPU` is set,
 /// or llama.cpp in this process.
 func makeEmbedder(textOnly: Bool, log: URL, qos: QualityOfService = .default) throws -> any Embedder {
     if var config = try WorkerConfig.fromEnvironment() {
@@ -463,47 +470,52 @@ func status(_ args: Arguments) throws {
 }
 
 /// The app's indexing helper: sync + index on request, JSON events out (IndexService.swift).
-func indexService(_ args: Arguments) throws -> Int32 {
-    // One model for both indexes, started when the first file needs it (`SharedEmbedder`).
-    let model = SharedEmbedder {
-        try makeEmbedder(textOnly: false, log: args.indexFolder.appendingPathComponent("worker.log"), qos: .utility)
-    }
-    func part(_ file: String, options: IndexOptions, roots: [URL]) throws -> IndexService.Part {
-        let store = try IndexStore(directory: args.indexFolder, file: file)
-        let indexer = try Indexer(store: store, options: options, makeEmbedder: { try model.embedder() })
-        indexer.costsFolder = args.indexFolder   // what indexing costs here, for later estimates
-        // A new app version may bring a new model: the index starts over by itself (keyword search on names goes on).
-        indexer.embedderSource = embedderSource()
-        indexer.resetOnModelChange = { indexed, now in
-            emit(["event": "reindex", "from": indexed, "to": now, "code": options.code])
+func indexService(_ args: Arguments) -> Int32 {
+    do {
+        // One model for both indexes, started when the first file needs it (`SharedEmbedder`).
+        let model = SharedEmbedder {
+            try makeEmbedder(textOnly: false, log: args.indexFolder.appendingPathComponent("worker.log"), qos: .utility)
         }
-        // A chosen folder that isn't there now (an unplugged drive) is skipped, not an error, and its files stay
-        // indexed. With --prune, files under none of the given folders leave the index (the app passes all its folders).
-        return IndexService.Part(store: store, indexer: indexer, roots: roots,
-                                 keepOnly: args.flags.contains("--prune") ? roots : nil)
+        func part(_ file: String, options: IndexOptions, roots: [URL]) throws -> IndexService.Part {
+            let store = try IndexStore(directory: args.indexFolder, file: file)
+            let indexer = try Indexer(store: store, options: options, makeEmbedder: { try model.embedder() })
+            indexer.costsFolder = args.indexFolder   // what indexing costs here, for later estimates
+            // A new app version may bring a new model: the index starts over by itself (keyword search on names goes on).
+            indexer.embedderSource = embedderSource()
+            indexer.resetOnModelChange = { indexed, now in
+                emit(["event": "reindex", "from": indexed, "to": now, "code": options.code])
+            }
+            // A chosen folder that isn't there now (an unplugged drive) is skipped, not an error, and its files stay
+            // indexed. With --prune, files under none of the given folders leave the index (the app passes all its folders).
+            return IndexService.Part(store: store, indexer: indexer, roots: roots,
+                                     keepOnly: args.flags.contains("--prune") ? roots : nil)
+        }
+        var codeOptions = args.options
+        codeOptions.code = true
+        codeOptions.excludedFolders = (args.lists["--code-exclude"] ?? []).map { Arguments.folderURL($0).path }
+        let codeRoots = (args.lists["--code-root"] ?? []).map(Arguments.folderURL)
+        let service = IndexService(main: try part(IndexStore.mainFile, options: args.options,
+                                                  roots: args.positional.map(Arguments.folderURL)),
+                                   code: codeRoots.isEmpty ? nil : try part(IndexStore.codeFile, options: codeOptions,
+                                                                            roots: codeRoots),
+                                   folder: args.indexFolder,
+                                   model: model,
+                                   modelReady: {
+                                       if embedderSource() == nil { return true }
+                                       return useIntelNPU ? intelNPUReady() : LlamaModels.complete
+                                   },
+                                   backfill: args.flags.contains("--backfill"),
+                                   newFilesLimit: args.values["--new-limit"].flatMap(Int.init) ?? 50,
+                                   linger: args.values["--linger"].flatMap(Double.init) ?? 60)
+        // A file whose reading runs away ends this helper, noted for the next one (`Watchdog`).
+        Watchdog(folder: args.indexFolder,
+                 memoryLimit: args.values["--memory-limit"].flatMap(UInt64.init).map { $0 << 20 } ?? Watchdog.defaultMemoryLimit,
+                 timeLimit: args.values["--time-limit"].flatMap(Double.init) ?? Watchdog.defaultTimeLimit).start()
+        return service.serve()
+    } catch {
+        emit(["event": "error", "message": "\(error)", "fatal": true])
+        return 1
     }
-    var codeOptions = args.options
-    codeOptions.code = true
-    codeOptions.excludedFolders = (args.lists["--code-exclude"] ?? []).map { Arguments.folderURL($0).path }
-    let codeRoots = (args.lists["--code-root"] ?? []).map(Arguments.folderURL)
-    // A file whose reading runs away ends this helper, noted for the next one (`Watchdog`).
-    Watchdog(folder: args.indexFolder,
-             memoryLimit: args.values["--memory-limit"].flatMap(UInt64.init).map { $0 << 20 } ?? Watchdog.defaultMemoryLimit,
-             timeLimit: args.values["--time-limit"].flatMap(Double.init) ?? Watchdog.defaultTimeLimit).start()
-    let service = IndexService(main: try part(IndexStore.mainFile, options: args.options,
-                                              roots: args.positional.map(Arguments.folderURL)),
-                               code: codeRoots.isEmpty ? nil : try part(IndexStore.codeFile, options: codeOptions,
-                                                                        roots: codeRoots),
-                               folder: args.indexFolder,
-                               model: model,
-                               modelReady: {
-                                   if embedderSource() == nil { return true }
-                                   return useIntelNPU ? intelNPUReady() : LlamaModels.complete
-                               },
-                               backfill: args.flags.contains("--backfill"),
-                               newFilesLimit: args.values["--new-limit"].flatMap(Int.init) ?? 50,
-                               linger: args.values["--linger"].flatMap(Double.init) ?? 60)
-    return service.serve()
 }
 
 /// `digup speed`: the speed check estimates start from, and what indexing has measured on this machine. `--model`
@@ -522,28 +534,35 @@ func speed(_ args: Arguments) throws {
     let measured = MeasuredCosts.load(from: args.indexFolder)
     print("measured by indexing (\(tilde(MeasuredCosts.file(in: args.indexFolder).path))):"
           + (measured.tallies.isEmpty ? " nothing yet" : ""))
-    for (name, tally) in measured.tallies.sorted(by: { $0.key < $1.key }) {
+    for (name, tally) in measured.tallies.sorted(by: { $0.key < $1.key })
+        where tally.units > 0 && tally.units.isFinite && tally.seconds.isFinite {
         print(String(format: "  %@ %.4f s each, over %.0f", name, tally.seconds / tally.units, tally.units))
     }
 }
 
-/// Times the model on a specific device (`"cpu"` or `"npu"`) in a child process (llama.cpp loads its backends once per
-/// process, and isolating the Intel NPU worker prevents a driver failure from crashing the parent speed check).
-func measureInSubprocess(device: String, folder: URL, tries: Int) throws -> (measured: ModelSpeed.Measurement, load: Double) {
+/// Times the model on a specific device (`"cpu"`, `"gpu"`, or `"npu"`) in a child process (llama.cpp loads its backends
+/// once per process, and isolating GPU and Intel NPU drivers prevents a driver failure from crashing the parent speed check).
+func measureInSubprocess(device: String, folder: URL, tries: Int,
+                         rival: Double? = nil) throws -> (measured: ModelSpeed.Measurement, load: Double) {
     guard let program = Bundle.main.executableURL else { throw CLIError("where is digup?") }
     let process = Process()
     process.executableURL = program
-    process.arguments = ["speed", "--model", "--measure-only", "--json", "--tries", String(tries), "--index", folder.path]
+    var arguments = ["speed", "--model", "--measure-only", "--json", "--tries", String(tries), "--index", folder.path]
+    if let rival, rival.isFinite, rival > 0 {
+        arguments += ["--rival", String(rival)]
+    }
+    process.arguments = arguments
     process.environment = ProcessInfo.processInfo.environment.merging(["DIGUP_DEVICE": device]) { $1 }
     let output = Pipe()
     process.standardOutput = output
+    process.standardInput = FileHandle.nullDevice
     try process.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
+    let data = (try? output.fileHandleForReading.readToEnd()) ?? Data()
     process.waitUntilExit()
     let line = String(decoding: data, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? ""
     guard process.terminationStatus == 0,
           let reply = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-          let seconds = reply["seconds"] as? [String: Double], let load = reply["load"] as? Double,
+          let seconds = reply["seconds"] as? [String: Double], let load = reply["load"] as? Double, load.isFinite,
           let times = ModelSpeed.Times(fields: seconds)
     else { throw CLIError("the \(device) speed check failed") }
     let vectors = (reply["vectors"] as? [String: [Double]] ?? [:]).mapValues { $0.map(Float.init) }
@@ -553,12 +572,12 @@ func measureInSubprocess(device: String, folder: URL, tries: Int) throws -> (mea
 }
 
 /// `digup speed --model [--if-needed] [--when-quiet S] [--tries N] [--json]`: the model timed on this machine, kept in
-/// costs.json beside the index for estimates. Where there's a GPU or an Intel NPU (LiteRT-LM + OpenVINO) it's timed
+/// costs.json beside the index for estimates. Where there's a GPU or an Intel NPU (OpenVINO) it's timed
 /// against the processor alone, and the fastest valid device is kept (`device`: `"npu"`, `"gpu"`, or `"cpu"`) for every
 /// helper. A weak integrated GPU can be slower than its processor (an i5-8350U's UHD 620 under Vulkan: 76 s against
 /// 44 s). The GPU is kept only if its vectors match the processor's (cosine ≥ 0.999, same Q8_0 GGUF): Mesa's lavapipe
-/// made pictures and sound at 0.94–0.97. The Intel NPU runs EmbeddingGemma 2's QAT int4/int8 LiteRT-LM bundle and is
-/// kept if its vectors are finite unit vectors that cross-check against CPU (cosine ≥ 0.95) and it beats CPU and GPU.
+/// made pictures and sound at 0.94–0.97. The Intel NPU runs EmbeddingGemma 2's OpenVINO INT8/FP32 static ONNX models
+/// and is kept if its vectors are finite unit vectors that cross-check against CPU (cosine ≥ 0.95) and it beats CPU and GPU.
 ///
 /// One check was timed at a bad moment (an RTX 4050 laptop taken for 30 times slower than its indexing went), so
 /// `--when-quiet` waits up to S seconds for other programs to settle, each input's time is the best of up to `--tries`
@@ -573,26 +592,40 @@ func modelSpeed(_ args: Arguments) throws {
     let tries = args.values["--tries"].flatMap(Int.init) ?? 3
     let log = folder.appendingPathComponent("worker.log")
     if args.flags.contains("--measure-only") {
+        let rival = args.values["--rival"].flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let started = Date()
         let model = try makeEmbedder(textOnly: false, log: log)
+        defer { model.close() }
         let load = Date().timeIntervalSince(started)
-        let measured = try ModelSpeed.measure(model, tries: tries)
-        model.close()
+        let measured = try ModelSpeed.measure(model, tries: tries, rival: rival)
+        guard measured.vectors.values.allSatisfy({ $0.allSatisfy(\.isFinite) }),
+              measured.times.fields.values.allSatisfy({ $0.isFinite && $0 > 0 }),
+              load.isFinite,
+              measured.tries.allSatisfy(\.isFinite),
+              measured.others.isFinite else {
+            throw CLIError("speed check produced non-finite values")
+        }
         emit(["event": "speed", "seconds": measured.times.fields, "load": load, "vectors": measured.vectors,
               "tries": measured.tries, "steady": measured.steady, "others": measured.others])
         return
     }
-    let forcedDevice = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased()
+    let env = ProcessInfo.processInfo.environment
+    let forcedDevice: String? = env["DIGUP_DEVICE"].flatMap {
+        let value = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty ? nil : value
+    }
+    let hasCustomWorker = env["DIGUP_WORKER_DIR"].map { !$0.isEmpty } ?? false
     let saved = MeasuredCosts.load(from: folder)
     var speed = saved.speed ?? MeasuredCosts.Speed(embedding: 1, ocr: 1)
-    let npuCandidate = forcedDevice == nil && ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"] == nil
+    let npuCandidate = forcedDevice == nil && !hasCustomWorker
         && IntelNPU.detect() != nil && intelNPUReady() && IntelNPU.probe().available
     let gpuCandidate = forcedDevice == nil && !LlamaEmbedder.cpuOnly && LlamaEmbedder.hasGPU
-        && ProcessInfo.processInfo.environment["DIGUP_WORKER_DIR"] == nil
+        && !hasCustomWorker
     let compares = gpuCandidate || npuCandidate
     let checks = speed.kinds == nil ? 0 : speed.checks ?? 1
     let again = checks < 3 && (speed.doubtful == true || saved.pace.map { $0 < 0.25 } == true)
-    let forcedMismatch = forcedDevice != nil && speed.device != forcedDevice
+    let forcedMismatch = (forcedDevice != nil && speed.device != forcedDevice)
+        || (forcedDevice == nil && speed.forced == true)
     let needsNPUCheck = npuCandidate && (speed.npuChecked != true || speed.npuRuntime != IntelNPU.modelInfo.runtime)
     if args.flags.contains("--if-needed"), let kinds = speed.kinds,
        (speed.device != nil || !compares), !again, !forcedMismatch, !needsNPUCheck {
@@ -622,7 +655,10 @@ func modelSpeed(_ args: Arguments) throws {
     var runnersUp: [ModelSpeed.Measurement] = []
     var load: Double
     var compared: [String: Any] = [:]
-    var benchmark = MeasuredCosts.Benchmark(measuredAt: Date().timeIntervalSince1970)
+    var benchmark = (compares || forcedDevice == nil)
+        ? MeasuredCosts.Benchmark(measuredAt: Date().timeIntervalSince1970)
+        : (saved.speed?.benchmark ?? MeasuredCosts.Benchmark())
+    benchmark.measuredAt = Date().timeIntervalSince1970
 
     if compares {
         let cpu = try measureInSubprocess(device: "cpu", folder: folder, tries: tries)
@@ -633,27 +669,30 @@ func modelSpeed(_ args: Arguments) throws {
         load = cpu.load
 
         if gpuCandidate {
-            let loading = Date()
-            let model = try makeEmbedder(textOnly: false, log: log)
-            let gpuLoad = Date().timeIntervalSince(loading)
-            let gpuMeasured = try ModelSpeed.measure(model, tries: tries, rival: cpu.measured.total)
-            model.close()
-            let agreement = ModelSpeed.agreement(gpuMeasured.vectors, cpu.measured.vectors)
-            compared["gpu"] = fields(gpuMeasured, load: gpuLoad)
-            compared["agreement"] = agreement
-            benchmark.gpu = deviceBenchmark(gpuMeasured, load: gpuLoad)
-            benchmark.gpuAgreement = agreement
-            if agreement >= 0.999 && gpuMeasured.total <= kept.total {
-                runnersUp.append(kept)
-                bestDevice = "gpu"
-                kept = gpuMeasured
-                load = gpuLoad
-            } else {
-                runnersUp.append(gpuMeasured)
+            do {
+                let gpu = try measureInSubprocess(device: "gpu", folder: folder, tries: tries, rival: cpu.measured.total)
+                let agreement = ModelSpeed.agreement(gpu.measured.vectors, cpu.measured.vectors)
+                let valid = ModelSpeed.vectorsValid(gpu.measured.vectors) && agreement >= 0.999
+                compared["gpu"] = fields(gpu.measured, load: gpu.load)
+                compared["agreement"] = agreement
+                benchmark.gpu = deviceBenchmark(gpu.measured, load: gpu.load)
+                benchmark.gpuAgreement = agreement
+                if valid && gpu.measured.total <= kept.total {
+                    runnersUp.append(kept)
+                    bestDevice = "gpu"
+                    kept = gpu.measured
+                    load = gpu.load
+                } else {
+                    runnersUp.append(gpu.measured)
+                }
+            } catch {
+                compared["gpu_error"] = "\(error)"
             }
         }
 
         if npuCandidate {
+            speed.npuChecked = true
+            speed.npuRuntime = IntelNPU.modelInfo.runtime
             do {
                 let npu = try measureInSubprocess(device: "npu", folder: folder, tries: tries)
                 let npuAgreement = ModelSpeed.agreement(npu.measured.vectors, cpu.measured.vectors)
@@ -664,8 +703,6 @@ func modelSpeed(_ args: Arguments) throws {
                 compared["npu_agreement"] = npuAgreement
                 benchmark.npu = deviceBenchmark(npu.measured, load: npu.load)
                 benchmark.npuAgreement = npuAgreement
-                speed.npuChecked = true
-                speed.npuRuntime = IntelNPU.modelInfo.runtime
                 // Prefer the dedicated Intel NPU when it beats CPU and is competitive with (within 1.5x of) an iGPU,
                 // keeping the GPU free and saving power; much faster discrete GPUs still win in Automatic mode.
                 let beatsRival = npu.measured.total <= cpu.measured.total
@@ -686,9 +723,9 @@ func modelSpeed(_ args: Arguments) throws {
     } else {
         let loading = Date()
         let model = try makeEmbedder(textOnly: false, log: log)
+        defer { model.close() }
         load = Date().timeIntervalSince(loading)
         kept = try ModelSpeed.measure(model, tries: tries)
-        model.close()
         if let forced = forcedDevice, ["cpu", "gpu", "npu"].contains(forced) {
             speed.device = forced
             if forced == "npu" {
@@ -701,10 +738,13 @@ func modelSpeed(_ args: Arguments) throws {
                 benchmark.cpu = deviceBenchmark(kept, load: load)
             }
         } else if useIntelNPU {
+            speed.device = "npu"
             benchmark.npu = deviceBenchmark(kept, load: load)
-        } else if LlamaEmbedder.cpuOnly {
+        } else if LlamaEmbedder.cpuOnly || !LlamaEmbedder.hasGPU {
+            speed.device = "cpu"
             benchmark.cpu = deviceBenchmark(kept, load: load)
         } else {
+            speed.device = "gpu"
             benchmark.gpu = deviceBenchmark(kept, load: load)
         }
     }
@@ -716,6 +756,7 @@ func modelSpeed(_ args: Arguments) throws {
     speed.kinds = ModelSpeed.factors(kept.times)
     speed.checks = checks + 1
     speed.doubtful = !kept.steady || close ? true : nil
+    speed.forced = forcedDevice != nil
     speed.benchmark = benchmark
     // What indexing measured on the other device doesn't hold on this one.
     MeasuredCosts.setSpeed(speed, in: folder, forgetTallies: saved.speed?.device.map { $0 != speed.device } ?? false)
@@ -738,7 +779,7 @@ func modelSpeed(_ args: Arguments) throws {
         let label = switch device {
         case "npu": "Intel NPU (OpenVINO)"
         case "gpu": "GPU"
-        default: "processor (faster here than the accelerator)"
+        default: compares ? "processor (faster here than the accelerator)" : "processor"
         }
         print("runs on the \(label)")
     }
@@ -855,11 +896,16 @@ do {
     }
     let args = try Arguments(raw.dropFirst())
     if ["index-service", "worker", "search-service", "download-model"].contains(command)
-        || command == "estimate" && args.flags.contains("--json") {
+        || (command == "estimate" && args.flags.contains("--json"))
+        || (command == "speed" && (args.flags.contains("--json") || args.flags.contains("--measure-only")))
+        || (command == "doctor" && args.flags.contains("--json")) {
         ParentWatch.start()   // an app's helper goes when the app does
     }
     // Apply the chosen device from DIGUP_DEVICE or this machine's speed check (`costs.json`).
-    let forcedDevice = ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?.lowercased()
+    let forcedDevice: String? = ProcessInfo.processInfo.environment["DIGUP_DEVICE"].flatMap {
+        let value = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty ? nil : value
+    }
     if command != "speed" {
         let chosen = forcedDevice ?? MeasuredCosts.load(from: args.indexFolder).speed?.device
         if chosen == "cpu" {
@@ -867,6 +913,10 @@ do {
         } else if chosen == "npu" {
             useIntelNPU = true
         }
+    } else if forcedDevice == "cpu" {
+        LlamaEmbedder.cpuOnly = true
+    } else if forcedDevice == "npu" {
+        useIntelNPU = true
     }
     #if !os(macOS)
     // Queries are a few words: the processor encodes one in hundredths of a second, and starts sooner than a GPU (an RTX
@@ -885,22 +935,23 @@ do {
     case "speed": try speed(args)
     case "eval": try evaluate(args)
     case "index-service":
-        let status = try indexService(args)
-        #if os(Linux)
-        // glibc's exit() flushes the C streams under stdin's lock, which the command reader holds in readLine():
-        // the helper would never end. Its events went straight to the file descriptor; nothing is left to flush.
+        let status = indexService(args)
+        #if os(Linux) || os(Windows)
+        // glibc's and Windows UCRT's exit() flush C streams under stdin's lock, which the command reader holds in
+        // readLine(): the helper can hang or crash on exit. Its events went straight to the file descriptor; nothing
+        // is left to flush.
         _exit(status)
         #else
         exit(status)
         #endif
     case "worker": exit(workerService(args))
     case "search-service": exit(try searchService(args))
-    case "download-model": exit(try downloadModel(args))
+    case "download-model": exit(downloadModel(args))
     default:
         print(usage)
         exit(2)
     }
 } catch {
-    FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+    try? FileHandle.standardError.write(contentsOf: Data("error: \(error)\n".utf8))
     exit(1)
 }

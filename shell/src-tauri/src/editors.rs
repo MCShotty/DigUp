@@ -32,13 +32,15 @@ pub struct Editor {
 
 pub const EDITORS: &[Editor] = &[
     Editor { id: "vscode", name: "Visual Studio Code", programs: &["code", "com.visualstudio.code"],
-             windows: &["Programs/Microsoft VS Code/bin/code.cmd", "Microsoft VS Code/bin/code.cmd"], form: Form::Goto },
+             windows: &["Programs/Microsoft VS Code/Code.exe", "Microsoft VS Code/Code.exe",
+                        "Programs/Microsoft VS Code/bin/code.cmd", "Microsoft VS Code/bin/code.cmd"], form: Form::Goto },
     Editor { id: "cursor", name: "Cursor", programs: &["cursor"],
-             windows: &["Programs/cursor/resources/app/bin/cursor.cmd"], form: Form::Goto },
-    Editor { id: "windsurf", name: "Windsurf", programs: &["windsurf"], windows: &["Programs/Windsurf/bin/windsurf.cmd"],
-             form: Form::Goto },
+             windows: &["Programs/cursor/Cursor.exe", "Programs/cursor/resources/app/bin/cursor.cmd"], form: Form::Goto },
+    Editor { id: "windsurf", name: "Windsurf", programs: &["windsurf"],
+             windows: &["Programs/Windsurf/Windsurf.exe", "Programs/Windsurf/bin/windsurf.cmd"], form: Form::Goto },
     Editor { id: "vscodium", name: "VSCodium", programs: &["codium", "com.vscodium.codium"],
-             windows: &["Programs/VSCodium/bin/codium.cmd", "VSCodium/bin/codium.cmd"], form: Form::Goto },
+             windows: &["Programs/VSCodium/VSCodium.exe", "VSCodium/VSCodium.exe",
+                        "Programs/VSCodium/bin/codium.cmd", "VSCodium/bin/codium.cmd"], form: Form::Goto },
     Editor { id: "zed", name: "Zed", programs: &["zed", "zeditor", "dev.zed.Zed"], windows: &["Programs/Zed/bin/zed.exe"],
              form: Form::Suffix },
     Editor { id: "sublime", name: "Sublime Text", programs: &["subl", "com.sublimetext.three"],
@@ -56,10 +58,65 @@ pub const EDITORS: &[Editor] = &[
     Editor { id: "rider", name: "Rider", programs: &["rider", "rider64"], windows: &[], form: Form::LineFlag },
 ];
 
+/// Returns true if `path` is a Windows batch launcher (`.cmd` or `.bat`) that runs through `cmd.exe`.
+#[cfg(any(windows, test))]
+fn is_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+/// Resolves a VS Code / Cursor / Windsurf / VSCodium `.cmd` wrapper on Windows to its sibling native `.exe` when
+/// installed beside it, avoiding `cmd.exe` altogether (faster and immune to `%VAR%` expansion).
+#[cfg(any(windows, test))]
+fn resolve_native_exe(program: &Path) -> PathBuf {
+    if !is_batch_script(program) {
+        return program.to_path_buf();
+    }
+    let Some(stem) = program.file_stem().and_then(|s| s.to_str()) else {
+        return program.to_path_buf();
+    };
+    let candidates: &[(&str, usize)] = match stem.to_ascii_lowercase().as_str() {
+        "code" => &[("Code.exe", 2)],
+        "cursor" => &[("Cursor.exe", 4), ("Cursor.exe", 2)],
+        "windsurf" => &[("Windsurf.exe", 2)],
+        "codium" => &[("VSCodium.exe", 2)],
+        _ => &[],
+    };
+    for &(exe_name, levels_up) in candidates {
+        let mut dir = Some(program);
+        for _ in 0..levels_up {
+            dir = dir.and_then(Path::parent);
+        }
+        if let Some(candidate) = dir.map(|root| root.join(exe_name)).filter(|p| p.is_file()) {
+            return candidate;
+        }
+    }
+    program.to_path_buf()
+}
+
+/// Guards `.cmd`/`.bat` invocations against `cmd.exe` `%VAR%` environment-variable expansion and newline injection
+/// (which `cmd.exe` performs even inside double-quoted arguments when evaluating `%*`).
+#[cfg(any(windows, test))]
+fn validate_batch_args(program: &Path, args: &[String]) -> std::io::Result<()> {
+    if is_batch_script(program)
+        && args.iter().any(|arg| arg.contains('%') || arg.contains('\r') || arg.contains('\n') || arg.contains('\0'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to pass '%' or control characters to a Windows .cmd/.bat launcher",
+        ));
+    }
+    Ok(())
+}
+
 impl Editor {
     /// Its program, when it's installed: in `folders` (`program_folders()`), or where its installer puts it.
     fn program(&self, folders: &[PathBuf]) -> Option<PathBuf> {
         if let Some(found) = self.programs.iter().find_map(|name| find(name, folders)) {
+            #[cfg(windows)]
+            return Some(resolve_native_exe(&found));
+            #[cfg(not(windows))]
             return Some(found);
         }
         if cfg!(windows) {
@@ -67,7 +124,11 @@ impl Editor {
                 .iter()
                 .filter_map(|variable| std::env::var_os(variable).map(PathBuf::from))
                 .collect();
-            return self.windows.iter().flat_map(|below| bases.iter().map(move |base| base.join(below))).find(|path| path.is_file());
+            return self
+                .windows
+                .iter()
+                .flat_map(|below| bases.iter().map(move |base| base.join(below)))
+                .find(|path| path.is_file());
         }
         None
     }
@@ -85,7 +146,19 @@ impl Editor {
 
     /// Opens `path` at `line` with `program` (this editor's), without waiting for it.
     pub fn open(&self, program: &Path, path: &str, line: u32) -> std::io::Result<()> {
-        crate::launch::start(program, &self.arguments(path, line))
+        #[cfg(windows)]
+        let resolved = resolve_native_exe(program);
+        #[cfg(windows)]
+        let program = resolved.as_path();
+        #[cfg(windows)]
+        let native = path.replace('/', "\\");
+        #[cfg(windows)]
+        let path = native.as_str();
+
+        let args = self.arguments(path, line);
+        #[cfg(windows)]
+        validate_batch_args(program, &args)?;
+        crate::launch::start(program, &args)
     }
 }
 
@@ -108,24 +181,41 @@ fn chosen_in(choice: &str, folders: &[PathBuf]) -> Option<(&'static Editor, Path
     if choice == "default" {
         return None;
     }
-    let mut found = installed_in(folders);
-    let at = found.iter().position(|(editor, _)| editor.id == choice).unwrap_or(0);
-    (!found.is_empty()).then(|| found.swap_remove(at))
+    if !choice.is_empty() {
+        if let Some(editor) = EDITORS.iter().find(|editor| editor.id == choice) {
+            if let Some(program) = editor.program(folders) {
+                return Some((editor, program));
+            }
+        }
+    }
+    EDITORS.iter().find_map(|editor| editor.program(folders).map(|program| (editor, program)))
 }
 
 /// Where programs are: PATH, and on Linux the folders a desktop session's PATH may lack (~/.local/bin, Snap's,
-/// Flatpak's).
+/// Flatpak's, JetBrains Toolbox), plus JetBrains Toolbox scripts on Windows.
 pub fn program_folders() -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
     if cfg!(target_os = "linux") {
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             folders.push(home.join(".local/bin"));
             folders.push(home.join(".local/share/flatpak/exports/bin"));
+            folders.push(home.join(".local/share/JetBrains/Toolbox/scripts"));
         }
         folders.push("/snap/bin".into());
         folders.push("/var/lib/flatpak/exports/bin".into());
     }
-    folders
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            folders.push(local.join(r"JetBrains\Toolbox\scripts"));
+        }
+    }
+    let mut seen = Vec::with_capacity(folders.len());
+    for folder in folders {
+        if !folder.as_os_str().is_empty() && !seen.contains(&folder) {
+            seen.push(folder);
+        }
+    }
+    seen
 }
 
 /// `name` as a program in one of `folders` (with Windows' .exe, .cmd and .bat).
@@ -174,6 +264,27 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), EDITORS.len());
+    }
+
+    #[test]
+    fn guards_cmd_batch_percent_expansion_and_resolves_native_exe() {
+        let cmd = Path::new("/tmp/code.cmd");
+        let exe = Path::new("/tmp/Code.exe");
+        assert!(validate_batch_args(cmd, &["-g".into(), r"C:\Users\me\100%real\main.rs:1".into()]).is_err());
+        assert!(validate_batch_args(cmd, &["-g".into(), r"C:\Users\me\%TEMP%\main.rs:1".into()]).is_err());
+        assert!(validate_batch_args(cmd, &["-g".into(), r"C:\Users\me\my app\main.rs:1".into()]).is_ok());
+        assert!(validate_batch_args(exe, &["-g".into(), r"C:\Users\me\%TEMP%\main.rs:1".into()]).is_ok());
+
+        let root = std::env::temp_dir().join(format!("digup-editor-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let code_cmd = bin.join("code.cmd");
+        let code_exe = root.join("Code.exe");
+        std::fs::write(&code_cmd, "@echo off\n").unwrap();
+        std::fs::write(&code_exe, "exe").unwrap();
+        assert_eq!(resolve_native_exe(&code_cmd), code_exe);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]

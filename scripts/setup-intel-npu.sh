@@ -1,19 +1,18 @@
 #!/bin/bash
-# Sets up DigUp's Intel NPU embedding worker (EmbeddingGemma 2 via LiteRT-LM + OpenVINO) on Linux or Windows
-# (Git Bash). Installs dependencies into worker/intel-npu/.venv using `uv` (or `python3 -m venv` + pip) and
-# optionally stages a self-contained `npu-worker/` directory for packaging.
+# Sets up DigUp's Intel NPU embedding worker (EmbeddingGemma 2 via OpenVINO) on Linux or Windows (Git Bash).
+# Without --stage, installs dependencies into worker/intel-npu/.venv using `uv` (or `python3 -m venv` + pip).
+# With --stage DIR, stages a self-contained, relocatable `npu-worker/` directory (flattened standalone CPython 3.12 in
+# DIR/python with packages installed directly into its site-packages — no .venv or pyvenv.cfg) for packaging.
 #
 # Usage:
-#   scripts/setup-intel-npu.sh [--linux-sdk] [--stage DIR] [--no-probe]
+#   scripts/setup-intel-npu.sh [--stage DIR] [--no-probe]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LINUX_SDK=0
 STAGE=""
 PROBE=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --linux-sdk) LINUX_SDK=1; shift ;;
     --stage) STAGE="${2:?--stage needs a directory}"; shift 2 ;;
     --no-probe) PROBE=0; shift ;;
     -h|--help)
@@ -27,8 +26,94 @@ done
 WORKER_DIR="$PWD/worker/intel-npu"
 VENV="$WORKER_DIR/.venv"
 OS=$(uname -s)
-
+IS_WINDOWS=0
 if [[ $OS == MINGW* || $OS == MSYS* ]]; then
+  IS_WINDOWS=1
+fi
+
+native_path() {
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+PYPROJECT="$WORKER_DIR/pyproject.toml"
+PYPROJECT_NATIVE=$(native_path "$PYPROJECT")
+
+# Avoid interference from any active virtual environment or conflicting uv preference vars.
+unset VIRTUAL_ENV CONDA_PREFIX UV_PYTHON_PREFERENCE UV_NO_MANAGED_PYTHON
+
+if [[ -n $STAGE ]]; then
+  if ! command -v uv > /dev/null 2>&1; then
+    echo "error: --stage requires uv (https://docs.astral.sh/uv/) to bundle a standalone, relocatable Python 3.12 runtime" >&2
+    exit 1
+  fi
+  export UV_SYSTEM_CERTS=true
+  export UV_NATIVE_TLS=true
+  export UV_LINK_MODE=copy
+  export UV_PYTHON_DOWNLOADS=automatic
+  # Enforce uv-managed standalone CPython (equivalent to --python-preference only-managed in uv 0.13+).
+  export UV_MANAGED_PYTHON=1
+
+  TMP_PY=$(mktemp -d)
+  trap 'rm -rf "$TMP_PY"' EXIT
+  TMP_PY_NATIVE=$(native_path "$TMP_PY")
+
+  echo "Staging self-contained Intel NPU worker into $STAGE..."
+  UV_PYTHON_INSTALL_DIR="$TMP_PY_NATIVE" uv python install --no-bin --no-registry --managed-python 3.12
+  MANAGED_PY=$(UV_PYTHON_INSTALL_DIR="$TMP_PY_NATIVE" uv python find --no-project --managed-python --no-python-downloads 3.12 | tr -d '\r')
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    MANAGED_PY=$(cygpath -u "$MANAGED_PY")
+  fi
+  PY_HOME=$("$MANAGED_PY" -c 'import os, sys; print(os.path.realpath(sys.base_prefix))' | tr -d '\r')
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    PY_HOME=$(cygpath -u "$PY_HOME")
+  fi
+
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE"
+  cp "$WORKER_DIR/digup_npu_worker.py" "$PYPROJECT" "$STAGE/"
+  # Flatten standalone CPython directly into $STAGE/python (matches IntelNPU.pythonExecutable: python/python.exe or python/bin/python3).
+  cp -a "$PY_HOME" "$STAGE/python"
+
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    STAGE_PYTHON="$STAGE/python/python.exe"
+  else
+    STAGE_PYTHON="$STAGE/python/bin/python3"
+  fi
+  if [[ ! -x "$STAGE_PYTHON" ]]; then
+    echo "error: staged standalone Python executable not found at $STAGE_PYTHON" >&2
+    exit 1
+  fi
+
+  uv pip install --python "$(native_path "$STAGE_PYTHON")" --break-system-packages --link-mode copy -r "$PYPROJECT_NATIVE"
+
+  # Verify the staged bundle is genuinely relocatable (no pyvenv.cfg, no absolute symlinks, isolated -I imports work).
+  if find "$STAGE" -name 'pyvenv.cfg' | grep -q .; then
+    echo "error: staged NPU worker unexpectedly contains pyvenv.cfg" >&2
+    exit 1
+  fi
+  if [[ $IS_WINDOWS -eq 0 ]]; then
+    ABS_LINKS=$(find "$STAGE/python" -type l -lname '/*' || true)
+    if [[ -n $ABS_LINKS ]]; then
+      echo "error: staged NPU worker contains non-relocatable absolute symlinks:" >&2
+      echo "$ABS_LINKS" >&2
+      exit 1
+    fi
+  fi
+  "$STAGE_PYTHON" -I -c "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+
+  if [[ $PROBE -eq 1 ]]; then
+    echo "Probing Intel NPU availability:"
+    "$STAGE_PYTHON" -I "$STAGE/digup_npu_worker.py" --probe || true
+  fi
+  echo "Done staging Intel NPU worker in $STAGE."
+  exit 0
+fi
+
+if [[ $IS_WINDOWS -eq 1 ]]; then
   PYTHON="$VENV/Scripts/python.exe"
 else
   PYTHON="$VENV/bin/python"
@@ -38,38 +123,32 @@ echo "Setting up Intel NPU worker in $VENV..."
 if command -v uv > /dev/null 2>&1; then
   export UV_SYSTEM_CERTS=true
   export UV_NATIVE_TLS=true
-  if [[ -n $STAGE ]]; then
-    export UV_PYTHON_INSTALL_DIR="$WORKER_DIR/python"
-    export UV_PYTHON_DOWNLOADS=automatic
-  fi
-  uv venv --python 3.12 ${STAGE:+--relocatable} "$VENV"
-  PKGS=(
-    "openvino>=2026.4.0"
-    "tokenizers>=0.20"
-    "numpy>=2.0"
-    "pillow>=10.0"
-  )
-  uv pip install --python "$PYTHON" "${PKGS[@]}"
+  export UV_LINK_MODE=copy
+  export UV_PYTHON_DOWNLOADS=automatic
+  export UV_MANAGED_PYTHON=1
+  uv venv --no-project --python 3.12 --managed-python --clear "$(native_path "$VENV")"
+  uv pip install --python "$(native_path "$PYTHON")" -r "$PYPROJECT_NATIVE"
 else
   PY_SYS=$(command -v python3 || command -v python || true)
   if [[ -z $PY_SYS ]]; then
     echo "error: install uv (https://docs.astral.sh/uv/) or Python 3.11+ first" >&2
     exit 1
   fi
-  "$PY_SYS" -m venv "$VENV"
+  "$PY_SYS" -m venv --clear "$VENV"
   "$PYTHON" -m pip install --upgrade pip
-  "$PYTHON" -m pip install "openvino>=2026.4.0" "tokenizers>=0.20" "numpy>=2.0" "pillow>=10.0"
-fi
-
-if [[ -n $STAGE ]]; then
-  echo "Staging Intel NPU worker into $STAGE..."
-  rm -rf "$STAGE"
-  mkdir -p "$STAGE"
-  cp "$WORKER_DIR/digup_npu_worker.py" "$WORKER_DIR/pyproject.toml" "$STAGE/"
-  cp -a "$VENV" "$STAGE/.venv"
-  if [[ -d "$WORKER_DIR/python" ]]; then
-    cp -a "$WORKER_DIR/python" "$STAGE/python"
+  DEPS_RAW=$("$PYTHON" -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    for dep in tomllib.load(f)["project"]["dependencies"]:
+        print(dep)' "$PYPROJECT_NATIVE" | tr -d '\r')
+  PKGS=()
+  while IFS= read -r dep; do
+    [[ -n $dep ]] && PKGS+=("$dep")
+  done <<< "$DEPS_RAW"
+  if [[ ${#PKGS[@]} -eq 0 ]]; then
+    echo "error: no [project].dependencies found in $PYPROJECT" >&2
+    exit 1
   fi
+  "$PYTHON" -m pip install "${PKGS[@]}"
 fi
 
 if [[ $PROBE -eq 1 ]]; then

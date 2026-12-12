@@ -19,6 +19,8 @@ public enum Rules {
         ".git", "package.json", "Package.swift", "pyproject.toml", "setup.py", "requirements.txt", "Cargo.toml",
         "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", "composer.json", "CMakeLists.txt",
     ]
+    /// Visible project markers (detected directly during crawling without re-listing directories).
+    static let visibleProjectMarkers: Set<String> = Set(projectMarkers.filter { !$0.hasPrefix(".") })
     static let projectBundleExtensions: Set<String> = ["xcodeproj", "xcworkspace"]
 
     static let docExtensions: Set<String> = [
@@ -82,7 +84,10 @@ public enum Rules {
             return .skip("minified")
         }
         if ["license", "licence", "copying", "notice"].contains(where: lower.hasPrefix) { return .skip("license") }
-        if (ext == "ts" || ext == "mts"), isMPEGTransportStream(url) { return .ignore }   // a video
+        if ext == "ts" || ext == "mts" {
+            if FileSystem.info(of: url.path)?.dataless == true { return .skip("in the cloud, not downloaded") }
+            if isMPEGTransportStream(url) { return .ignore }   // a video
+        }
         if sourceExtensions.contains(ext) || codeTextExtensions.contains(ext) || ext == "ipynb"
             || codeFileNames.contains(name) || name.hasPrefix("Dockerfile") {
             return .index(.code)
@@ -114,6 +119,7 @@ public enum Rules {
 
     /// MPEG-TS packets start with 0x47 every 188 bytes (or every 192 with a 4-byte timecode, as in .m2ts / AVCHD .mts).
     static func isMPEGTransportStream(_ url: URL) -> Bool {
+        guard let info = FileSystem.info(of: url.path), info.isRegular, !info.dataless else { return false }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: 600), data.count >= 400 else { return false }
@@ -134,17 +140,36 @@ public enum Rules {
     }
 
     /// Whether a change the folder watcher reports at `path` is where the crawl of `root` goes: not inside a folder it
-    /// skips (hidden, .noindex and developer folders, ~/Library, the skipped ones). A change anywhere else asks for a
-    /// sync that finds nothing new. With the home folder chosen, that's DigUp's own writes too: its index and its log
-    /// live under ~/Library, and the log line about a change is a change again.
+    /// skips (hidden, .noindex and developer folders, ~/Library on macOS, the skipped ones). A change anywhere else
+    /// asks for a sync that finds nothing new. With the home folder chosen, that's DigUp's own writes too: its index
+    /// and its log live under ~/Library, and the log line about a change is a change again.
     public static func isWalked(_ path: String, root: String, home: String, excluded: [String]) -> Bool {
-        guard path == root || FolderSelection.isInside(path, root) else { return false }
-        if isCacheDirectory(URL(fileURLWithPath: root)) { return false }
-        var folder = root
-        for part in path.dropFirst(root.count).split(separator: "/") {
-            folder += "/" + part
+        let normPath = FolderSelection.normalizedPath(path)
+        let normRoot = FolderSelection.normalizedPath(root)
+        guard FolderSelection.samePath(normPath, normRoot) || FolderSelection.isInside(normPath, normRoot) else {
+            return false
+        }
+        if isCacheDirectory(URL(fileURLWithPath: normRoot)) { return false }
+        if FolderSelection.samePath(normPath, normRoot) { return true }
+        let drop = normRoot.hasSuffix("/") ? normRoot.count : normRoot.count + 1
+        let parts = normPath.dropFirst(drop).split(separator: "/")
+        guard !parts.isEmpty else { return true }
+        var folder = normRoot
+        for part in parts.dropLast() {
+            folder = folder == "/" ? "/" + part : (folder.hasSuffix("/") ? folder + part : folder + "/" + part)
             if part.hasPrefix(".")
                 || skipReason(forFolder: URL(fileURLWithPath: folder), home: home, excluded: excluded) != nil {
+                return false
+            }
+        }
+        let last = parts.last!
+        if last.hasPrefix(".") { return false }
+        if excluded.contains(where: { FolderSelection.samePath(normPath, $0) || FolderSelection.isInside(normPath, $0) }) {
+            return false
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: normPath, isDirectory: &isDir), isDir.boolValue {
+            if skipReason(forFolder: URL(fileURLWithPath: normPath), home: home, excluded: excluded) != nil {
                 return false
             }
         }
@@ -156,8 +181,15 @@ public enum Rules {
         if skippedFolderNames.contains(name) { return "developer folder" }
         if name.hasSuffix(".noindex") { return ".noindex folder" }
         if isCacheDirectory(url) { return "cache folder" }
-        if url.path == home + "/Library" { return "~/Library" }
-        if excluded.contains(where: { url.path == $0 || url.path.hasPrefix($0 + "/") }) { return "excluded folder" }
+        let folderPath = FolderSelection.normalizedPath(url.path)
+        #if os(macOS)
+        if !home.isEmpty, FolderSelection.samePath(folderPath, FolderSelection.normalizedPath(home) + "/Library") {
+            return "~/Library"
+        }
+        #endif
+        if excluded.contains(where: { FolderSelection.samePath(folderPath, $0) || FolderSelection.isInside(folderPath, $0) }) {
+            return "excluded folder"
+        }
         return nil
     }
 
@@ -172,10 +204,11 @@ public enum Rules {
     }
 
     static func isProjectRoot(_ folder: String) -> Bool {
+        let base = FolderSelection.normalizedPath(folder)
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        if projectMarkers.contains(where: { FileSystem.info(of: prefix + $0) != nil }) { return true }
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return false }
-        let set = Set(names)
-        return projectMarkers.contains(where: set.contains)
-            || names.contains { projectBundleExtensions.contains(($0 as NSString).pathExtension) }
+        return names.contains { projectBundleExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
     }
 
     static let cameraPrefixes = ["img", "dsc", "pxl", "mvimg", "vid", "gopr", "dji", "photo", "whatsapp", "screenshot"]
@@ -200,7 +233,8 @@ public enum Rules {
     static func datasetFolders(_ files: [(folder: String, stem: String, kind: FileKind)], roots: Set<String>,
                                minimum: Int = 300) -> [String: Int] {
         var groups: [String: [String]] = [:]
-        for file in files where [.image, .audio, .video].contains(file.kind) && !roots.contains(file.folder) {
+        for file in files where [.image, .audio, .video].contains(file.kind)
+            && !roots.contains(FolderSelection.normalizedPath(file.folder)) {
             groups["\(file.folder)\u{0}\(file.kind.rawValue)", default: []].append(file.stem)
         }
         var datasets: [String: Int] = [:]

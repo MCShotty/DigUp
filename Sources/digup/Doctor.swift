@@ -2,21 +2,29 @@ import DigUpKit
 import Foundation
 import LlamaRuntime
 
-/// `digup doctor [--json] [--index DIR] [--models DIR] [--logs DIR]`: one-shot diagnostic and performance snapshot
-/// covering hardware/NPU probe, models, OpenVINO NPU blob cache, ffmpeg, index & failed files, saved benchmarks,
-/// measured real-world indexing costs, and recent log tails.
+/// `digup doctor [--json] [--fast] [--index DIR] [--models DIR] [--logs DIR]`: one-shot diagnostic and performance
+/// snapshot covering hardware/NPU probe, models, OpenVINO NPU blob cache, ffmpeg, index & failed files, saved
+/// benchmarks, measured real-world indexing costs, and recent log tails.
 func doctor(_ args: Arguments) throws {
     let env = ProcessInfo.processInfo.environment
     let indexFolder = args.indexFolder
-    let modelsFolder = args.values["--models"].map(Arguments.folderURL) ?? ModelFiles.installed
-    let logsFolder = args.values["--logs"].map(Arguments.folderURL) ?? defaultLogsFolder()
+    let modelsFolder = args.values["--models"].map(Arguments.folderURL)
+        ?? env["DIGUP_MODELS"].flatMap { $0.isEmpty ? nil : Arguments.folderURL($0) }
+        ?? ModelFiles.installed
+    let logsFolder = args.values["--logs"].map(Arguments.folderURL) ?? defaultLogsFolder(indexFolder: indexFolder)
     let jsonMode = args.flags.contains("--json")
+    let fastMode = args.flags.contains("--fast")
     let fm = FileManager.default
 
     let costs = MeasuredCosts.load(from: indexFolder)
-    let forcedDevice = env["DIGUP_DEVICE"]?.lowercased()
+    let forcedDevice: String? = env["DIGUP_DEVICE"].flatMap {
+        let value = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty ? nil : value
+    }
+    let llamaHasGPU: Bool? = fastMode ? nil : LlamaEmbedder.hasGPU
+    let reportedHasGPU = llamaHasGPU ?? (costs.speed?.benchmark?.gpu != nil || costs.speed?.device == "gpu")
     let activeDevice = forcedDevice ?? costs.speed?.device
-        ?? (useIntelNPU ? "npu" : ((!LlamaEmbedder.cpuOnly && LlamaEmbedder.hasGPU) ? "gpu" : "cpu"))
+        ?? (useIntelNPU ? "npu" : ((!LlamaEmbedder.cpuOnly && reportedHasGPU) ? "gpu" : "cpu"))
 
     // 1. Intel NPU hardware + OpenVINO probe + worker bootstrap status
     let detectedNPU = IntelNPU.detect(environment: env)
@@ -24,7 +32,7 @@ func doctor(_ args: Arguments) throws {
     let workerPython = workerDir.flatMap { IntelNPU.pythonExecutable(in: $0, environment: env) }
     let stampFile = IntelNPU.installedWorkerDirectory.appendingPathComponent(".ready")
     let installedStamp = (try? String(contentsOf: stampFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let probe: IntelNPU.ProbeResult? = (detectedNPU != nil || workerDir != nil)
+    let probe: IntelNPU.ProbeResult? = (!fastMode && detectedNPU != nil && workerPython != nil)
         ? IntelNPU.probe(workerDir: workerDir, environment: env)
         : nil
 
@@ -72,51 +80,60 @@ func doctor(_ args: Arguments) throws {
         "exists": false,
     ]
     let mainDB = indexFolder.appendingPathComponent(IndexStore.mainFile)
-    if fm.fileExists(atPath: mainDB.path), let store = try? IndexStore(directory: indexFolder) {
-        let counts = try? store.counts()
-        let unfinished = try? store.unfinishedCount()
-        let failed = (try? store.failedFiles(limit: 15)) ?? []
+    if fm.fileExists(atPath: mainDB.path) {
         let dbBytes = ["", "-wal", "-shm"].reduce(Int64(0)) { sum, suffix in
             sum + FileFetcher.size(of: URL(fileURLWithPath: mainDB.path + suffix))
         }
-        var totalFiles = 0, searchable = 0, pending = 0, failedCount = 0, skipped = 0
-        var byKind: [String: [String: Int]] = [:]
-        if let counts {
-            for (kind, states) in counts.byKindAndState {
-                byKind[kind] = states
-                for (state, count) in states {
-                    totalFiles += count
-                    if state == "done" || state == "partial" { searchable += count }
-                    if state == "pending" { pending += count }
-                    if state == "failed" { failedCount += count }
-                    if state == "skipped" { skipped += count }
+        do {
+            let store = try IndexStore(directory: indexFolder)
+            let counts = try? store.counts()
+            let failed = (try? store.failedFiles(limit: 15)) ?? []
+            var totalFiles = 0, searchable = 0, pending = 0, failedCount = 0, skipped = 0
+            var byKind: [String: [String: Int]] = [:]
+            if let counts {
+                for (kind, states) in counts.byKindAndState {
+                    byKind[kind] = states
+                    for (state, count) in states {
+                        totalFiles += count
+                        if state == "done" || state == "partial" { searchable += count }
+                        if state == "pending" { pending += count }
+                        if state == "failed" { failedCount += count }
+                        if state == "skipped" { skipped += count }
+                    }
                 }
             }
+            indexInfo = [
+                "folder": indexFolder.path,
+                "exists": true,
+                "bytes": dbBytes,
+                "files": totalFiles,
+                "searchable": searchable,
+                "pending": pending,
+                "failed": failedCount,
+                "skipped": skipped,
+                "vectors": counts?.vectors ?? 0,
+                "segments": counts?.segments ?? 0,
+                "unfinished_files": counts?.unfinished ?? 0,
+                "unfinished_units": counts?.left ?? 0,
+                "vector_source": (try? store.meta("vector_source")) ?? "",
+                "by_kind": byKind,
+                "failed_files": failed.map { item -> [String: Any] in
+                    [
+                        "path": item.path,
+                        "name": URL(fileURLWithPath: item.path).lastPathComponent,
+                        "kind": item.kind.rawValue,
+                        "detail": item.detail ?? "",
+                    ]
+                },
+            ]
+        } catch {
+            indexInfo = [
+                "folder": indexFolder.path,
+                "exists": true,
+                "bytes": dbBytes,
+                "error": "\(error)",
+            ]
         }
-        indexInfo = [
-            "folder": indexFolder.path,
-            "exists": true,
-            "bytes": dbBytes,
-            "files": totalFiles,
-            "searchable": searchable,
-            "pending": pending,
-            "failed": failedCount,
-            "skipped": skipped,
-            "vectors": counts?.vectors ?? 0,
-            "segments": counts?.segments ?? 0,
-            "unfinished_files": unfinished?.files ?? (counts?.unfinished ?? 0),
-            "unfinished_units": unfinished?.left ?? 0,
-            "vector_source": (try? store.meta("vector_source")) ?? "",
-            "by_kind": byKind,
-            "failed_files": failed.map { item -> [String: Any] in
-                [
-                    "path": item.path,
-                    "name": URL(fileURLWithPath: item.path).lastPathComponent,
-                    "kind": item.kind.rawValue,
-                    "detail": item.detail ?? "",
-                ]
-            },
-        ]
     }
     let stoppedURL = StoppedFile.location(in: indexFolder)
     if let data = try? Data(contentsOf: stoppedURL),
@@ -133,27 +150,30 @@ func doctor(_ args: Arguments) throws {
         "npu_runtime": costs.speed?.npuRuntime ?? "",
     ]
     if let bench = costs.speed?.benchmark {
+        func safeMS(_ seconds: Double) -> Int {
+            seconds.isFinite ? Int((seconds * 1000).rounded()) : 0
+        }
         func deviceDict(_ d: MeasuredCosts.DeviceBenchmark?) -> Any {
             guard let d else { return NSNull() }
             return [
-                "text_ms": Int((d.text * 1000).rounded()),
-                "picture_ms": Int((d.picture * 1000).rounded()),
-                "frame_ms": Int((d.frame * 1000).rounded()),
-                "screen_ms": Int((d.screen * 1000).rounded()),
-                "sound_ms": Int((d.sound * 1000).rounded()),
-                "load_s": (d.load * 100).rounded() / 100,
+                "text_ms": safeMS(d.text),
+                "picture_ms": safeMS(d.picture),
+                "frame_ms": safeMS(d.frame),
+                "screen_ms": safeMS(d.screen),
+                "sound_ms": safeMS(d.sound),
+                "load_s": d.load.isFinite ? (d.load * 100).rounded() / 100 : 0,
             ]
         }
-        var bDict: [String: Any] = ["measured_at": bench.measuredAt]
+        var bDict: [String: Any] = ["measured_at": bench.measuredAt.isFinite ? bench.measuredAt : 0]
         if bench.npu != nil { bDict["npu"] = deviceDict(bench.npu) }
         if bench.gpu != nil { bDict["gpu"] = deviceDict(bench.gpu) }
         if bench.cpu != nil { bDict["cpu"] = deviceDict(bench.cpu) }
-        if let a = bench.npuAgreement { bDict["npu_agreement"] = a }
-        if let a = bench.gpuAgreement { bDict["gpu_agreement"] = a }
+        if let a = bench.npuAgreement, a.isFinite { bDict["npu_agreement"] = a }
+        if let a = bench.gpuAgreement, a.isFinite { bDict["gpu_agreement"] = a }
         perfInfo["benchmark"] = bDict
     }
     var talliesInfo: [String: Any] = [:]
-    for (name, tally) in costs.tallies where tally.units > 0 {
+    for (name, tally) in costs.tallies where tally.units > 0 && tally.units.isFinite && tally.seconds.isFinite {
         talliesInfo[name] = [
             "units": (tally.units * 10).rounded() / 10,
             "seconds": (tally.seconds * 100).rounded() / 100,
@@ -161,16 +181,30 @@ func doctor(_ args: Arguments) throws {
         ]
     }
     perfInfo["tallies"] = talliesInfo
-    if let pace = costs.pace { perfInfo["pace"] = (pace * 100).rounded() / 100 }
+    if let pace = costs.pace, pace.isFinite { perfInfo["pace"] = (pace * 100).rounded() / 100 }
 
     // 5. Log tails
+    #if os(macOS)
+    let logSources: [(String, URL)] = [
+        ("app.log", indexFolder.appendingPathComponent("app.log")),
+        ("indexer.log", indexFolder.appendingPathComponent("indexer.log")),
+        ("worker.log", indexFolder.appendingPathComponent("worker.log")),
+        ("worker-query.log", indexFolder.appendingPathComponent("worker-query.log")),
+        ("index.log", logsFolder.appendingPathComponent("index.log")),
+        ("search.log", logsFolder.appendingPathComponent("search.log")),
+        ("speed.log", logsFolder.appendingPathComponent("speed.log")),
+        ("model.log", logsFolder.appendingPathComponent("model.log")),
+    ]
+    #else
     let logSources: [(String, URL)] = [
         ("worker.log", indexFolder.appendingPathComponent("worker.log")),
         ("worker-query.log", indexFolder.appendingPathComponent("worker-query.log")),
         ("index.log", logsFolder.appendingPathComponent("index.log")),
+        ("search.log", logsFolder.appendingPathComponent("search.log")),
         ("speed.log", logsFolder.appendingPathComponent("speed.log")),
         ("model.log", logsFolder.appendingPathComponent("model.log")),
     ]
+    #endif
     var logsInfo: [String: Any] = [:]
     for (name, url) in logSources {
         let size = FileFetcher.size(of: url)
@@ -216,7 +250,7 @@ func doctor(_ args: Arguments) throws {
         "active_device": activeDevice,
         "forced_device": forcedDevice ?? "",
         "llama_runtime": LlamaEmbedder.buildTag,
-        "llama_has_gpu": LlamaEmbedder.hasGPU,
+        "llama_has_gpu": reportedHasGPU,
         "npu_runtime": IntelNPU.modelInfo.runtime,
         "tools": [
             "ffmpeg": MediaExtractorControl.ffmpegPath ?? "",
@@ -240,10 +274,11 @@ func doctor(_ args: Arguments) throws {
     }
 
     // Human-readable one-shot summary
+    let gpuLabel = llamaHasGPU.map(String.init) ?? "skipped (--fast)"
     print("=== DigUp Doctor ===")
     print("platform:      \(platformLabel()) · \(formatByteCount(Int64(ProcessInfo.processInfo.physicalMemory))) RAM")
     print("device:        \(activeDevice)\(forcedDevice.map { " (forced via DIGUP_DEVICE=\($0))" } ?? "")")
-    print("runtimes:      llama.cpp \(LlamaEmbedder.buildTag) (gpu=\(LlamaEmbedder.hasGPU)) · \(IntelNPU.modelInfo.runtime)")
+    print("runtimes:      llama.cpp \(LlamaEmbedder.buildTag) (gpu=\(gpuLabel)) · \(IntelNPU.modelInfo.runtime)")
     print("tools:         ffmpeg=\(MediaExtractorControl.ffmpegPath ?? "missing") · ffprobe=\(MediaExtractorControl.ffprobePath ?? "missing")")
     if let detectedNPU {
         print("intel npu:     \(detectedNPU.name) (\(detectedNPU.generation.rawValue))")
@@ -263,7 +298,9 @@ func doctor(_ args: Arguments) throws {
     print("  intel-npu:   \(npuModels["present"] ?? 0)/\(npuModels["total"] ?? 0) (\(formatByteCount(npuModels["bytes"] as? Int64 ?? 0)))")
 
     print("index:         \(tilde(indexFolder.path))")
-    if (indexInfo["exists"] as? Bool) == true {
+    if let err = indexInfo["error"] as? String {
+        print("  error:       \(err)")
+    } else if (indexInfo["exists"] as? Bool) == true {
         print("  stats:       \(indexInfo["searchable"] ?? 0)/\(indexInfo["files"] ?? 0) searchable · \(indexInfo["pending"] ?? 0) pending · \(indexInfo["failed"] ?? 0) failed · \(indexInfo["vectors"] ?? 0) vectors (\(formatByteCount(indexInfo["bytes"] as? Int64 ?? 0)))")
         if let failedList = indexInfo["failed_files"] as? [[String: Any]], !failedList.isEmpty {
             print("  failed files:")
@@ -294,7 +331,8 @@ func doctor(_ args: Arguments) throws {
     }
     if !costs.tallies.isEmpty {
         print("measured indexing:")
-        for (name, tally) in costs.tallies.sorted(by: { $0.key < $1.key }) where tally.units > 0 {
+        for (name, tally) in costs.tallies.sorted(by: { $0.key < $1.key })
+            where tally.units > 0 && tally.units.isFinite && tally.seconds.isFinite {
             let label = name.padding(toLength: 12, withPad: " ", startingAt: 0)
             print(String(format: "  %@ %4.0f ms/unit (%.0f units)", label,
                          tally.seconds / tally.units * 1000, tally.units))
@@ -310,7 +348,7 @@ func doctor(_ args: Arguments) throws {
     }
 }
 
-private func defaultLogsFolder() -> URL {
+private func defaultLogsFolder(indexFolder: URL) -> URL {
     #if os(Windows)
     let local = ProcessInfo.processInfo.environment["LOCALAPPDATA"]
         .map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AppData/Local")
@@ -320,7 +358,7 @@ private func defaultLogsFolder() -> URL {
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share")
     return data.appendingPathComponent("com.abdurrahim.DigUp/logs")
     #else
-    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DigUp")
+    return indexFolder
     #endif
 }
 

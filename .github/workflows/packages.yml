@@ -16,7 +16,7 @@ on:
         description: Branch or tag to build
         default: main
       bundle_npu:
-        description: Bundle the LiteRT-LM + OpenVINO Intel NPU Python worker
+        description: Bundle the OpenVINO Intel NPU Python worker
         type: boolean
         default: false
 
@@ -85,11 +85,8 @@ jobs:
         with:
           path: Vendor/ffmpeg
           key: ffmpeg-linux-${{ hashFiles('scripts/build-ffmpeg.sh') }}
-      - name: uv (Intel NPU worker)
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         if: ${{ inputs.bundle_npu }}
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1   # Tauri's AppImage tools are AppImages, and a container has no FUSE
@@ -133,7 +130,7 @@ jobs:
       - name: Tools
         run: |
           apt-get update -q
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates xvfb xauth dbus
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates xvfb xauth dbus jq
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
@@ -206,7 +203,40 @@ jobs:
         with:
           swift-version: swift-6.4.0-release
           swift-build: 6.4.0-RELEASE
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: MSVC developer environment
+        # Invokes vswhere + vcvars64.bat directly instead of ilammy/msvc-dev-cmd (still on deprecated Node.js 20).
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with C++ x64 tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $bat = Join-Path $env:RUNNER_TEMP "vcvars64-export.cmd"
+          "@echo off`r`ncall `"$vcvars`" 1>&2 || exit /b 1`r`nset" | Set-Content -Path $bat -Encoding ascii
+          $lines = & $bat
+          Remove-Item -LiteralPath $bat -Force -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat exited $LASTEXITCODE" }
+          foreach ($line in $lines) {
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $k = $line.Substring(0, $idx)
+            $v = $line.Substring($idx + 1)
+            $ku = $k.ToUpperInvariant()
+            if ($ku -eq 'PROMPT') { continue }
+            if ($before.ContainsKey($ku) -and $before[$ku] -eq $v) { continue }
+            if ($ku -eq 'PATH') {
+              $oldSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+              foreach ($p in ($before['PATH'] -split ';')) { if ($p) { [void]$oldSet.Add($p) } }
+              $added = @($v -split ';' | Where-Object { $_ -and -not $oldSet.Contains($_) })
+              if ($added.Count -gt 0) {
+                $added | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            } else {
+              "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
       - name: Vulkan SDK
         shell: bash
         run: |
@@ -218,12 +248,8 @@ jobs:
           "$temp/vulkansdk.exe" --root "C:\\VulkanSDK\\$version" --accept-licenses --default-answer --confirm-command install
           echo "VULKAN_SDK=C:\\VulkanSDK\\$version" >> "$GITHUB_ENV"
           echo "C:\\VulkanSDK\\$version\\Bin" >> "$GITHUB_PATH"
-      - name: uv (Intel NPU worker)
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         if: ${{ inputs.bundle_npu }}
-        shell: pwsh
-        run: |
-          irm https://astral.sh/uv/install.ps1 | iex
-          echo "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build
         shell: bash
         run: |

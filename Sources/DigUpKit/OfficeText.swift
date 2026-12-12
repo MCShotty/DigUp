@@ -23,7 +23,7 @@ enum OfficeText {
         return out.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func isCompoundFile(_ url: URL) -> Bool {
+    static func isCompoundFile(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         return (try? handle.read(upToCount: 8)).map(Array.init) == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
@@ -75,7 +75,7 @@ enum OfficeText {
                 switch local(name) {
                 case "si": strings.append(current)
                 case "t": inText = false
-                case "rPh": phonetic -= 1
+                case "rPh": phonetic = max(0, phonetic - 1)
                 default: break
                 }
             case .text(let range, let raw):
@@ -121,7 +121,7 @@ enum OfficeText {
                 case "v": inValue = false
                 case "is": inline = false
                 case "t": inText = false
-                case "rPh": phonetic -= 1
+                case "rPh": phonetic = max(0, phonetic - 1)
                 default: break
                 }
             case .text(let range, let raw):
@@ -172,7 +172,7 @@ enum OfficeText {
             case .close(let name):
                 switch local(name) {
                 case "t": inText = false
-                case "fld": field -= 1
+                case "fld": field = max(0, field - 1)
                 case "p":
                     let line = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !line.isEmpty { out.line(line) }
@@ -255,11 +255,12 @@ enum OfficeText {
                     if !text.isEmpty, !boolean { row.append(text) }
                     inCell = false
                 case "p", "h":
-                    inParagraph -= 1
+                    inParagraph = max(0, inParagraph - 1)
                     let text = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+                    paragraph = ""
                     if text.isEmpty { break }
                     if inCell { cell += (cell.isEmpty ? "" : " ") + text } else { out.line(text) }
-                case "creator", "date": skipped -= 1
+                case "creator", "date": skipped = max(0, skipped - 1)
                 default: break
                 }
             case .text(let range, let raw):
@@ -287,11 +288,11 @@ enum OfficeText {
             case .close(let name):
                 switch local(name) {
                 case "p", "h":
-                    inParagraph -= 1
+                    inParagraph = max(0, inParagraph - 1)
                     let text = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !text.isEmpty { out.line(text) }
                     paragraph = ""
-                case "page-number", "date-time", "creator", "date": skipped -= 1
+                case "page-number", "date-time", "creator", "date": skipped = max(0, skipped - 1)
                 default: break
                 }
             case .text(let range, let raw):
@@ -303,7 +304,7 @@ enum OfficeText {
     // MARK: Helpers
 
     /// A tag's name without its namespace prefix ("a:t" → "t"): writers don't all use the same prefixes.
-    private static func local(_ name: String) -> Substring {
+    static func local(_ name: String) -> Substring {
         name.lastIndex(of: ":").map { name[name.index(after: $0)...] } ?? name[...]
     }
 
@@ -348,6 +349,11 @@ struct XMLScanner {
         case text(Range<Int>, raw: Bool)
     }
 
+    private static let cdataStart: [UInt8] = Array("<![CDATA[".utf8)
+    private static let cdataEnd: [UInt8] = Array("]]>".utf8)
+    private static let commentStart: [UInt8] = Array("<!--".utf8)
+    private static let commentEnd: [UInt8] = Array("-->".utf8)
+
     private let bytes: [UInt8]
     private var position = 0
 
@@ -360,14 +366,16 @@ struct XMLScanner {
                 while position < bytes.count, bytes[position] != UInt8(ascii: "<") { position += 1 }
                 return .text(start..<position, raw: false)
             }
-            if starts(with: "<![CDATA[", at: start) {
-                let end = find("]]>", from: start + 9) ?? bytes.count
-                position = min(bytes.count, end + 3)
-                return .text(start + 9..<end, raw: true)
-            }
-            if starts(with: "<!--", at: start) {
-                position = min(bytes.count, (find("-->", from: start + 4) ?? bytes.count) + 3)
-                continue
+            if start + 1 < bytes.count, bytes[start + 1] == UInt8(ascii: "!") {
+                if starts(with: Self.cdataStart, at: start) {
+                    let end = find(Self.cdataEnd, from: start + 9) ?? bytes.count
+                    position = min(bytes.count, end + 3)
+                    return .text(start + 9..<end, raw: true)
+                }
+                if starts(with: Self.commentStart, at: start) {
+                    position = min(bytes.count, (find(Self.commentEnd, from: start + 4) ?? bytes.count) + 3)
+                    continue
+                }
             }
             // The tag's end: the first `>` outside quotes.
             var end = start + 1, quote: UInt8 = 0
@@ -397,8 +405,9 @@ struct XMLScanner {
     /// The value of attribute `name` among a tag's `attributes`. A name starting with ":" matches any prefix
     /// (":id" finds "r:id" but not "id").
     func attribute(_ name: String, in attributes: Range<Int>) -> String? {
-        let wanted = Array(name.utf8)
-        let anyPrefix = name.hasPrefix(":")
+        let wanted = name.utf8
+        let wantedCount = wanted.count
+        let anyPrefix = wanted.first == UInt8(ascii: ":")
         var i = attributes.lowerBound
         while i < attributes.upperBound {
             while i < attributes.upperBound, isSpace(bytes[i]) { i += 1 }
@@ -412,7 +421,7 @@ struct XMLScanner {
             let valueStart = i + 1
             i = valueStart
             while i < attributes.upperBound, bytes[i] != quote { i += 1 }
-            let matches = anyPrefix ? key.count > wanted.count && key.suffix(wanted.count).elementsEqual(wanted)
+            let matches = anyPrefix ? key.count > wantedCount && key.suffix(wantedCount).elementsEqual(wanted)
                 : key.elementsEqual(wanted)
             if matches { return string(valueStart..<min(i, attributes.upperBound), raw: false) }
             i += 1
@@ -422,8 +431,9 @@ struct XMLScanner {
 
     /// Text or an attribute's value, with `&amp;`, `&#233;` and the like decoded.
     func string(_ range: Range<Int>, raw: Bool) -> String {
-        let text = String(decoding: bytes[range], as: UTF8.self)
-        guard !raw, text.contains("&") else { return text }
+        let slice = bytes[range]
+        let text = String(decoding: slice, as: UTF8.self)
+        guard !raw, slice.contains(UInt8(ascii: "&")) else { return text }
         var out = ""
         var rest = text[...]
         while let amp = rest.firstIndex(of: "&") {
@@ -464,16 +474,16 @@ struct XMLScanner {
         byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
-    private func starts(with prefix: String, at index: Int) -> Bool {
-        let prefix = Array(prefix.utf8)
-        return index + prefix.count <= bytes.count && bytes[index..<index + prefix.count].elementsEqual(prefix)
+    private func starts(with prefix: [UInt8], at index: Int) -> Bool {
+        index + prefix.count <= bytes.count && bytes[index..<index + prefix.count].elementsEqual(prefix)
     }
 
-    private func find(_ needle: String, from index: Int) -> Int? {
-        let needle = Array(needle.utf8)
+    private func find(_ needle: [UInt8], from index: Int) -> Int? {
+        guard !needle.isEmpty else { return index }
+        let first = needle[0]
         var i = index
         while i + needle.count <= bytes.count {
-            if bytes[i] == needle[0], bytes[i..<i + needle.count].elementsEqual(needle) { return i }
+            if bytes[i] == first, bytes[i..<i + needle.count].elementsEqual(needle) { return i }
             i += 1
         }
         return nil

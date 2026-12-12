@@ -7,21 +7,29 @@ enum ImageSizing {
     /// transformers' Gemma 4 image processor: scale to fill `budget` soft tokens (each 3 × 3 patches of 16 px) keeping
     /// the aspect ratio, each side rounded down to a multiple of 48 px.
     static func targetSize(height: Int, width: Int, budget: Int) -> (height: Int, width: Int)? {
-        guard height > 0, width > 0 else { return nil }   // a broken file's zero sides would divide by zero below
+        guard height > 0, width > 0, budget > 0 else { return nil }   // zero/negative dims or budget would divide by zero or NaN
         let patch = 16, pooling = 3
-        let maxPatches = budget * pooling * pooling
-        let factor = (Double(maxPatches * patch * patch) / Double(height * width)).squareRoot()
+        let maxPatches = Double(budget) * Double(pooling * pooling)
+        let factor = (maxPatches * Double(patch * patch) / (Double(height) * Double(width))).squareRoot()
         let side = pooling * patch
-        var targetHeight = Int((factor * Double(height) / Double(side)).rounded(.down)) * side
-        var targetWidth = Int((factor * Double(width) / Double(side)).rounded(.down)) * side
+        guard factor.isFinite else { return nil }
+        let scaledHeight = (factor * Double(height) / Double(side)).rounded(.down)
+        let scaledWidth = (factor * Double(width) / Double(side)).rounded(.down)
+        let maxMultiple = Double(Int.max / side)
+        guard scaledHeight.isFinite, scaledWidth.isFinite,
+              scaledHeight <= maxMultiple, scaledWidth <= maxMultiple else { return nil }
+        var targetHeight = Int(scaledHeight) * side
+        var targetWidth = Int(scaledWidth) * side
         if targetHeight == 0 && targetWidth == 0 { return nil }
-        let maxSide = (maxPatches / (pooling * pooling)) * side
+        let maxSide = budget <= Int.max / side ? budget * side : Int.max
         if targetHeight == 0 {
             targetHeight = side
-            targetWidth = min(width / height * side, maxSide)
+            let ratio = width / height
+            targetWidth = ratio >= maxSide / side ? maxSide : ratio * side
         } else if targetWidth == 0 {
             targetWidth = side
-            targetHeight = min(height / width * side, maxSide)
+            let ratio = height / width
+            targetHeight = ratio >= maxSide / side ? maxSide : ratio * side
         }
         return (targetHeight, targetWidth)
     }

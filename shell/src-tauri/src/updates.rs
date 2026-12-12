@@ -9,6 +9,7 @@
 
 use crate::{changed, stop_helpers, Shell};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::utils::config::BundleType;
@@ -35,6 +36,8 @@ pub struct Updates {
     phase: Mutex<Phase>,
     /// How far its download has come (0…100).
     percent: Mutex<Option<u8>>,
+    /// Prevents stacking multiple update offer dialogs if clicked repeatedly.
+    offering: AtomicBool,
 }
 
 impl Updates {
@@ -99,7 +102,7 @@ fn log(shell: &Shell, line: &str) {
     if cfg!(debug_assertions) {
         println!("updates: {line}");
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("updates.log")) {
+    if let Ok(mut file) = crate::helper::open_log(&shell.logs.join("updates.log")) {
         let _ = writeln!(file, "{stamp} {line}");
     }
 }
@@ -118,6 +121,9 @@ pub fn start(app: &AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(if debug { 2 } else { 60 }));
         loop {
+            if shell.quitting.load(Ordering::SeqCst) {
+                return;
+            }
             let due = debug || {
                 let settings = shell.settings.lock().unwrap();
                 !settings.update_checks_off && now().saturating_sub(settings.update_checked) >= DAY
@@ -140,9 +146,18 @@ pub async fn check(app: &AppHandle, asked: bool) {
     {
         let mut phase = shell.updates.phase.lock().unwrap();
         if *phase != Phase::Idle {
+            let current = *phase;
             drop(phase);
             if asked {
-                offer(app);
+                let message = match current {
+                    Phase::Checking => "DigUp is already checking for updates.",
+                    Phase::Downloading => "An update is already downloading.",
+                    Phase::Installing => "An update is already being installed.",
+                    Phase::Idle => "",
+                };
+                if !message.is_empty() {
+                    tell(app, "Check for Updates", message);
+                }
             }
             return;
         }
@@ -159,16 +174,17 @@ pub async fn check(app: &AppHandle, asked: bool) {
         Ok(updater) => updater.check().await,
         Err(error) => Err(error),
     };
-    *shell.updates.phase.lock().unwrap() = Phase::Idle;
-    {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.update_checked = now();
-        let _ = settings.save(&shell.settings_path);
-    }
     match result {
         Ok(Some(update)) => {
             log(&shell, &format!("found {} ({})", update.version, update.download_url));
+            {
+                let mut settings = shell.settings.lock().unwrap();
+                settings.update_checked = now();
+                let _ = settings.save(&shell.settings_path);
+            }
+            // Update `found` before returning `phase` to Idle so observers never see Idle with stale `found`.
             *shell.updates.found.lock().unwrap() = Some(update);
+            *shell.updates.phase.lock().unwrap() = Phase::Idle;
             changed(app);
             if asked {
                 offer(app);
@@ -182,13 +198,21 @@ pub async fn check(app: &AppHandle, asked: bool) {
         }
         Ok(None) => {
             log(&shell, "up to date");
+            {
+                let mut settings = shell.settings.lock().unwrap();
+                settings.update_checked = now();
+                let _ = settings.save(&shell.settings_path);
+            }
             *shell.updates.found.lock().unwrap() = None;
+            *shell.updates.phase.lock().unwrap() = Phase::Idle;
             changed(app);
             if asked {
                 tell(app, "You're up to date", &format!("DigUp {} is the newest version.", app.package_info().version));
             }
         }
         Err(error) => {
+            // Do not advance `update_checked` on error so transient offline failures retry on the next hourly tick.
+            *shell.updates.phase.lock().unwrap() = Phase::Idle;
             log(&shell, &format!("couldn't check: {error}"));
             if asked {
                 tell(app, "Check for Updates", &format!("DigUp couldn't check for updates: {error}"));
@@ -203,6 +227,9 @@ pub fn offer(app: &AppHandle) {
     let Some(update) = shell.updates.found.lock().unwrap().clone() else { return };
     if *shell.updates.phase.lock().unwrap() != Phase::Idle {
         return;   // already on its way
+    }
+    if shell.updates.offering.swap(true, Ordering::SeqCst) {
+        return;   // dialog already open
     }
     let installs = installs_itself();
     let mut text = format!("DigUp {} is available. You have {}.", update.version, app.package_info().version);
@@ -222,6 +249,7 @@ pub fn offer(app: &AppHandle) {
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
         .show(move |yes| {
+            app.state::<Arc<Shell>>().updates.offering.store(false, Ordering::SeqCst);
             if !yes {
                 return;
             }
@@ -281,6 +309,8 @@ pub async fn install(app: &AppHandle) {
     match update.install(bytes) {
         Ok(()) => {
             log(&shell, "starting again");
+            stop_helpers(app);
+            crate::helper::end_all();
             app.restart();
         }
         Err(error) => failed(app, &format!("couldn't install {}: {error}", update.version)),
@@ -303,15 +333,37 @@ fn tell(app: &AppHandle, title: &str, text: &str) {
     app.dialog().message(text).title(title).kind(MessageDialogKind::Info).show(|_| {});
 }
 
-/// The GitHub release page of a release's download (…/releases/download/<tag>/<file> → …/releases/tag/<tag>), else
-/// DigUp's releases.
+/// The GitHub release page of a release's download (`https://github.com/<owner>/<repo>/releases/download/<tag>/<file>`
+/// → `https://github.com/<owner>/<repo>/releases/tag/<tag>`), else DigUp's releases page. Rejects non-HTTPS or
+/// non-GitHub hosts so untrusted feed entries can never open arbitrary URIs.
 fn release_page(download: &str) -> String {
-    if let Some((repository, rest)) = download.split_once("/releases/download/") {
-        if let Some((tag, _)) = rest.split_once('/') {
-            return format!("{repository}/releases/tag/{tag}");
-        }
+    const FALLBACK: &str = "https://github.com/ARahim3/DigUp/releases";
+    let Some(after_host) = download.strip_prefix("https://github.com/") else {
+        return FALLBACK.into();
+    };
+    let Some((repo, rest)) = after_host.split_once("/releases/download/") else {
+        return FALLBACK.into();
+    };
+    let mut repo_parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (repo_parts.next(), repo_parts.next(), repo_parts.next()) else {
+        return FALLBACK.into();
+    };
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_segment(owner) || !valid_segment(name) {
+        return FALLBACK.into();
     }
-    "https://github.com/ARahim3/DigUp/releases".into()
+    let Some((tag, _)) = rest.split_once('/') else {
+        return FALLBACK.into();
+    };
+    if !valid_segment(tag) {
+        return FALLBACK.into();
+    }
+    format!("https://github.com/{owner}/{name}/releases/tag/{tag}")
 }
 
 #[cfg(test)]
@@ -323,5 +375,10 @@ mod tests {
         assert_eq!(release_page("https://github.com/ARahim3/DigUp/releases/download/v0.7.0-beta.1/DigUp_0.7.0-beta.1_amd64.AppImage"),
                    "https://github.com/ARahim3/DigUp/releases/tag/v0.7.0-beta.1");
         assert_eq!(release_page("http://127.0.0.1:8765/DigUp.AppImage"), "https://github.com/ARahim3/DigUp/releases");
+        assert_eq!(release_page("http://github.com/ARahim3/DigUp/releases/download/v1.0/x.deb"), "https://github.com/ARahim3/DigUp/releases");
+        assert_eq!(release_page("https://evil.example/ARahim3/DigUp/releases/download/v1.0/x.deb"), "https://github.com/ARahim3/DigUp/releases");
+        assert_eq!(release_page("file:///etc/passwd/releases/download/v1/x"), "https://github.com/ARahim3/DigUp/releases");
+        assert_eq!(release_page("https://github.com/ARahim3/DigUp/releases/download/../evil/x.deb"), "https://github.com/ARahim3/DigUp/releases");
+        assert_eq!(release_page("https://github.com/ARahim3/DigUp/releases/download/v1?x=1/x.deb"), "https://github.com/ARahim3/DigUp/releases");
     }
 }

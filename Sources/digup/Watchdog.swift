@@ -4,12 +4,12 @@ import Foundation
 import WinSDK
 #endif
 
-/// Ends the indexing helper when reading one file runs away. Apple's PDF text extraction has grown without end on a
-/// page of some PDFs (30 GB in 3.5 minutes, never returning), and nothing stops code like that from outside but ending
-/// the process. Every second the watchdog looks at the helper's memory (its footprint, as Activity Monitor counts it) and
-/// at how long the file being read (`Indexer.nowReading`) has taken. Past `memoryLimit`, or past `timeLimit` on one
-/// file, it writes down the file and why (`StoppedFile`) and exits with `StoppedFile.exitCode`: the app starts a new
-/// helper, which marks that file as one that couldn't be read and goes on.
+/// Ends the indexing helper when reading or embedding one file runs away. Apple's PDF text extraction has grown without
+/// end on a page of some PDFs (30 GB in 3.5 minutes, never returning), and nothing stops code like that from outside
+/// but ending the process. Every second the watchdog looks at the helper's memory (its footprint, as Activity Monitor
+/// counts it) and at how long the active file (`Indexer.activeFile`: committing or reading) has taken. Past
+/// `memoryLimit`, or past `timeLimit` on one file, it writes down the file and why (`StoppedFile`) and exits with
+/// `StoppedFile.exitCode`: the app starts a new helper, which marks that file as one that couldn't be read and goes on.
 final class Watchdog: @unchecked Sendable {
     let memoryLimit: UInt64
     let timeLimit: TimeInterval
@@ -34,13 +34,13 @@ final class Watchdog: @unchecked Sendable {
         Thread.detachNewThread { [self] in
             while true {
                 Thread.sleep(forTimeInterval: 1)
-                let reading = Indexer.nowReading
+                let active = Indexer.activeFile
                 if let footprint = Self.footprint(), footprint > memoryLimit {
-                    stop(reading?.path, why: "needed more than \(Self.size(memoryLimit)) of memory to read")
+                    stop(active?.path, why: "needed more than \(Self.size(memoryLimit)) of memory to read")
                 }
-                if let reading, Date().timeIntervalSince(reading.since) > timeLimit {
+                if let active, Date().timeIntervalSince(active.since) > timeLimit {
                     let limit = timeLimit >= 120 ? "\(Int(timeLimit / 60)) minutes" : "\(Int(timeLimit)) seconds"
-                    stop(reading.path, why: "took more than \(limit) to read")
+                    stop(active.path, why: "took more than \(limit) to read")
                 }
             }
         }
@@ -48,11 +48,12 @@ final class Watchdog: @unchecked Sendable {
 
     private func stop(_ path: String?, why: String) -> Never {
         MediaExtractorControl.terminateActive()
+        EmbeddingWorker.terminateActive()
         StoppedFile(path: path, why: why).write(to: note)
         emit(["event": "error", "message": "watchdog: \(why): \(path ?? "no file being read")"])
-        FileHandle.standardError.write(Data("watchdog: \(why): \(path ?? "no file being read")\n".utf8))
         #if os(Windows)
-        exit(StoppedFile.exitCode)
+        _ = TerminateProcess(GetCurrentProcess(), UINT(StoppedFile.exitCode))
+        _exit(StoppedFile.exitCode)
         #else
         _exit(StoppedFile.exitCode)
         #endif
@@ -62,7 +63,7 @@ final class Watchdog: @unchecked Sendable {
         bytes >= 1 << 30 ? String(format: "%.0f GB", Double(bytes) / Double(1 << 30)) : "\(bytes >> 20) MB"
     }
 
-    /// This process's memory as Activity Monitor counts it: its footprint on a Mac, resident memory on Linux/Windows.
+    /// This process's memory as Activity Monitor counts it: its footprint on a Mac, resident/private memory on Linux/Windows.
     static func footprint() -> UInt64? {
         #if canImport(Darwin)
         var info = task_vm_info_data_t()
@@ -78,10 +79,16 @@ final class Watchdog: @unchecked Sendable {
               let pages = statm.split(separator: " ").dropFirst().first.flatMap({ UInt64($0) }) else { return nil }
         return pages * UInt64(getpagesize())
         #elseif os(Windows)
-        var counters = PROCESS_MEMORY_COUNTERS()
-        counters.cb = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS>.size)
-        guard K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, counters.cb) else { return nil }
-        return UInt64(counters.WorkingSetSize)
+        var counters = PROCESS_MEMORY_COUNTERS_EX()
+        let size = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS_EX>.size)
+        counters.cb = size
+        let ok = withUnsafeMutablePointer(to: &counters) { ptr in
+            ptr.withMemoryRebound(to: PROCESS_MEMORY_COUNTERS.self, capacity: 1) {
+                K32GetProcessMemoryInfo(GetCurrentProcess(), $0, size)
+            }
+        }
+        guard ok else { return nil }
+        return max(UInt64(counters.WorkingSetSize), UInt64(counters.PrivateUsage))
         #else
         return nil
         #endif

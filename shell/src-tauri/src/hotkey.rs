@@ -50,12 +50,32 @@ pub fn method() -> Method {
     Method::Grab
 }
 
-/// What a desktop shortcut runs: this program (the AppImage itself, when it runs from one) with `--toggle`.
+/// Resolves the executable path for `--toggle` desktop shortcuts: `$APPIMAGE` first, then `$APPDIR/AppRun` for
+/// unpacked AppImages, then `current_exe()`, falling back to `"digup"`.
+fn resolve_toggle_program(
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+    current_exe: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(appimage) = appimage.filter(|v| !v.is_empty()) {
+        return PathBuf::from(appimage);
+    }
+    if let Some(appdir) = appdir.filter(|v| !v.is_empty()) {
+        let apprun = PathBuf::from(appdir).join("AppRun");
+        if apprun.is_file() {
+            return apprun;
+        }
+    }
+    current_exe.unwrap_or_else(|| PathBuf::from("digup"))
+}
+
+/// What a desktop shortcut runs: this program (the AppImage itself, or `$APPDIR/AppRun` when unpacked) with `--toggle`.
 pub fn toggle_command() -> String {
-    let program = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("digup"));
+    let program = resolve_toggle_program(
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+        std::env::current_exe().ok(),
+    );
     format!("{} --toggle", quoted(&program.display().to_string()))
 }
 
@@ -103,12 +123,18 @@ pub mod gnome {
         list.strv("custom-keybindings").iter().any(|path| path.as_str() == OURS)
     }
 
+    pub(super) fn normalize_binding(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("disabled")).then(|| trimmed.to_string())
+    }
+
     /// DigUp's shortcut as GNOME has it now ("<Control><Shift>space"), if it's there.
     pub fn binding() -> Option<String> {
         if !listed(&gio::Settings::new(MEDIA_KEYS)) {
             return None;
         }
-        Some(gio::Settings::with_path(CUSTOM, OURS).string("binding").to_string()).filter(|binding| !binding.is_empty())
+        let raw = gio::Settings::with_path(CUSTOM, OURS).string("binding");
+        normalize_binding(&raw)
     }
 
     /// Adds DigUp's shortcut (`accelerator` in Tauri's form) running `command`. When it's there already, only the
@@ -163,10 +189,29 @@ pub mod gnome {
             "space" => Some("space"),
             "enter" | "return" => Some("Return"),
             "tab" => Some("Tab"),
-            "backquote" => Some("grave"),
-            "slash" => Some("slash"),
-            "period" => Some("period"),
+            "backspace" => Some("BackSpace"),
+            "delete" => Some("Delete"),
+            "insert" => Some("Insert"),
+            "home" => Some("Home"),
+            "end" => Some("End"),
+            "pageup" | "page_up" => Some("Page_Up"),
+            "pagedown" | "page_down" => Some("Page_Down"),
+            "up" | "arrowup" => Some("Up"),
+            "down" | "arrowdown" => Some("Down"),
+            "left" | "arrowleft" => Some("Left"),
+            "right" | "arrowright" => Some("Right"),
+            "escape" | "esc" => Some("Escape"),
+            "backquote" | "grave" => Some("grave"),
+            "minus" => Some("minus"),
+            "equal" => Some("equal"),
             "comma" => Some("comma"),
+            "period" => Some("period"),
+            "slash" => Some("slash"),
+            "semicolon" => Some("semicolon"),
+            "quote" | "apostrophe" => Some("apostrophe"),
+            "bracketleft" => Some("bracketleft"),
+            "bracketright" => Some("bracketright"),
+            "backslash" => Some("backslash"),
             _ => None,
         };
         let function = lower.strip_prefix('f').and_then(|number| number.parse::<u8>().ok()).filter(|n| (1..=24).contains(n));
@@ -182,8 +227,11 @@ pub mod gnome {
 
     /// GNOME's form in the words of the panel and setup: "<Control><Shift>space" → "Ctrl+Shift+Space".
     pub fn shown(binding: &str) -> String {
+        let Some(binding) = normalize_binding(binding) else {
+            return String::new();
+        };
         let mut parts = Vec::new();
-        let mut rest = binding;
+        let mut rest = binding.as_str();
         while let Some(end) = rest.strip_prefix('<').and_then(|inner| inner.find('>')) {
             parts.push(match &rest[1..=end] {
                 "Control" | "Primary" | "Ctrl" => "Ctrl".to_string(),
@@ -193,8 +241,37 @@ pub mod gnome {
             });
             rest = &rest[end + 2..];
         }
-        let mut key = rest.chars();
-        parts.push(key.next().map(|first| first.to_uppercase().chain(key).collect()).unwrap_or_default());
+        let key_name = match rest {
+            "space" => "Space".to_string(),
+            "Return" | "KP_Enter" => "Enter".to_string(),
+            "Tab" | "ISO_Left_Tab" => "Tab".to_string(),
+            "BackSpace" => "Backspace".to_string(),
+            "Delete" => "Delete".to_string(),
+            "Insert" => "Insert".to_string(),
+            "Home" => "Home".to_string(),
+            "End" => "End".to_string(),
+            "Page_Up" | "Prior" => "PageUp".to_string(),
+            "Page_Down" | "Next" => "PageDown".to_string(),
+            "Up" | "Down" | "Left" | "Right" | "Escape" => rest.to_string(),
+            "grave" => "Backquote".to_string(),
+            "minus" => "Minus".to_string(),
+            "equal" => "Equal".to_string(),
+            "comma" => "Comma".to_string(),
+            "period" => "Period".to_string(),
+            "slash" => "Slash".to_string(),
+            "semicolon" => "Semicolon".to_string(),
+            "apostrophe" => "Quote".to_string(),
+            "bracketleft" => "BracketLeft".to_string(),
+            "bracketright" => "BracketRight".to_string(),
+            "backslash" => "Backslash".to_string(),
+            _ => {
+                let mut key = rest.chars();
+                key.next().map(|first| first.to_uppercase().chain(key).collect()).unwrap_or_default()
+            }
+        };
+        if !key_name.is_empty() {
+            parts.push(key_name);
+        }
         parts.join("+")
     }
 }
@@ -203,6 +280,9 @@ pub mod gnome {
 /// component there has one action, the panel, with DigUp's shortcut as its default. A key the person sets there stays.
 #[cfg(target_os = "linux")]
 pub mod kde {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::OwnedObjectPath;
 
@@ -216,7 +296,17 @@ pub mod kde {
     const CTRL: i32 = 0x0400_0000;
     const ALT: i32 = 0x0800_0000;
     const META: i32 = 0x1000_0000;
+    const KEYPAD: i32 = 0x2000_0000;
+    const GROUP_SWITCH: i32 = 0x4000_0000;
+    const MODIFIER_MASK: i32 = SHIFT | CTRL | ALT | META | KEYPAD | GROUP_SWITCH;
     const F1: i32 = 0x0100_0030;
+
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+    static LISTENER_CONN: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
+
+    fn listener_conn() -> &'static Mutex<Option<Connection>> {
+        LISTENER_CONN.get_or_init(|| Mutex::new(None))
+    }
 
     /// A KDE session with its shortcut service.
     pub fn available() -> bool {
@@ -235,58 +325,127 @@ pub mod kde {
     }
 
     /// Registers the panel's action with `accelerator` (Tauri's form) as its default, then runs `pressed` on a thread of
-    /// its own each time the key is pressed while DigUp runs.
+    /// its own each time the key is pressed while DigUp runs. Automatically re-registers if `kglobalacceld` restarts,
+    /// and closes cleanly on [`stop`].
     pub fn listen(accelerator: &str, pressed: impl Fn() + Send + 'static) -> Result<(), String> {
         let key = to_qt(accelerator)?;
-        let (ready, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let register = || -> zbus::Result<_> {
-                let connection = Connection::session()?;
-                let accel = service(&connection)?;
-                // A key sequence is always four ints on D-Bus (unused ones 0): KDE reads four, and one short aborts it.
-                let keys = vec![(vec![key, 0, 0, 0],)];
-                accel.call_method("doRegister", &(ACTION.as_slice(),))?;
-                // Active, then the default, as KDE's own library does. Without NoAutoloading, a key the person chose
-                // stays and comes back instead of ours.
-                accel.call_method("setShortcutKeys", &(ACTION.as_slice(), &keys, SET_PRESENT))?;
-                accel.call_method("setShortcutKeys", &(ACTION.as_slice(), &keys, IS_DEFAULT))?;
-                let path: OwnedObjectPath = accel.call("getComponent", &(ACTION[0],))?;
-                let component = Proxy::new(&connection, SERVICE, path, "org.kde.kglobalaccel.Component")?;
-                let signals = component.receive_signal("globalShortcutPressed")?;
-                Ok((connection, signals))
-            };
-            let (_connection, signals) = match register() {
-                Ok(registered) => registered,
-                Err(error) => {
-                    let _ = ready.send(Err(error.to_string()));
-                    return;
-                }
-            };
-            let _ = ready.send(Ok(()));
-            for message in signals {
-                if let Ok((_, action, _)) = message.body().deserialize::<(String, String, i64)>() {
-                    if action == ACTION[1] {
-                        pressed();
+        // Close any previous listener connection cleanly before starting a new one.
+        if let Some(prev) = listener_conn().lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = prev.close();
+        }
+        STOPPING.store(false, Ordering::SeqCst);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("digup-kde-hotkey".into())
+            .spawn(move || {
+                let mut initial_ready = Some(ready_tx);
+                while !STOPPING.load(Ordering::SeqCst) {
+                    let register = || -> zbus::Result<_> {
+                        let connection = Connection::session()?;
+                        let accel = service(&connection)?;
+                        // A key sequence is always four ints on D-Bus (unused ones 0): KDE reads four, and one short aborts it.
+                        let keys = vec![(vec![key, 0, 0, 0],)];
+                        accel.call_method("doRegister", &(ACTION.as_slice(),))?;
+                        // Active, then the default, as KDE's own library does. Without NoAutoloading, a key the person chose
+                        // stays and comes back instead of ours.
+                        accel.call_method("setShortcutKeys", &(ACTION.as_slice(), &keys, SET_PRESENT))?;
+                        accel.call_method("setShortcutKeys", &(ACTION.as_slice(), &keys, IS_DEFAULT))?;
+                        let path: OwnedObjectPath = accel.call("getComponent", &(ACTION[0],))?;
+                        let component = Proxy::new(&connection, SERVICE, path, "org.kde.kglobalaccel.Component")?;
+                        let signals = component.receive_signal("globalShortcutPressed")?;
+                        let dbus = Proxy::new(&connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?;
+                        let owner_signals = dbus.receive_signal_with_args("NameOwnerChanged", &[(0, SERVICE)])?;
+                        Ok((connection, signals, owner_signals))
+                    };
+                    let (connection, signals, owner_signals) = match register() {
+                        Ok(registered) => registered,
+                        Err(error) => {
+                            if let Some(tx) = initial_ready.take() {
+                                let _ = tx.send(Err(error.to_string()));
+                                return;
+                            }
+                            for _ in 0..10 {
+                                if STOPPING.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            continue;
+                        }
+                    };
+                    *listener_conn().lock().unwrap_or_else(|e| e.into_inner()) = Some(connection.clone());
+                    if let Some(tx) = initial_ready.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                    // Watch for kglobalacceld restarts; closing the connection breaks out of `signals` so we re-register.
+                    let watch_conn = connection.clone();
+                    let _ = std::thread::Builder::new().name("digup-kde-watch".into()).spawn(move || {
+                        for msg in owner_signals {
+                            if STOPPING.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if let Ok((_name, old_owner, new_owner)) = msg.body().deserialize::<(String, String, String)>() {
+                                if !new_owner.is_empty() && old_owner != new_owner {
+                                    let _ = watch_conn.close();
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    for message in signals {
+                        if STOPPING.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok((_, action, _)) = message.body().deserialize::<(String, String, i64)>() {
+                            if action == ACTION[1] {
+                                pressed();
+                            }
+                        }
+                    }
+                    let _ = connection.close();
+                    if STOPPING.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    for _ in 0..5 {
+                        if STOPPING.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
-            }
-        });
-        answer.recv().map_err(|_| "KDE's shortcut service didn't answer".to_string())?
+            })
+            .map_err(|error| error.to_string())?;
+        ready_rx.recv().map_err(|_| "KDE's shortcut service didn't answer".to_string())?
+    }
+
+    pub(super) fn parse_current_key(keys: &[(Vec<i32>,)]) -> Option<String> {
+        keys.first()
+            .and_then(|(chords,)| chords.first())
+            .copied()
+            .filter(|&key| (key & !MODIFIER_MASK) != 0)
+            .map(shown)
+            .filter(|text| !text.is_empty())
     }
 
     /// DigUp's key as KDE has it now ("Ctrl+Shift+Space"), once registered.
     pub fn current() -> Option<String> {
         let connection = Connection::session().ok()?;
         let keys: Vec<(Vec<i32>,)> = service(&connection).ok()?.call("shortcutKeys", &(ACTION.as_slice(),)).ok()?;
-        keys.first().and_then(|(chords,)| chords.first()).map(|&key| shown(key))
+        parse_current_key(&keys)
     }
 
-    /// DigUp quits: the key is free again until it runs.
+    /// DigUp quits: the key is free again until it runs, and the D-Bus listener shuts down cleanly.
     pub fn stop() {
+        STOPPING.store(true, Ordering::SeqCst);
+        let existing = listener_conn().lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Ok(connection) = Connection::session() {
             if let Ok(accel) = service(&connection) {
                 let _ = accel.call_method("setInactive", &(ACTION.as_slice(),));
             }
+        }
+        if let Some(conn) = existing {
+            let _ = conn.close();
         }
     }
 
@@ -308,12 +467,31 @@ pub mod kde {
         let function = upper.strip_prefix('F').and_then(|number| number.parse::<i32>().ok()).filter(|n| (1..=24).contains(n));
         code |= match (upper.as_str(), function) {
             ("SPACE", _) => 0x20,
-            ("ENTER" | "RETURN", _) => 0x0100_0004,
+            ("ESCAPE" | "ESC", _) => 0x0100_0000,
             ("TAB", _) => 0x0100_0001,
-            ("BACKQUOTE", _) => 0x60,
-            ("SLASH", _) => 0x2f,
-            ("PERIOD", _) => 0x2e,
+            ("BACKSPACE", _) => 0x0100_0003,
+            ("ENTER" | "RETURN", _) => 0x0100_0004,
+            ("INSERT", _) => 0x0100_0006,
+            ("DELETE", _) => 0x0100_0007,
+            ("HOME", _) => 0x0100_0010,
+            ("END", _) => 0x0100_0011,
+            ("LEFT" | "ARROWLEFT", _) => 0x0100_0012,
+            ("UP" | "ARROWUP", _) => 0x0100_0013,
+            ("RIGHT" | "ARROWRIGHT", _) => 0x0100_0014,
+            ("DOWN" | "ARROWDOWN", _) => 0x0100_0015,
+            ("PAGEUP" | "PAGE_UP", _) => 0x0100_0016,
+            ("PAGEDOWN" | "PAGE_DOWN", _) => 0x0100_0017,
+            ("BACKQUOTE" | "GRAVE", _) => 0x60,
+            ("MINUS", _) => 0x2d,
+            ("EQUAL", _) => 0x3d,
             ("COMMA", _) => 0x2c,
+            ("PERIOD", _) => 0x2e,
+            ("SLASH", _) => 0x2f,
+            ("SEMICOLON", _) => 0x3b,
+            ("QUOTE" | "APOSTROPHE", _) => 0x27,
+            ("BRACKETLEFT", _) => 0x5b,
+            ("BRACKETRIGHT", _) => 0x5d,
+            ("BACKSLASH", _) => 0x5c,
             (_, Some(number)) => F1 + number - 1,
             (one, None) if one.len() == 1 && one.chars().all(|c| c.is_ascii_alphanumeric()) => one.as_bytes()[0] as i32,
             _ => return Err(format!("{accelerator}: {key} isn't a key KDE knows")),
@@ -323,21 +501,137 @@ pub mod kde {
 
     /// A Qt key code in the words of the panel and setup: "Ctrl+Shift+Space".
     pub fn shown(code: i32) -> String {
+        let key = code & !MODIFIER_MASK;
+        if key == 0 {
+            return String::new();
+        }
         let mut parts = Vec::new();
         for (flag, name) in [(META, "Meta"), (CTRL, "Ctrl"), (ALT, "Alt"), (SHIFT, "Shift")] {
             if code & flag != 0 {
                 parts.push(name.to_string());
             }
         }
-        let key = code & !(SHIFT | CTRL | ALT | META);
         parts.push(match key {
             0x20 => "Space".to_string(),
-            0x0100_0004 => "Enter".to_string(),
-            0x0100_0001 => "Tab".to_string(),
+            0x0100_0000 => "Escape".to_string(),
+            0x0100_0001 | 0x0100_0002 => "Tab".to_string(),
+            0x0100_0003 => "Backspace".to_string(),
+            0x0100_0004 | 0x0100_0005 => "Enter".to_string(),
+            0x0100_0006 => "Insert".to_string(),
+            0x0100_0007 => "Delete".to_string(),
+            0x0100_0010 => "Home".to_string(),
+            0x0100_0011 => "End".to_string(),
+            0x0100_0012 => "Left".to_string(),
+            0x0100_0013 => "Up".to_string(),
+            0x0100_0014 => "Right".to_string(),
+            0x0100_0015 => "Down".to_string(),
+            0x0100_0016 => "PageUp".to_string(),
+            0x0100_0017 => "PageDown".to_string(),
             _ if (F1..F1 + 35).contains(&key) => format!("F{}", key - F1 + 1),
-            _ => char::from_u32(key as u32).map(String::from).unwrap_or_else(|| format!("{key:#x}")),
+            _ => char::from_u32(key as u32)
+                .filter(|c| !c.is_control())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{key:#x}")),
         });
         parts.join("+")
+    }
+}
+
+/// Pure event-stream state machine for Windows 11's Copilot key (`Win + Shift + F23`), avoiding `GetAsyncKeyState`
+/// timing races and preventing stuck suppression if a key-up event is lost across UAC / Lock screen.
+#[cfg(any(windows, test))]
+mod copilot_state {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+    pub const VK_LWIN: u32 = 0x5B;
+    pub const VK_RWIN: u32 = 0x5C;
+    pub const VK_LSHIFT: u32 = 0xA0;
+    pub const VK_RSHIFT: u32 = 0xA1;
+    pub const VK_F23: u32 = 0x86;
+    pub const VK_NONAME: u32 = 0xFC;
+
+    const BIT_LWIN: u8 = 1 << 0;
+    const BIT_RWIN: u8 = 1 << 1;
+    const BIT_LSHIFT: u8 = 1 << 2;
+    const BIT_RSHIFT: u8 = 1 << 3;
+    const WIN_MASK: u8 = BIT_LWIN | BIT_RWIN;
+    const SHIFT_MASK: u8 = BIT_LSHIFT | BIT_RSHIFT;
+    const STALE_SUPPRESSED_MS: u32 = 2_000;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Action {
+        Pass,
+        Consume,
+        TriggerAndConsume,
+    }
+
+    pub struct State {
+        mods: AtomicU8,
+        suppressed: AtomicBool,
+        suppressed_at_ms: AtomicU32,
+    }
+
+    impl State {
+        pub const fn new() -> Self {
+            Self {
+                mods: AtomicU8::new(0),
+                suppressed: AtomicBool::new(false),
+                suppressed_at_ms: AtomicU32::new(0),
+            }
+        }
+
+        pub fn reset(&self) {
+            self.mods.store(0, Ordering::SeqCst);
+            self.suppressed.store(false, Ordering::SeqCst);
+            self.suppressed_at_ms.store(0, Ordering::SeqCst);
+        }
+
+        pub fn on_key(&self, vk: u32, is_down: bool, time_ms: u32) -> Action {
+            if vk == VK_NONAME {
+                return Action::Pass;
+            }
+            if let Some(bit) = match vk {
+                VK_LWIN => Some(BIT_LWIN),
+                VK_RWIN => Some(BIT_RWIN),
+                VK_LSHIFT => Some(BIT_LSHIFT),
+                VK_RSHIFT => Some(BIT_RSHIFT),
+                _ => None,
+            } {
+                if is_down {
+                    self.mods.fetch_or(bit, Ordering::SeqCst);
+                } else {
+                    let prev = self.mods.fetch_and(!bit, Ordering::SeqCst);
+                    let now = prev & !bit;
+                    if (now & WIN_MASK) == 0 || (now & SHIFT_MASK) == 0 {
+                        self.suppressed.store(false, Ordering::SeqCst);
+                    }
+                }
+                return Action::Pass;
+            }
+
+            if vk != VK_F23 {
+                return Action::Pass;
+            }
+
+            if is_down {
+                let mods = self.mods.load(Ordering::SeqCst);
+                if (mods & WIN_MASK) != 0 && (mods & SHIFT_MASK) != 0 {
+                    if self.suppressed.load(Ordering::SeqCst) {
+                        let elapsed = time_ms.wrapping_sub(self.suppressed_at_ms.load(Ordering::SeqCst));
+                        if elapsed < STALE_SUPPRESSED_MS {
+                            self.suppressed_at_ms.store(time_ms, Ordering::SeqCst);
+                            return Action::Consume;
+                        }
+                    }
+                    self.suppressed_at_ms.store(time_ms, Ordering::SeqCst);
+                    self.suppressed.store(true, Ordering::SeqCst);
+                    return Action::TriggerAndConsume;
+                }
+            } else if self.suppressed.swap(false, Ordering::SeqCst) {
+                return Action::Consume;
+            }
+            Action::Pass
+        }
     }
 }
 
@@ -346,34 +640,33 @@ pub mod kde {
 /// Windows Explorer reserves `Win+Shift+F23` at login so `RegisterHotKey` fails, and Windows Settings' built-in
 /// remapper only allows signed MSIX apps. When enabled by the user, this spawns a dedicated low-level keyboard hook
 /// (`WH_KEYBOARD_LL`) thread that consumes `VK_F23` while Win+Shift are down, injects a harmless `VK_NONAME` (`0xFC`)
-/// mask key so releasing `LWin` does not pop up the Start Menu, and dispatches `toggle_panel` off-thread.
+/// mask key off the hook thread so releasing `LWin` does not pop up the Start Menu, and dispatches `toggle_panel`.
 #[cfg(windows)]
 pub mod copilot {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use super::copilot_state::{self, Action, State};
     use std::sync::{mpsc, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_F23, VK_LSHIFT,
-        VK_LWIN, VK_RSHIFT, VK_RWIN,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
-        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+        KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
-    const VK_NONAME: u16 = 0xFC;
+    const VK_NONAME: u16 = copilot_state::VK_NONAME as u16;
 
     struct ActiveHook {
         thread_id: u32,
         hook_thread: JoinHandle<()>,
+        dispatch_thread: JoinHandle<()>,
     }
 
     static ACTIVE: OnceLock<Mutex<Option<ActiveHook>>> = OnceLock::new();
     static TRIGGER_TX: OnceLock<Mutex<Option<mpsc::Sender<()>>>> = OnceLock::new();
-    static SUPPRESSED: AtomicBool = AtomicBool::new(false);
-    static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+    static STATE: State = State::new();
 
     fn active_lock() -> &'static Mutex<Option<ActiveHook>> {
         ACTIVE.get_or_init(|| Mutex::new(None))
@@ -384,17 +677,21 @@ pub mod copilot {
     }
 
     pub fn start(on_trigger: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
-        let mut active = active_lock().lock().unwrap();
+        let mut active = active_lock().lock().unwrap_or_else(|e| e.into_inner());
         if active.is_some() {
             return Ok(());
         }
-        SUPPRESSED.store(false, Ordering::SeqCst);
+        STATE.reset();
 
-        // Dispatch callback off the hook thread so `hook_proc` never risks Windows' LowLevelHooksTimeout.
+        // Dispatch mask_win_key() and callback off the hook thread so `hook_proc` never re-enters the hook chain or
+        // risks Windows' LowLevelHooksTimeout.
         let (tx, rx) = mpsc::channel::<()>();
-        *trigger_lock().lock().unwrap() = Some(tx);
-        std::thread::spawn(move || {
+        *trigger_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let dispatch_thread = std::thread::spawn(move || {
             while rx.recv().is_ok() {
+                unsafe {
+                    mask_win_key();
+                }
                 on_trigger();
             }
         });
@@ -402,51 +699,57 @@ pub mod copilot {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
         let hook_thread = std::thread::spawn(move || unsafe {
             let tid = GetCurrentThreadId();
-            HOOK_TID.store(tid, Ordering::SeqCst);
+            let mut msg: MSG = std::mem::zeroed();
+            // Force Win32 message queue creation BEFORE SetWindowsHookExW and BEFORE signaling ready so that
+            // PostThreadMessageW(tid, WM_QUIT, 0, 0) from stop() can never race ahead of queue creation.
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0);
             if hook.is_null() {
                 let _ = ready_tx.send(Err("Windows wouldn't install the Copilot key listener.".into()));
                 return;
             }
             let _ = ready_tx.send(Ok(tid));
-            let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
             UnhookWindowsHookEx(hook);
-            HOOK_TID.store(0, Ordering::SeqCst);
-            SUPPRESSED.store(false, Ordering::SeqCst);
+            STATE.reset();
         });
 
         match ready_rx.recv() {
             Ok(Ok(thread_id)) => {
-                *active = Some(ActiveHook { thread_id, hook_thread });
+                *active = Some(ActiveHook { thread_id, hook_thread, dispatch_thread });
                 Ok(())
             }
             Ok(Err(error)) => {
-                *trigger_lock().lock().unwrap() = None;
+                *trigger_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = hook_thread.join();
+                let _ = dispatch_thread.join();
                 Err(error)
             }
             Err(_) => {
-                *trigger_lock().lock().unwrap() = None;
+                *trigger_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = hook_thread.join();
+                let _ = dispatch_thread.join();
                 Err("The Copilot key listener stopped unexpectedly.".into())
             }
         }
     }
 
     pub fn stop() {
-        let existing = active_lock().lock().unwrap().take();
-        *trigger_lock().lock().unwrap() = None;
+        // Hold `active_lock` across teardown so a concurrent `start()` cannot race on `TRIGGER_TX` or `STATE`.
+        let mut active = active_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let existing = active.take();
+        *trigger_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(hook) = existing {
-            unsafe {
-                PostThreadMessageW(hook.thread_id, WM_QUIT, 0, 0);
+            for _ in 0..20 {
+                if unsafe { PostThreadMessageW(hook.thread_id, WM_QUIT, 0, 0) } != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let _ = hook.hook_thread.join();
+            let _ = hook.dispatch_thread.join();
+            STATE.reset();
         }
-    }
-
-    unsafe fn key_down(vk: u16) -> bool {
-        (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0
     }
 
     /// Injects an unassigned dummy key so releasing `LWin` after swallowing `F23` does not open the Start Menu.
@@ -483,27 +786,142 @@ pub mod copilot {
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-            if kb.vkCode == u32::from(VK_F23) {
-                let msg = wparam as u32;
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    let win = key_down(VK_LWIN) || key_down(VK_RWIN);
-                    let shift = key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
-                    if win && shift {
-                        if !SUPPRESSED.swap(true, Ordering::SeqCst) {
-                            mask_win_key();
-                            if let Ok(guard) = trigger_lock().try_lock() {
-                                if let Some(tx) = guard.as_ref() {
-                                    let _ = tx.send(());
-                                }
+            let is_down = match wparam as u32 {
+                WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+                WM_KEYUP | WM_SYSKEYUP => Some(false),
+                _ => None,
+            };
+            if let Some(is_down) = is_down {
+                match STATE.on_key(kb.vkCode, is_down, kb.time) {
+                    Action::Pass => {}
+                    Action::Consume => return 1,
+                    Action::TriggerAndConsume => {
+                        if let Ok(guard) = trigger_lock().try_lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(());
                             }
                         }
                         return 1;
                     }
-                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && SUPPRESSED.swap(false, Ordering::SeqCst) {
-                    return 1;
                 }
             }
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn toggle_command_prefers_appimage_then_unpacked_apprun() {
+        let dir = std::env::temp_dir().join(format!("digup-hotkey-apprun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apprun = dir.join("AppRun");
+        std::fs::write(&apprun, "#!/bin/sh\n").unwrap();
+
+        assert_eq!(
+            resolve_toggle_program(Some(OsStr::new("/opt/DigUp.AppImage")), Some(dir.as_os_str()), Some(PathBuf::from("/usr/bin/digup"))),
+            PathBuf::from("/opt/DigUp.AppImage")
+        );
+        assert_eq!(
+            resolve_toggle_program(None, Some(dir.as_os_str()), Some(PathBuf::from("/tmp/inner/digup-shell"))),
+            apprun
+        );
+        assert_eq!(
+            resolve_toggle_program(Some(OsStr::new("")), Some(OsStr::new("")), Some(PathBuf::from("/usr/bin/digup-shell"))),
+            PathBuf::from("/usr/bin/digup-shell")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copilot_state_tracks_modifiers_and_recovers_from_missed_keyup() {
+        use copilot_state::{Action, State, VK_F23, VK_LSHIFT, VK_LWIN, VK_NONAME};
+        let s = State::new();
+        // Normal hardware Copilot sequence: LWin↓, LShift↓, F23↓, F23↑, LShift↑, LWin↑.
+        assert_eq!(s.on_key(VK_LWIN, true, 100), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 101), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 102), Action::TriggerAndConsume);
+        // Key repeat while held must be consumed without re-triggering.
+        assert_eq!(s.on_key(VK_F23, true, 400), Action::Consume);
+        assert_eq!(s.on_key(VK_NONAME, true, 405), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, false, 420), Action::Consume);
+        assert_eq!(s.on_key(VK_LSHIFT, false, 421), Action::Pass);
+        assert_eq!(s.on_key(VK_LWIN, false, 422), Action::Pass);
+
+        // Bare F23 without modifiers passes through.
+        assert_eq!(s.on_key(VK_F23, true, 500), Action::Pass);
+
+        // Missed F23↑ cleared when Win/Shift release.
+        assert_eq!(s.on_key(VK_LWIN, true, 600), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 601), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 602), Action::TriggerAndConsume);
+        assert_eq!(s.on_key(VK_LSHIFT, false, 650), Action::Pass);
+        assert_eq!(s.on_key(VK_LWIN, false, 651), Action::Pass);
+        // Next Copilot press must trigger cleanly even though previous F23↑ was lost.
+        assert_eq!(s.on_key(VK_LWIN, true, 700), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 701), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 702), Action::TriggerAndConsume);
+
+        // Missed F23↑ AND missed modifier releases recover after stale timestamp gap.
+        assert_eq!(s.on_key(VK_F23, true, 3000), Action::TriggerAndConsume);
+
+        // Reset clears tracked modifiers and suppression completely.
+        s.reset();
+        assert_eq!(s.on_key(VK_F23, true, 3100), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, false, 3110), Action::Pass);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_and_kde_map_all_shortcut_keys_and_filter_unbound() {
+        // GNOME "disabled" and empty bindings must normalize to None.
+        assert_eq!(gnome::normalize_binding(""), None);
+        assert_eq!(gnome::normalize_binding("disabled"), None);
+        assert_eq!(gnome::normalize_binding("Disabled"), None);
+        assert_eq!(gnome::shown("disabled"), "");
+        assert_eq!(gnome::normalize_binding("<Control><Shift>space"), Some("<Control><Shift>space".into()));
+
+        // KDE unbound [([0, 0, 0, 0],)] must return None, never Some("\0").
+        assert_eq!(kde::parse_current_key(&[(vec![0, 0, 0, 0],)]), None);
+        assert_eq!(kde::shown(0), "");
+        // KeypadModifier (0x2000_0000) and GroupSwitchModifier (0x4000_0000) must be masked off.
+        assert_eq!(kde::shown(0x0400_0000 | 0x2000_0000 | 0x0100_0012), "Ctrl+Left");
+        assert_eq!(kde::shown(0x0200_0000 | 0x0100_0002), "Shift+Tab");
+
+        // All 18 previously missing keys from shell/ui/shortcut.js must succeed in both GNOME and KDE.
+        let keys = [
+            ("Up", "<Control>Up", "Ctrl+Up"),
+            ("Down", "<Control>Down", "Ctrl+Down"),
+            ("Left", "<Control>Left", "Ctrl+Left"),
+            ("Right", "<Control>Right", "Ctrl+Right"),
+            ("Backspace", "<Control>BackSpace", "Ctrl+Backspace"),
+            ("Delete", "<Control>Delete", "Ctrl+Delete"),
+            ("Home", "<Control>Home", "Ctrl+Home"),
+            ("End", "<Control>End", "Ctrl+End"),
+            ("PageUp", "<Control>Page_Up", "Ctrl+PageUp"),
+            ("PageDown", "<Control>Page_Down", "Ctrl+PageDown"),
+            ("Insert", "<Control>Insert", "Ctrl+Insert"),
+            ("Minus", "<Control>minus", "Ctrl+Minus"),
+            ("Equal", "<Control>equal", "Ctrl+Equal"),
+            ("Semicolon", "<Control>semicolon", "Ctrl+Semicolon"),
+            ("Quote", "<Control>apostrophe", "Ctrl+Quote"),
+            ("BracketLeft", "<Control>bracketleft", "Ctrl+BracketLeft"),
+            ("BracketRight", "<Control>bracketright", "Ctrl+BracketRight"),
+            ("Backslash", "<Control>backslash", "Ctrl+Backslash"),
+        ];
+        for (key, expected_gnome, expected_shown) in keys {
+            let accel = format!("Ctrl+{key}");
+            let gnome_binding = gnome::to_gnome(&accel).unwrap_or_else(|e| panic!("gnome failed for {accel}: {e}"));
+            assert_eq!(gnome_binding, expected_gnome, "gnome mapping for {accel}");
+            assert_eq!(gnome::shown(&gnome_binding), expected_shown, "gnome shown for {accel}");
+            let qt = kde::to_qt(&accel).unwrap_or_else(|e| panic!("kde failed for {accel}: {e}"));
+            assert_ne!(qt, 0);
+            assert!(!kde::shown(qt).contains("0x"), "kde::shown returned hex for {accel}: {}", kde::shown(qt));
+        }
     }
 }

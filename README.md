@@ -174,7 +174,7 @@ than the processor and getting the same results. On Windows and Linux PCs with a
 Boost), DigUp automatically sets up Intel's [OpenVINO](https://github.com/openvinotoolkit/openvino) runtime during
 first launch, downloads static-shape OpenVINO ONNX EmbeddingGemma 2 models with persistent NPU blob caching, and
 benchmarks the NPU alongside the GPU and processor (you can also switch devices in
-Settings → General or with `DIGUP_DEVICE=npu|gpu|cpu`). On Linux, this requires the Intel NPU driver (`intel_vpu` and
+Settings → General → Where the model runs, or with `DIGUP_DEVICE=npu|gpu|cpu`). On Linux, this requires the Intel NPU driver (`intel_vpu` and
 `intel-level-zero-npu` with `render` group access); if missing, DigUp falls back to GPU or CPU automatically. Every
 vector lives in the same 768-dimensional space, which is why one query can rank a video frame against a PDF page. A
 search embeds your words in milliseconds and compares them with everything in the index. Exact-word matches get a
@@ -236,10 +236,12 @@ languages written without spaces, like Chinese, Japanese and Thai, aren't split 
 On a Mac, quit it, then delete DigUp.app and `~/Library/Application Support/DigUp`, which holds the model and the
 indexes. Its settings are in `~/Library/Preferences/com.abdurrahim.DigUp.plist`. With Homebrew, `brew uninstall --cask
 --zap digup` removes all of it.
-On Windows, uninstall it in Settings → Apps; tick "Delete the application data" to remove the model and the index too.
-On Linux, `sudo apt remove dig-up` (or delete the AppImage), then delete `~/.local/share/digup` (the model and the
-index), `~/.config/com.abdurrahim.DigUp`, `~/.local/share/com.abdurrahim.DigUp` and, if it opened at login,
-`~/.config/autostart/DigUp.desktop`. On GNOME, also remove its shortcut in Settings → Keyboard.
+On Windows, uninstall it in Settings → Apps; tick "Delete the application data" to remove the model, the index, and
+any Intel NPU runtime (`%LOCALAPPDATA%\DigUp\npu-worker`) too.
+On Linux, `sudo apt remove dig-up` (or delete the AppImage), then delete `~/.local/share/digup` (the model, the index,
+and any Intel NPU runtime in `npu-worker`), `~/.config/com.abdurrahim.DigUp`, `~/.local/share/com.abdurrahim.DigUp`
+and, if it opened at login, `~/.config/autostart/DigUp.desktop`. On GNOME, also remove its shortcut in Settings →
+Keyboard.
 
 ## Support
 

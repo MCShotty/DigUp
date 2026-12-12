@@ -144,13 +144,14 @@ pub const SETTINGS: &[SettingEntry] = &[
 /// Scores a single settings entry against `query`. Returns `None` if it doesn't match all query tokens, or
 /// `Some(score)` in `(0.0, 1.0]` where higher is a stronger match.
 pub fn score_entry(entry: &SettingEntry, query: &str) -> Option<f64> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.len() < 2 {
+    let q = query.trim().to_lowercase();
+    let q_chars = q.chars().count();
+    if q_chars < 2 {
         return None;
     }
-    let title = entry.title.to_ascii_lowercase();
-    let category = entry.category.to_ascii_lowercase();
-    let keywords = entry.keywords.to_ascii_lowercase();
+    let title = entry.title.to_lowercase();
+    let category = entry.category.to_lowercase();
+    let keywords = entry.keywords.to_lowercase();
 
     if title == q {
         return Some(1.0);
@@ -158,40 +159,41 @@ pub fn score_entry(entry: &SettingEntry, query: &str) -> Option<f64> {
     if title.starts_with(&q) {
         return Some(0.95);
     }
-    // Prefix of any word in the title (e.g. "update" → "Windows Update", "light" → "Night light").
-    if title.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == q) {
+    let title_words: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // Exact or prefix match of any word in the title (e.g. "update" → "Windows Update", "light" → "Night light").
+    if title_words.iter().any(|word| *word == q) {
         return Some(0.90);
     }
-    if title.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.starts_with(&q)) {
+    if title_words.iter().any(|word| word.starts_with(&q)) {
         return Some(0.84);
     }
-    if title.contains(&q) {
+    if q_chars >= 3 && title.contains(&q) {
         return Some(0.78);
     }
 
     // Multi-word or synonym match across title + category + keywords: every token must match somewhere.
-    let tokens: Vec<&str> = q.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<&str> = q.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
     if tokens.is_empty() {
         return None;
     }
-    let title_words: Vec<&str> = title.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let kw_words: Vec<&str> = keywords.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let cat_words: Vec<&str> = category.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let kw_words: Vec<&str> = keywords.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let cat_words: Vec<&str> = category.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
 
     let mut total = 0.0;
     let mut matched_title = 0usize;
     for token in &tokens {
+        let t_chars = token.chars().count();
         if title_words.iter().any(|w| w == token) {
             total += 0.88;
             matched_title += 1;
-        } else if title_words.iter().any(|w| w.starts_with(token)) {
+        } else if t_chars >= 2 && title_words.iter().any(|w| w.starts_with(token)) {
             total += 0.80;
             matched_title += 1;
         } else if kw_words.iter().any(|w| w == token) {
             total += 0.72;
-        } else if kw_words.iter().any(|w| w.starts_with(token)) && token.len() >= 2 {
+        } else if t_chars >= 2 && kw_words.iter().any(|w| w.starts_with(token)) {
             total += 0.64;
-        } else if cat_words.iter().any(|w| w.starts_with(token)) && token.len() >= 2 {
+        } else if t_chars >= 2 && cat_words.iter().any(|w| w.starts_with(token)) {
             total += 0.56;
         } else {
             return None;
@@ -202,8 +204,8 @@ pub fn score_entry(entry: &SettingEntry, query: &str) -> Option<f64> {
     if matched_title == tokens.len() {
         score = (score + 0.06).min(0.94);
     }
-    // Exact phrase inside keywords (e.g. "dark mode", "blue light", "environment variables").
-    if tokens.len() >= 2 && keywords.contains(&q) {
+    // Exact phrase inside keywords (e.g. "dark mode", "dark-mode", "blue light", "environment variables").
+    if tokens.len() >= 2 && keywords.contains(&tokens.join(" ")) {
         score = score.max(0.82);
     }
     Some(score)
@@ -283,6 +285,10 @@ mod tests {
         assert_eq!(dark[0]["title"], "Colors");
         assert_eq!(dark[0]["path"], "ms-settings:colors");
 
+        let dark_hyphen = search("dark-mode", 5);
+        assert_eq!(dark_hyphen[0]["path"], "ms-settings:colors");
+        assert!(dark_hyphen[0]["score"].as_f64().unwrap() >= 0.82);
+
         let wifi = search("wifi", 5);
         assert_eq!(wifi[0]["title"], "Wi-Fi");
 
@@ -293,5 +299,14 @@ mod tests {
         assert_eq!(taskmgr[0]["path"], "taskmgr.exe");
 
         assert!(search("a", 5).is_empty(), "1-char queries should not flood results");
+    }
+
+    #[test]
+    fn avoids_short_substring_and_single_char_token_flooding() {
+        // "in" must not match "Windows Settings" via substring contains inside "windows".
+        let windows_settings = SETTINGS.iter().find(|e| e.uri == "ms-settings:").unwrap();
+        assert_eq!(score_entry(windows_settings, "in"), None);
+        // "a b" must not match arbitrary multi-word titles via 1-char prefixes.
+        assert_eq!(score_entry(windows_settings, "w s"), None);
     }
 }

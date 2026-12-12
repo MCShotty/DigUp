@@ -8,11 +8,12 @@ extension DocExtractor {
     static func richText(of url: URL, type ext: String) throws -> String {
         switch ext {
         case "docx":
-            return plainText(fromHTML: asHTML(try Zip.entry("word/document.xml", in: url), paragraphs: ["w:p"],
-                                              breaks: ["w:br", "w:cr"], spaces: ["w:tab"]))
+            if OfficeText.isCompoundFile(url) { throw ExtractError.locked }
+            let zip = try ZipArchive(url)
+            return docxText(try zip.required("word/document.xml"))
         case "odt":
-            return plainText(fromHTML: asHTML(try Zip.entry("content.xml", in: url), paragraphs: ["text:p", "text:h"],
-                                              breaks: ["text:line-break"], spaces: ["text:tab", "text:s"]))
+            let zip = try ZipArchive(url)
+            return odtText(try zip.required("content.xml"))
         case "rtf":
             return RTF.text(try readText(url))
         default:
@@ -20,18 +21,125 @@ extension DocExtractor {
         }
     }
 
-    /// Word-processing XML as the little HTML `plainText` reads: paragraph ends become `</p>`, breaks `<br>`, tabs and
-    /// spaces a space; every other tag is stripped there.
-    static func asHTML(_ xml: String, paragraphs: [String], breaks: [String], spaces: [String]) -> String {
-        var text = xml
-        for tag in paragraphs { text = text.replacingOccurrences(of: "</\(tag)>", with: "</p>") }
-        for tag in breaks {
-            text = text.replacingOccurrences(of: "<\(tag)\\b[^>]*/?>", with: "<br>", options: .regularExpression)
+    /// WordprocessingML (`word/document.xml`): concatenates `<w:t>` runs without inserting spaces at inline tags,
+    /// skips field codes (`w:instrText`), tracked deletions (`w:del`/`w:delText`/`w:moveFrom`) and duplicate
+    /// `mc:Fallback` shapes, and caps output at `OfficeText.maxCharacters`.
+    static func docxText(_ xml: [UInt8]) -> String {
+        var scan = XMLScanner(xml)
+        var out = ""
+        var stack: [String] = []
+        var bufferedBytes = 0
+        var inText = 0
+        var skipped = 0
+        func appendText(_ chunk: String) {
+            guard !chunk.isEmpty else { return }
+            if stack.isEmpty {
+                out += chunk
+            } else {
+                stack[stack.count - 1] += chunk
+                bufferedBytes += chunk.utf8.count
+            }
         }
-        for tag in spaces {
-            text = text.replacingOccurrences(of: "<\(tag)\\b[^>]*/?>", with: " ", options: .regularExpression)
+        func emitParagraph(_ raw: String) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return }
+            out += line
+            out += "\n"
         }
-        return text
+        while out.utf8.count + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
+            switch event {
+            case .open(let name, _, let empty):
+                switch OfficeText.local(name) {
+                case "p":
+                    if !empty { stack.append("") }
+                case "t":
+                    if !empty { inText += 1 }
+                case "br", "cr":
+                    if skipped == 0 { appendText("\n") }
+                case "tab":
+                    if skipped == 0 { appendText(" ") }
+                case "noBreakHyphen":
+                    if skipped == 0 { appendText("-") }
+                case "instrText", "delText", "del", "moveFrom", "Fallback":
+                    if !empty { skipped += 1 }
+                default: break
+                }
+            case .close(let name):
+                switch OfficeText.local(name) {
+                case "p":
+                    if let finished = stack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
+                        emitParagraph(finished)
+                    }
+                case "t":
+                    inText = max(0, inText - 1)
+                case "instrText", "delText", "del", "moveFrom", "Fallback":
+                    skipped = max(0, skipped - 1)
+                default: break
+                }
+            case .text(let range, let raw):
+                if inText > 0, skipped == 0 {
+                    appendText(scan.string(range, raw: raw))
+                }
+            }
+        }
+        while let remaining = stack.popLast() { emitParagraph(remaining) }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// OpenDocument Text (`content.xml`): concatenates inline spans inside `<text:p>`/`<text:h>` without splitting
+    /// words, turns `<text:s>`/`<text:tab>` into spaces and `<text:line-break>` into line breaks, skips tracked
+    /// deletions and comment metadata, and caps output at `OfficeText.maxCharacters`.
+    static func odtText(_ xml: [UInt8]) -> String {
+        var scan = XMLScanner(xml)
+        var out = ""
+        var stack: [String] = []
+        var bufferedBytes = 0
+        var skipped = 0
+        func appendText(_ chunk: String) {
+            guard !chunk.isEmpty, !stack.isEmpty else { return }
+            stack[stack.count - 1] += chunk
+            bufferedBytes += chunk.utf8.count
+        }
+        func emitParagraph(_ raw: String) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return }
+            out += line
+            out += "\n"
+        }
+        while out.utf8.count + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
+            switch event {
+            case .open(let name, _, let empty):
+                switch OfficeText.local(name) {
+                case "p", "h":
+                    if !empty { stack.append("") }
+                case "s", "tab":
+                    if !stack.isEmpty, skipped == 0 { appendText(" ") }
+                case "line-break":
+                    if !stack.isEmpty, skipped == 0 { appendText("\n") }
+                case "tracked-changes", "deletion", "creator", "date", "binary-data":
+                    if !empty { skipped += 1 }
+                default: break
+                }
+            case .close(let name):
+                switch OfficeText.local(name) {
+                case "p", "h":
+                    if let finished = stack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
+                        emitParagraph(finished)
+                    }
+                case "tracked-changes", "deletion", "creator", "date", "binary-data":
+                    skipped = max(0, skipped - 1)
+                default: break
+                }
+            case .text(let range, let raw):
+                if !stack.isEmpty, skipped == 0 {
+                    appendText(scan.string(range, raw: raw))
+                }
+            }
+        }
+        while let remaining = stack.popLast() { emitParagraph(remaining) }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -50,11 +158,12 @@ enum Zip {
 /// same name.
 final class ZipArchive {
     private let reader: FileReader
-    private let zip = UnsafeMutablePointer<mz_zip_archive>.allocate(capacity: 1)
+    private let zip: UnsafeMutablePointer<mz_zip_archive>
     private var open = false
 
     init(_ url: URL) throws {
         reader = try FileReader(url)
+        zip = UnsafeMutablePointer<mz_zip_archive>.allocate(capacity: 1)
         zip.initialize(to: mz_zip_archive())
         zip.pointee.m_pIO_opaque = reader.opaque
         zip.pointee.m_pRead = { opaque, offset, buffer, count in
@@ -83,12 +192,19 @@ final class ZipArchive {
         guard stat.m_uncomp_size <= UInt64(Self.maxEntrySize) else {
             throw ExtractError.unreadable("\(name) is \(stat.m_uncomp_size >> 20) MB, more than is read")
         }
-        var size = 0
-        guard let bytes = mz_zip_reader_extract_to_heap(zip, mz_uint(index), &size, 0) else {
-            throw ExtractError.unreadable("can't read \(name)")
+        let count = Int(stat.m_uncomp_size)
+        if count == 0 {
+            guard mz_zip_reader_extract_to_mem(zip, mz_uint(index), nil, 0, 0) != 0 else {
+                throw ExtractError.unreadable("can't read \(name)")
+            }
+            return []
         }
-        defer { mz_free(bytes) }
-        return Array(UnsafeRawBufferPointer(start: bytes, count: size).bindMemory(to: UInt8.self))
+        var out = [UInt8](repeating: 0, count: count)
+        let ok = out.withUnsafeMutableBytes { buffer in
+            mz_zip_reader_extract_to_mem(zip, mz_uint(index), buffer.baseAddress, buffer.count, 0)
+        }
+        guard ok != 0 else { throw ExtractError.unreadable("can't read \(name)") }
+        return out
     }
 }
 
@@ -101,13 +217,22 @@ enum RTF {
         "datastore", "xmlnstbl", "latentstyles", "pgdsctbl", "filetbl", "revtbl", "mmathPr", "fldinst", "object",
     ]
 
+    private static let windows1252Specials: [UInt8: UInt32] = [
+        0x80: 0x20AC, 0x82: 0x201A, 0x83: 0x0192, 0x84: 0x201E, 0x85: 0x2026, 0x86: 0x2020, 0x87: 0x2021,
+        0x88: 0x02C6, 0x89: 0x2030, 0x8A: 0x0160, 0x8B: 0x2039, 0x8C: 0x0152, 0x8E: 0x017D, 0x91: 0x2018,
+        0x92: 0x2019, 0x93: 0x201C, 0x94: 0x201D, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014, 0x98: 0x02DC,
+        0x99: 0x2122, 0x9A: 0x0161, 0x9B: 0x203A, 0x9C: 0x0153, 0x9E: 0x017E, 0x9F: 0x0178,
+    ]
+
     static func text(_ rtf: String) -> String {
         let chars = Array(rtf.unicodeScalars)
         var out = String.UnicodeScalarView()
         var i = 0
-        var skipDepth = 0        // inside a skipped group: its nesting depth
-        var unicodeSkip = 1      // \ucN: characters after \uN to skip
+        var skipDepth = 0              // inside a skipped group: its nesting depth
+        var unicodeSkip = 1            // \ucN: characters after \uN to skip
+        var unicodeSkipStack: [Int] = []
         var pendingSkip = 0
+        var pendingSurrogate: UInt16?  // UTF-16 high surrogate awaiting its low surrogate
         func isLetter(_ c: Unicode.Scalar) -> Bool { ("a"..."z").contains(c) || ("A"..."Z").contains(c) }
         func isDigit(_ c: Unicode.Scalar) -> Bool { ("0"..."9").contains(c) }
         while i < chars.count {
@@ -120,6 +245,9 @@ enum RTF {
             switch c {
             case "{":
                 var j = i + 1
+                while j < chars.count, chars[j] == " " || chars[j] == "\t" || chars[j] == "\r" || chars[j] == "\n" {
+                    j += 1
+                }
                 if j < chars.count, chars[j] == "\\" {
                     j += 1
                     if j < chars.count, chars[j] == "*" {   // {\* …}: a destination readers may ignore
@@ -138,8 +266,12 @@ enum RTF {
                         continue
                     }
                 }
+                unicodeSkipStack.append(unicodeSkip)
                 i += 1
             case "}":
+                if let saved = unicodeSkipStack.popLast() { unicodeSkip = saved }
+                pendingSkip = 0
+                pendingSurrogate = nil
                 i += 1
             case "\\":
                 i += 1
@@ -147,7 +279,12 @@ enum RTF {
                 let next = chars[i]
                 if next == "'" {   // \'hh: a byte in the document's code page (Windows-1252 here)
                     if i + 2 < chars.count, let byte = UInt8(String(String.UnicodeScalarView(chars[(i + 1)...(i + 2)])), radix: 16) {
-                        if pendingSkip > 0 { pendingSkip -= 1 } else { out.append(windows1252(byte)) }
+                        if pendingSkip > 0 {
+                            pendingSkip -= 1
+                        } else {
+                            pendingSurrogate = nil
+                            out.append(windows1252(byte))
+                        }
                         i += 3
                     } else {
                         i += 1
@@ -160,21 +297,54 @@ enum RTF {
                     while j < chars.count, isDigit(chars[j]) { number.unicodeScalars.append(chars[j]); j += 1 }
                     if j < chars.count, chars[j] == " " { j += 1 }   // the space ending a control word is part of it
                     switch word {
-                    case "par", "line", "sect", "page", "row": out.append("\n")
-                    case "tab", "cell": out.append("\t")
-                    case "emdash": out.append("—")
-                    case "endash": out.append("–")
-                    case "lquote": out.append("‘")
-                    case "rquote": out.append("’")
-                    case "ldblquote": out.append("“")
-                    case "rdblquote": out.append("”")
-                    case "bullet": out.append("•")
-                    case "uc": unicodeSkip = Int(number) ?? 1
+                    case "par", "line", "sect", "page", "row":
+                        pendingSurrogate = nil
+                        out.append("\n")
+                    case "tab", "cell":
+                        pendingSurrogate = nil
+                        out.append("\t")
+                    case "emdash":
+                        pendingSurrogate = nil
+                        out.append("—")
+                    case "endash":
+                        pendingSurrogate = nil
+                        out.append("–")
+                    case "lquote":
+                        pendingSurrogate = nil
+                        out.append("‘")
+                    case "rquote":
+                        pendingSurrogate = nil
+                        out.append("’")
+                    case "ldblquote":
+                        pendingSurrogate = nil
+                        out.append("“")
+                    case "rdblquote":
+                        pendingSurrogate = nil
+                        out.append("”")
+                    case "bullet":
+                        pendingSurrogate = nil
+                        out.append("•")
+                    case "uc":
+                        unicodeSkip = max(0, Int(number) ?? 1)
                     case "u":
-                        // \uN is a signed 16-bit value (negative ones wrap); anything past that is a broken file, not a trap.
-                        if let value = Int(number), (-65536..<65536).contains(value),
-                           let scalar = Unicode.Scalar(UInt32(value < 0 ? value + 65536 : value)) {
-                            out.append(scalar)
+                        // \uN is a signed 16-bit UTF-16 code unit (negative values wrap); surrogate pairs combine into
+                        // one scalar. Out-of-range values from broken files are ignored rather than trapping.
+                        if let value = Int(number), (-65536..<65536).contains(value) {
+                            let codeUnit = UInt16(value < 0 ? value + 65536 : value)
+                            if (0xD800...0xDBFF).contains(codeUnit) {
+                                pendingSurrogate = codeUnit
+                            } else if (0xDC00...0xDFFF).contains(codeUnit) {
+                                if let high = pendingSurrogate {
+                                    let combined = 0x10000 + ((UInt32(high - 0xD800) << 10) | UInt32(codeUnit - 0xDC00))
+                                    if let scalar = Unicode.Scalar(combined) { out.append(scalar) }
+                                }
+                                pendingSurrogate = nil
+                            } else {
+                                pendingSurrogate = nil
+                                if let scalar = Unicode.Scalar(UInt32(codeUnit)) { out.append(scalar) }
+                            }
+                        } else {
+                            pendingSurrogate = nil
                         }
                         pendingSkip = unicodeSkip
                     default: break
@@ -182,9 +352,15 @@ enum RTF {
                     i = j
                 } else {
                     switch next {
-                    case "\\", "{", "}": out.append(next)
-                    case "~": out.append(" ")
-                    case "\n", "\r": out.append("\n")
+                    case "\\", "{", "}":
+                        pendingSurrogate = nil
+                        out.append(next)
+                    case "~":
+                        pendingSurrogate = nil
+                        out.append(" ")
+                    case "\n", "\r":
+                        pendingSurrogate = nil
+                        out.append("\n")
                     default: break   // \-, \_, \:, \| and other symbols
                     }
                     i += 1
@@ -192,7 +368,12 @@ enum RTF {
             case "\r", "\n":
                 i += 1
             default:
-                if pendingSkip > 0 { pendingSkip -= 1 } else { out.append(c) }
+                if pendingSkip > 0 {
+                    pendingSkip -= 1
+                } else {
+                    pendingSurrogate = nil
+                    out.append(c)
+                }
                 i += 1
             }
         }
@@ -201,13 +382,7 @@ enum RTF {
 
     /// Windows-1252's upper half; the rest is Latin-1.
     private static func windows1252(_ byte: UInt8) -> Unicode.Scalar {
-        let specials: [UInt8: UInt32] = [
-            0x80: 0x20AC, 0x82: 0x201A, 0x83: 0x0192, 0x84: 0x201E, 0x85: 0x2026, 0x86: 0x2020, 0x87: 0x2021,
-            0x88: 0x02C6, 0x89: 0x2030, 0x8A: 0x0160, 0x8B: 0x2039, 0x8C: 0x0152, 0x8E: 0x017D, 0x91: 0x2018,
-            0x92: 0x2019, 0x93: 0x201C, 0x94: 0x201D, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014, 0x98: 0x02DC,
-            0x99: 0x2122, 0x9A: 0x0161, 0x9B: 0x203A, 0x9C: 0x0153, 0x9E: 0x017E, 0x9F: 0x0178,
-        ]
-        return Unicode.Scalar(specials[byte] ?? UInt32(byte)) ?? " "
+        Unicode.Scalar(windows1252Specials[byte] ?? UInt32(byte)) ?? " "
     }
 }
 #endif

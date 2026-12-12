@@ -1,9 +1,16 @@
 import CLlama
 import DigUpKit
 import Foundation
+#if os(Windows)
+import WinSDK
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
-/// EmbeddingGemma 2 on llama.cpp (Metal), in this process: the image and audio encoders (mtmd) feed the text model, and
-/// its mean-pooled, L2-normalized output is the vector.
+/// EmbeddingGemma 2 on llama.cpp (Metal, CUDA, Vulkan, or CPU), in this process: the image and audio encoders (mtmd)
+/// feed the text model, and its mean-pooled, L2-normalized output is the vector.
 ///
 /// Inputs are framed as the reference (mlx-vlm, transformers) frames them: `<bos> text <eos>`,
 /// `<bos> <|image> soft tokens <image|> <eos>` and the same for audio. The model is non-causal with no KV cache, so
@@ -35,31 +42,87 @@ public final class LlamaEmbedder: Embedder {
     private var context: OpaquePointer?
     private var media: OpaquePointer?
     private var batch: OpaquePointer?
-    private let vocab: OpaquePointer?
-    private let embeddingSize: Int   // 768: the output projection
-    private let rowSize: Int         // the width of encoder rows fed to the text model
+    private var vocab: OpaquePointer?
+    private var embeddingSize: Int = 768   // 768: the output projection
+    private var rowSize: Int = 0           // the width of encoder rows fed to the text model
     private let maxTokens: Int
     private static let maxSequences = 16
     private var sequences: Int32 = 0  // in `batch`
     private var tokens = 0            // in `batch`
     private var position: llama_pos = 0
+    private var closed = false
 
     /// `textOnly`: just the text model (queries). `log`: where llama.cpp's warnings and errors go (stderr when nil).
     public init(models: LlamaModels, textOnly: Bool, log: URL? = nil) throws {
         let started = Date()
-        LlamaLog.shared.send(to: log)
-        _ = Self.backend
-        guard textOnly || models.media != nil else {
-            throw WorkerError.notFound("\(LlamaModels.mediaFile) (images and audio) isn't downloaded yet")
-        }
-        var modelParams = llama_model_default_params()
-        modelParams.n_gpu_layers = Self.cpuOnly ? 0 : 999
-        guard let model = llama_model_load_from_file(models.text.path, modelParams) else {
-            throw WorkerError.failed("can't load \(models.text.path)")
-        }
         // One input must fit one micro-batch: 2048 tokens (the reference's cut), which also holds a 1120-token image or
         // a 750-token 30 s clip. Queries are short, so the query encoder reserves less and cuts at 512.
         let maxTokens = textOnly ? 512 : 2048
+        self.maxTokens = maxTokens
+        let known = Self.modelInfo
+        self.info = WorkerInfo(model: known.model, revision: known.revision, runtime: known.runtime, dtype: known.dtype,
+                               dim: known.dim, textOnly: textOnly, loadSeconds: nil)
+
+        LlamaLog.shared.send(to: log)
+        LlamaLog.shared.retain()
+        var keepLog = false
+        defer {
+            if !keepLog {
+                freeHandles()
+                closed = true
+                LlamaLog.shared.release()
+            }
+        }
+
+        guard textOnly || models.media != nil else {
+            throw WorkerError.notFound("\(LlamaModels.mediaFile) (images and audio) isn't downloaded yet")
+        }
+
+        let initialCPU = Self.cpuOnly
+        let forcedGPU = Self.forcedDevice == "gpu"
+        Self.ensureBackend(cpuOnly: initialCPU)
+        let canFallbackToCPU = !initialCPU && !forcedGPU && Self.hasLoadedGPUDevice()
+        let attempts = canFallbackToCPU ? [false, true] : [initialCPU]
+
+        var ranOnCPU = initialCPU
+        var lastError: Error?
+        for (attemptIndex, useCPU) in attempts.enumerated() {
+            do {
+                try loadRuntime(models: models, textOnly: textOnly, useCPU: useCPU)
+                // The first calls build the Metal/Vulkan pipelines: pay that now (the panel is opening).
+                for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
+                ranOnCPU = useCPU
+                lastError = nil
+                break
+            } catch {
+                freeHandles()
+                lastError = error
+                let hasNext = attemptIndex + 1 < attempts.count
+                if !useCPU && hasNext {
+                    LlamaLog.shared.line("GPU initialization failed (\(error)); falling back to CPU")
+                    continue
+                }
+                throw error
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
+
+        keepLog = true
+        let seconds = (Date().timeIntervalSince(started) * 100).rounded() / 100
+        info = WorkerInfo(model: info.model, revision: info.revision, runtime: info.runtime, dtype: info.dtype,
+                          dim: info.dim, textOnly: textOnly, loadSeconds: seconds)
+        LlamaLog.shared.line("ready in \(seconds) s (\(textOnly ? "text-only" : "full"), "
+                             + "\(ranOnCPU ? "cpu" : "gpu"), llama.cpp \(Self.buildTag), vectors \(Self.vectorVersion))")
+    }
+
+    private func loadRuntime(models: LlamaModels, textOnly: Bool, useCPU: Bool) throws {
+        var modelParams = llama_model_default_params()
+        modelParams.n_gpu_layers = useCPU ? 0 : 999
+        guard let model = llama_model_load_from_file(models.text.path, modelParams) else {
+            throw WorkerError.failed("can't load \(models.text.path)")
+        }
         var params = llama_context_default_params()
         params.n_ctx = UInt32(maxTokens)
         params.n_batch = UInt32(maxTokens)
@@ -79,7 +142,7 @@ public final class LlamaEmbedder: Embedder {
         var media: OpaquePointer?
         if let mediaFile = models.media, !textOnly {
             var mediaParams = mtmd_context_params_default()
-            mediaParams.use_gpu = !Self.cpuOnly
+            mediaParams.use_gpu = !useCPU
             mediaParams.print_timings = false
             mediaParams.warmup = true
             mediaParams.image_min_tokens = 1      // never rescale: images arrive at their final size (ImageSizing)
@@ -94,49 +157,73 @@ public final class LlamaEmbedder: Embedder {
                 throw WorkerError.failed("can't load \(mediaFile.path)")
             }
         }
+        guard let batch = llama_batch_ext_init(context) else {
+            if let media { mtmd_free(media) }
+            llama_free(context)
+            llama_model_free(model)
+            throw WorkerError.failed("can't allocate a llama.cpp batch")
+        }
+        guard let vocab = llama_model_get_vocab(model) else {
+            llama_batch_ext_free(batch)
+            if let media { mtmd_free(media) }
+            llama_free(context)
+            llama_model_free(model)
+            throw WorkerError.failed("can't read llama.cpp model vocabulary")
+        }
+
         self.model = model
         self.context = context
         self.media = media
-        batch = llama_batch_ext_init(context)
-        vocab = llama_model_get_vocab(model)
+        self.batch = batch
+        self.vocab = vocab
         embeddingSize = Int(llama_model_n_embd_out(model))
         rowSize = Int(llama_model_n_embd_inp(model))
-        self.maxTokens = maxTokens
         let known = Self.modelInfo
         info = WorkerInfo(model: known.model, revision: known.revision, runtime: known.runtime, dtype: known.dtype,
                           dim: embeddingSize, textOnly: textOnly, loadSeconds: nil)
-        // The first calls build the Metal pipelines: pay that now (the panel is opening).
-        do {
-            for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
-        } catch {
-            close()
-            throw error
-        }
-        let seconds = (Date().timeIntervalSince(started) * 100).rounded() / 100
-        info = WorkerInfo(model: info.model, revision: info.revision, runtime: info.runtime, dtype: info.dtype,
-                          dim: info.dim, textOnly: textOnly, loadSeconds: seconds)
-        LlamaLog.shared.line("ready in \(seconds) s (\(textOnly ? "text-only" : "full"), llama.cpp \(Self.buildTag), "
-                             + "vectors \(Self.vectorVersion))")
+    }
+
+    private func freeHandles() {
+        if let batch { llama_batch_ext_free(batch) }
+        if let media { mtmd_free(media) }
+        if let context { llama_free(context) }
+        if let model { llama_model_free(model) }
+        (batch, media, context, model, vocab) = (nil, nil, nil, nil, nil)
+        sequences = 0
+        tokens = 0
+        position = 0
     }
 
     deinit { close() }
 
     public func close() {
-        if let batch { llama_batch_ext_free(batch) }
-        if let media { mtmd_free(media) }
-        if let context { llama_free(context) }
-        if let model { llama_model_free(model) }
-        (batch, media, context, model) = (nil, nil, nil, nil)
+        freeHandles()
+        if !closed {
+            closed = true
+            LlamaLog.shared.release()
+        }
+    }
+
+    private func requireOpen() throws -> (context: OpaquePointer, batch: OpaquePointer, vocab: OpaquePointer) {
+        guard let context, let batch, let vocab else {
+            throw WorkerError.failed("embedder is closed")
+        }
+        return (context, batch, vocab)
     }
 
     // MARK: Embedder
 
     public func embedTexts(_ texts: [String]) throws -> [[Float]] {
+        _ = try requireOpen()
+        guard !texts.isEmpty else { return [] }
         reset()
+        defer { reset() }
         var vectors: [[Float]] = []
         for text in texts {
-            let tokens = tokenize(text)
-            if sequences == Self.maxSequences || self.tokens + tokens.count > maxTokens { vectors += try run() }
+            let tokens = try tokenize(text)
+            if sequences > 0 && (sequences == Self.maxSequences || self.tokens + tokens.count > maxTokens) {
+                vectors += try run()
+            }
             begin()
             for token in tokens { try add(token: token) }
         }
@@ -145,20 +232,25 @@ public final class LlamaEmbedder: Embedder {
     }
 
     public func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] {
+        _ = try requireOpen()
         guard media != nil else { throw WorkerError.failed("this embedder was started text-only") }
         guard Self.budgets.contains(budget) else { throw WorkerError.failed("budget must be one of \(Self.budgets)") }
-        return paths.map { path in embedding { try embedMedia(path, image: true, budget: budget) } }
+        return try embedMediaBatch(paths, image: true, budget: budget)
     }
 
     public func embedAudio(_ paths: [String]) throws -> [Embedding] {
+        _ = try requireOpen()
         guard media != nil else { throw WorkerError.failed("this embedder was started text-only") }
-        return paths.map { path in embedding { try embedMedia(path, image: false, budget: 0) } }
+        return try embedMediaBatch(paths, image: false, budget: 0)
     }
 
-    /// One file's vector, or why it has none (an unreadable file must not sink its neighbours).
-    private func embedding(_ make: () throws -> [Float]) -> Embedding {
+    /// One file's vector, or why it has none (an unreadable file must not sink its neighbours, while fatal
+    /// engine/GPU `WorkerError`s propagate so indexing pauses cleanly instead of marking files failed).
+    private func embedding(_ make: () throws -> [Float]) throws -> Embedding {
         do {
             return Embedding(vector: try make(), error: nil)
+        } catch let error as WorkerError {
+            throw error
         } catch {
             return Embedding(vector: nil, error: String("\(error)".prefix(300)))
         }
@@ -166,10 +258,114 @@ public final class LlamaEmbedder: Embedder {
 
     // MARK: Media
 
-    private func embedMedia(_ path: String, image: Bool, budget: Int) throws -> [Float] {
+    private enum MediaPiece {
+        case tokens([llama_token])
+        case embeddings([Float], count: Int)
+    }
+
+    private struct PreparedMedia {
+        let pieces: [MediaPiece]
+        let totalTokens: Int
+    }
+
+    /// Encodes media items and batches their text-backbone sequences into shared `llama_process` calls up to
+    /// `maxSequences` / `maxTokens`, isolating per-file decode/encode errors while propagating fatal `WorkerError`s.
+    private func embedMediaBatch(_ paths: [String], image: Bool, budget: Int) throws -> [Embedding] {
+        guard !paths.isEmpty else { return [] }
+        if paths.count == 1 {
+            return [try embedding { try embedSingleMedia(paths[0], image: image, budget: budget) }]
+        }
+
+        var results = [Embedding](repeating: Embedding(vector: nil, error: nil), count: paths.count)
+        var queuedIndices: [Int] = []
+        reset()
+        defer { reset() }
+
+        func flushBatch() throws {
+            guard !queuedIndices.isEmpty else { return }
+            let vectors = try run()
+            guard vectors.count == queuedIndices.count else {
+                throw WorkerError.failed("batch returned \(vectors.count) vectors for \(queuedIndices.count) inputs")
+            }
+            for (index, vector) in zip(queuedIndices, vectors) {
+                results[index] = Embedding(vector: vector, error: nil)
+            }
+            queuedIndices.removeAll(keepingCapacity: true)
+        }
+
+        for (index, path) in paths.enumerated() {
+            let prepared: PreparedMedia
+            do {
+                prepared = try prepareMedia(path, image: image, budget: budget)
+            } catch let error as WorkerError {
+                throw error
+            } catch {
+                results[index] = Embedding(vector: nil, error: String("\(error)".prefix(300)))
+                continue
+            }
+
+            if prepared.totalTokens == 0 || prepared.totalTokens > maxTokens {
+                results[index] = Embedding(vector: nil, error: "media token count out of range (\(prepared.totalTokens))")
+                continue
+            }
+            if !queuedIndices.isEmpty && (sequences == Self.maxSequences || self.tokens + prepared.totalTokens > maxTokens) {
+                try flushBatch()
+            }
+
+            do {
+                begin()
+                for piece in prepared.pieces {
+                    switch piece {
+                    case .tokens(let tokenList):
+                        for token in tokenList { try add(token: token) }
+                    case .embeddings(var rows, let count):
+                        try rows.withUnsafeMutableBufferPointer { buffer in
+                            guard let base = buffer.baseAddress else { return }
+                            try add(rows: base, count: count)
+                        }
+                    }
+                }
+                queuedIndices.append(index)
+            } catch let error as WorkerError {
+                throw error
+            } catch {
+                // Should not happen given pre-checked token/sequence caps; fail loudly to avoid partial-sequence corruption.
+                throw WorkerError.failed("failed to queue \(path): \(error)")
+            }
+        }
+        try flushBatch()
+        return results
+    }
+
+    private func embedSingleMedia(_ path: String, image: Bool, budget: Int) throws -> [Float] {
+        let prepared = try prepareMedia(path, image: image, budget: budget)
+        guard prepared.totalTokens > 0, prepared.totalTokens <= maxTokens else {
+            throw LlamaError("media token count out of range (\(prepared.totalTokens)): \(path)")
+        }
+        reset()
+        defer { reset() }
+        begin()
+        for piece in prepared.pieces {
+            switch piece {
+            case .tokens(let tokenList):
+                for token in tokenList { try add(token: token) }
+            case .embeddings(var rows, let count):
+                try rows.withUnsafeMutableBufferPointer { buffer in
+                    guard let base = buffer.baseAddress else { return }
+                    try add(rows: base, count: count)
+                }
+            }
+        }
+        return try run()[0]
+    }
+
+    private func prepareMedia(_ path: String, image: Bool, budget: Int) throws -> PreparedMedia {
+        guard let media else { throw WorkerError.failed("this embedder was started text-only") }
         let bitmap = try load(path, image: image, budget: budget)
         defer { mtmd_bitmap_free(bitmap) }
-        let chunks = mtmd_input_chunks_init()
+        guard let chunks = mtmd_input_chunks_init() else {
+            throw WorkerError.failed("can't allocate mtmd input chunks")
+        }
         defer { mtmd_input_chunks_free(chunks) }
         var bitmaps: [OpaquePointer?] = [bitmap]
         let status = String(cString: mtmd_default_marker()).withCString { marker in
@@ -177,22 +373,28 @@ public final class LlamaEmbedder: Embedder {
             return mtmd_tokenize(media, chunks, &text, &bitmaps, 1)
         }
         guard status == 0 else { throw LlamaError("can't tokenize \(path) (\(status))") }
-        reset()
-        begin()
+
+        var pieces: [MediaPiece] = []
+        var totalTokens = 0
         for index in 0..<mtmd_input_chunks_size(chunks) {
             let chunk = mtmd_input_chunks_get(chunks, index)
             if mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT {
                 var count = 0
-                guard let tokens = mtmd_input_chunk_get_tokens_text(chunk, &count) else { continue }
-                for i in 0..<count { try add(token: tokens[i]) }
+                guard let tokens = mtmd_input_chunk_get_tokens_text(chunk, &count), count > 0 else { continue }
+                pieces.append(.tokens(Array(UnsafeBufferPointer(start: tokens, count: count))))
+                totalTokens += count
             } else {
                 guard mtmd_encode_chunk(media, chunk) == 0, let rows = mtmd_get_output_embd(media) else {
                     throw LlamaError("the encoder failed on \(path)")
                 }
-                try add(rows: rows, count: mtmd_input_chunk_get_n_tokens(chunk))
+                let count = mtmd_input_chunk_get_n_tokens(chunk)
+                guard count > 0 else { continue }
+                let copied = Array(UnsafeBufferPointer(start: rows, count: count * rowSize))
+                pieces.append(.embeddings(copied, count: count))
+                totalTokens += count
             }
         }
-        return try run()[0]
+        return PreparedMedia(pieces: pieces, totalTokens: totalTokens)
     }
 
     /// Reads an image or audio file with mtmd's helpers (stb_image, miniaudio at 16 kHz), resizes images for `budget`
@@ -248,17 +450,36 @@ public final class LlamaEmbedder: Embedder {
     // MARK: Text model
 
     /// `<bos> text <eos>`, cut to `maxTokens` the way transformers cuts (keeping both special tokens).
-    private func tokenize(_ text: String) -> [llama_token] {
+    private func tokenize(_ text: String) throws -> [llama_token] {
+        guard let vocab else { throw WorkerError.failed("embedder is closed") }
         let utf8 = Array(text.utf8CString)
-        var tokens = [llama_token](repeating: 0, count: utf8.count + 8)
-        var count = llama_tokenize(vocab, utf8, Int32(utf8.count - 1), &tokens, Int32(tokens.count), true, true)
-        if count < 0 {
-            tokens = [llama_token](repeating: 0, count: Int(-count))
-            count = llama_tokenize(vocab, utf8, Int32(utf8.count - 1), &tokens, Int32(tokens.count), true, true)
+        let byteCount = utf8.count - 1
+        guard byteCount <= Int(Int32.max) else {
+            throw WorkerError.failed("input text too long to tokenize (\(byteCount) bytes)")
         }
-        tokens.removeLast(tokens.count - Int(max(count, 0)))
+        var tokens = [llama_token](repeating: 0, count: min(utf8.count + 8, maxTokens + 8))
+        var count = llama_tokenize(vocab, utf8, Int32(byteCount), &tokens, Int32(tokens.count), true, true)
+        if count == Int32.min {
+            throw WorkerError.failed("input text exceeds llama_tokenize token limit")
+        }
+        if count < 0 {
+            let needed = -Int(count)
+            tokens = [llama_token](repeating: 0, count: needed)
+            count = llama_tokenize(vocab, utf8, Int32(byteCount), &tokens, Int32(tokens.count), true, true)
+            if count == Int32.min || count < 0 {
+                throw WorkerError.failed("llama_tokenize failed (\(count))")
+            }
+        }
+        tokens.removeLast(tokens.count - Int(count))
         if tokens.count > maxTokens {
             tokens = Array(tokens[0..<(maxTokens - 1)]) + [llama_vocab_eos(vocab)]
+        }
+        guard !tokens.isEmpty else {
+            let bos = llama_vocab_bos(vocab)
+            let eos = llama_vocab_eos(vocab)
+            if bos >= 0 && eos >= 0 { return [bos, eos] }
+            if bos >= 0 { return [bos] }
+            return [0]
         }
         return tokens
     }
@@ -271,16 +492,19 @@ public final class LlamaEmbedder: Embedder {
 
     /// Drops everything added so far, including an input that failed halfway.
     private func reset() {
-        llama_batch_ext_clear(batch)
+        if let batch { llama_batch_ext_clear(batch) }
         sequences = 0
         tokens = 0
+        position = 0
     }
 
     private func add(token: llama_token) throws {
+        guard let batch else { throw WorkerError.failed("embedder is closed") }
         try place(llama_batch_ext_add_token(batch, sequences - 1, token))
     }
 
     private func add(rows: UnsafeMutablePointer<Float>, count: Int) throws {
+        guard let batch else { throw WorkerError.failed("embedder is closed") }
         for row in 0..<count {
             let embd = llama_embd(data: rows + row * rowSize, n_rows: 1, n_embd: rowSize)   // copied by the batch
             try place(llama_batch_ext_add_embd(batch, sequences - 1, embd))
@@ -288,6 +512,7 @@ public final class LlamaEmbedder: Embedder {
     }
 
     private func place(_ index: Int32) throws {
+        guard let batch else { throw WorkerError.failed("embedder is closed") }
         guard index >= 0 else { throw LlamaError("batch full (\(index))") }
         var pos: [llama_pos] = [position, 0, 0, 0]
         guard llama_batch_ext_set_pos(batch, index, &pos), llama_batch_ext_set_output_embd(batch, index, true) else {
@@ -299,6 +524,7 @@ public final class LlamaEmbedder: Embedder {
 
     /// Runs the text model over the batch and returns one L2-normalized vector per input, in order.
     private func run() throws -> [[Float]] {
+        let (context, batch, _) = try requireOpen()
         defer { reset() }
         let status = llama_process(context, LLAMA_PROCESS_TYPE_ENCODE, batch)
         guard status == 0 else { throw WorkerError.failed("llama_process failed (\(status))") }
@@ -307,22 +533,52 @@ public final class LlamaEmbedder: Embedder {
                 throw WorkerError.failed("no pooled embedding for input \(sequence)")
             }
             var sum = 0.0
-            for i in 0..<embeddingSize { sum += Double(pooled[i]) * Double(pooled[i]) }
-            let scale = sum > 0 ? Float(1 / sum.squareRoot()) : 0
-            return (0..<embeddingSize).map { pooled[$0] * scale }
+            for i in 0..<embeddingSize {
+                let value = Double(pooled[i])
+                guard value.isFinite else {
+                    throw WorkerError.failed("non-finite embedding from llama.cpp for input \(sequence)")
+                }
+                sum += value * value
+            }
+            guard sum.isFinite, sum > 0 else {
+                throw WorkerError.failed("zero or overflow embedding from llama.cpp for input \(sequence)")
+            }
+            let scale = Float(1 / sum.squareRoot())
+            guard scale.isFinite else {
+                throw WorkerError.failed("non-finite normalization scale for input \(sequence)")
+            }
+            return try (0..<embeddingSize).map { i in
+                let normalized = pooled[i] * scale
+                guard normalized.isFinite else {
+                    throw WorkerError.failed("non-finite normalized embedding for input \(sequence)")
+                }
+                return normalized
+            }
         }
+    }
+
+    private static var forcedDevice: String? {
+        ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     /// The GPU left out: where this machine's speed check found its processor faster than its GPU
     /// (`MeasuredCosts.Speed.device`; the helpers set it before the model loads), or `DIGUP_DEVICE=cpu`.
-    nonisolated(unsafe) public static var cpuOnly = ProcessInfo.processInfo.environment["DIGUP_DEVICE"] == "cpu"
+    nonisolated(unsafe) public static var cpuOnly = forcedDevice == "cpu"
 
     /// A GPU llama.cpp can run on here (Metal on a Mac; CUDA or Vulkan elsewhere, when their backend loaded and found
     /// one), before `cpuOnly` leaves it out.
-    public static let hasGPU: Bool = {
-        _ = backend
-        return gpuFound
-    }()
+    public static var hasGPU: Bool {
+        ensureBackend(cpuOnly: false)
+        return backendLock.withLock { gpuFound }
+    }
+
+    private static let backendLock = NSLock()
+    nonisolated(unsafe) private static var logInstalled = false
+    nonisolated(unsafe) private static var llamaInitialized = false
+    nonisolated(unsafe) private static var cpuBackendLoaded = false
+    nonisolated(unsafe) private static var allBackendsLoaded = false
     nonisolated(unsafe) private static var gpuFound = false
 
     private static func isGPU(_ device: ggml_backend_dev_t?) -> Bool {
@@ -330,18 +586,56 @@ public final class LlamaEmbedder: Embedder {
         return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU
     }
 
-    /// llama.cpp's process-wide setup, once.
-    private static let backend: Void = {
-        llama_log_set(LlamaLog.callback, LlamaLog.userData)
-        mtmd_helper_log_set(LlamaLog.callback, LlamaLog.userData)
-        #if !os(macOS)
-        loadBackends()
-        #endif
-        llama_backend_init()
-        #if os(macOS)
-        gpuFound = (0..<ggml_backend_dev_count()).contains { isGPU(ggml_backend_dev_get($0)) }   // Metal
-        #endif
-    }()
+    private static func hasLoadedGPUDevice() -> Bool {
+        (0..<ggml_backend_dev_count()).contains { isGPU(ggml_backend_dev_get($0)) }
+    }
+
+    /// Process-wide ggml/llama.cpp backend setup. When `cpuOnly == true` on Linux/Windows, loads ONLY the best
+    /// CPU backend module so Vulkan/CUDA DLLs and drivers are never touched.
+    private static func ensureBackend(cpuOnly: Bool) {
+        backendLock.withLock {
+            if !logInstalled {
+                llama_log_set(LlamaLog.callback, LlamaLog.userData)
+                mtmd_helper_log_set(LlamaLog.callback, LlamaLog.userData)
+                logInstalled = true
+            }
+            #if os(macOS)
+            if !llamaInitialized {
+                llama_backend_init()
+                llamaInitialized = true
+                gpuFound = hasLoadedGPUDevice()   // Metal
+            }
+            #else
+            if cpuOnly {
+                if !cpuBackendLoaded && !allBackendsLoaded {
+                    loadCPUBackendOnly()
+                    if ggml_backend_dev_count() == 0 {
+                        loadAllBackends()
+                        gpuFound = hasLoadedGPUDevice()
+                        unloadGPUBackends()
+                        allBackendsLoaded = false
+                    }
+                    cpuBackendLoaded = true
+                    logLoadedBackends(note: "cpu-only")
+                }
+            } else if !allBackendsLoaded {
+                if !cpuBackendLoaded {
+                    loadAllBackends()
+                    cpuBackendLoaded = true
+                } else {
+                    loadGPUBackendsOnly()
+                }
+                gpuFound = hasLoadedGPUDevice()
+                allBackendsLoaded = true
+                logLoadedBackends(note: nil)
+            }
+            if !llamaInitialized {
+                llama_backend_init()
+                llamaInitialized = true
+            }
+            #endif
+        }
+    }
 
     #if !os(macOS)
     /// The threads llama.cpp computes on (what runs on the CPU: all of it on a machine without a GPU): every logical
@@ -353,31 +647,130 @@ public final class LlamaEmbedder: Embedder {
         return max(1, chosen ?? Int32(min(ProcessInfo.processInfo.activeProcessorCount, 8)))
     }()
 
-    /// On Linux and Windows ggml's backends are shared libraries (GGML_BACKEND_DL, scripts/build-llama.sh): the CPU
-    /// variants always, CUDA or Vulkan when the machine has them. They're looked for in $DIGUP_BACKENDS, then beside this
-    /// executable, then wherever ggml itself looks; whatever loads and works is what the model runs on.
-    private static func loadBackends() {
+    private static func backendFolders() -> [String] {
         let environment = ProcessInfo.processInfo.environment
         var folders: [String] = []
-        if let chosen = environment["DIGUP_BACKENDS"], !chosen.isEmpty { folders.append(chosen) }
-        if let executable = Bundle.main.executableURL { folders.append(executable.deletingLastPathComponent().path) }
-        for folder in folders where ggml_backend_dev_count() == 0 {
+        if let chosen = environment["DIGUP_BACKENDS"],
+           !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            folders.append(chosen)
+        }
+        if let executable = Bundle.main.executableURL {
+            folders.append(executable.deletingLastPathComponent().path)
+        }
+        let vendorLib = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/llama/lib").path
+        if FileManager.default.fileExists(atPath: vendorLib) {
+            folders.append(vendorLib)
+        }
+        folders.append(FileManager.default.currentDirectoryPath)
+        return folders
+    }
+
+    private static func probeCPUBackendScore(_ path: String) -> Int32 {
+        typealias ScoreFn = @convention(c) () -> Int32
+        #if os(Windows)
+        var native = path.replacingOccurrences(of: "/", with: "\\")
+        if native.count >= 3, native.first == "\\",
+           native[native.index(native.startIndex, offsetBy: 2)] == ":" {
+            native.removeFirst()
+        }
+        guard let handle = native.withCString(encodedAs: UTF16.self, { LoadLibraryW($0) }) else { return 0 }
+        defer { _ = FreeLibrary(handle) }
+        guard let sym = GetProcAddress(handle, "ggml_backend_score") else { return 0 }
+        return unsafeBitCast(sym, to: ScoreFn.self)()
+        #elseif canImport(Glibc) || canImport(Musl)
+        guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else { return 0 }
+        defer { _ = dlclose(handle) }
+        guard let sym = dlsym(handle, "ggml_backend_score") else { return 0 }
+        return unsafeBitCast(sym, to: ScoreFn.self)()
+        #else
+        return 0
+        #endif
+    }
+
+    /// Loads only the best CPU variant module (`[lib]ggml-cpu-*.[so|dll]`) without touching Vulkan/CUDA DLLs.
+    private static func loadCPUBackendOnly() {
+        #if os(Windows)
+        let prefix = "ggml-cpu-"
+        let ext = ".dll"
+        let baseName = "ggml-cpu.dll"
+        #else
+        let prefix = "libggml-cpu-"
+        let ext = ".so"
+        let baseName = "libggml-cpu.so"
+        #endif
+        let fm = FileManager.default
+        for folder in backendFolders() {
+            guard let entries = try? fm.contentsOfDirectory(atPath: folder) else { continue }
+            var bestScore: Int32 = 0
+            var bestPath: String?
+            for entry in entries.sorted() {
+                let lowered = entry.lowercased()
+                guard lowered.hasPrefix(prefix), lowered.hasSuffix(ext) else { continue }
+                let fullPath = URL(fileURLWithPath: folder).appendingPathComponent(entry).path
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), !isDir.boolValue else { continue }
+                let score = probeCPUBackendScore(fullPath)
+                if score > bestScore {
+                    bestScore = score
+                    bestPath = fullPath
+                }
+            }
+            if let bestPath {
+                _ = ggml_backend_load(bestPath)
+                if ggml_backend_dev_count() > 0 { return }
+            }
+            let basePath = URL(fileURLWithPath: folder).appendingPathComponent(baseName).path
+            if fm.fileExists(atPath: basePath) {
+                _ = ggml_backend_load(basePath)
+                if ggml_backend_dev_count() > 0 { return }
+            }
+        }
+    }
+
+    /// Loads GPU backend modules (`cuda`/`vulkan`) when the CPU backend was already loaded earlier.
+    private static func loadGPUBackendsOnly() {
+        #if os(Windows)
+        let names = ["ggml-cuda.dll", "ggml-vulkan.dll"]
+        #else
+        let names = ["libggml-cuda.so", "libggml-vulkan.so"]
+        #endif
+        let fm = FileManager.default
+        for folder in backendFolders() {
+            var loadedAny = false
+            for name in names {
+                let path = URL(fileURLWithPath: folder).appendingPathComponent(name).path
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
+                    if ggml_backend_load(path) != nil { loadedAny = true }
+                }
+            }
+            if loadedAny { return }
+        }
+    }
+
+    private static func loadAllBackends() {
+        for folder in backendFolders() where ggml_backend_dev_count() == 0 {
             ggml_backend_load_all_from_path(folder)
         }
         if ggml_backend_dev_count() == 0 { ggml_backend_load_all() }
-        gpuFound = (0..<ggml_backend_dev_count()).contains { isGPU(ggml_backend_dev_get($0)) }
-        if cpuOnly {
-            // Unloaded rather than just unused: a GPU backend would still set itself up (Vulkan: seconds).
-            for index in (0..<ggml_backend_reg_count()).reversed() {
-                let registry = ggml_backend_reg_get(index)
-                if (0..<ggml_backend_reg_dev_count(registry)).contains(where: { isGPU(ggml_backend_reg_dev_get(registry, $0)) }) {
-                    ggml_backend_unload(registry)
-                }
+    }
+
+    private static func unloadGPUBackends() {
+        for index in (0..<ggml_backend_reg_count()).reversed() {
+            let registry = ggml_backend_reg_get(index)
+            if (0..<ggml_backend_reg_dev_count(registry)).contains(where: { isGPU(ggml_backend_reg_dev_get(registry, $0)) }) {
+                ggml_backend_unload(registry)
             }
         }
-        LlamaLog.shared.line("backends: " + (0..<ggml_backend_reg_count()).map {
+    }
+
+    private static func logLoadedBackends(note: String?) {
+        let names = (0..<ggml_backend_reg_count()).map {
             String(cString: ggml_backend_reg_name(ggml_backend_reg_get($0)))
-        }.joined(separator: ", ") + (cpuOnly && gpuFound ? " (the GPU left out: the processor was faster here)" : ""))
+        }.joined(separator: ", ")
+        let suffix = note.map { " (\($0))" } ?? ""
+        LlamaLog.shared.line("backends: \(names)\(suffix)")
     }
     #endif
 }
@@ -400,6 +793,7 @@ final class LlamaLog: @unchecked Sendable {
 
     private let lock = NSLock()
     private var file: FileHandle?             // nil: stderr
+    private var activeUsers = 0
     private var level = GGML_LOG_LEVEL_INFO   // CONT continues the previous message, at its level
 
     func send(to url: URL?) {
@@ -407,24 +801,50 @@ final class LlamaLog: @unchecked Sendable {
             try? file?.close()
             file = nil
             guard let url else { return }
-            if !FileManager.default.fileExists(atPath: url.path) {
-                FileManager.default.createFile(atPath: url.path, contents: nil)
+            let fm = FileManager.default
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
+               size > 5 * 1024 * 1024 {
+                let backup = URL(fileURLWithPath: url.path + ".old")
+                try? fm.removeItem(at: backup)
+                try? fm.moveItem(at: url, to: backup)
             }
-            file = try? FileHandle(forWritingTo: url)
-            file?.seekToEndOfFile()
+            if !fm.fileExists(atPath: url.path) {
+                _ = fm.createFile(atPath: url.path, contents: nil)
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                _ = try? handle.seekToEnd()
+                file = handle
+            }
+        }
+    }
+
+    func retain() {
+        lock.withLock { activeUsers += 1 }
+    }
+
+    func release() {
+        lock.withLock {
+            activeUsers = max(0, activeUsers - 1)
+            if activeUsers == 0 {
+                try? file?.close()
+                file = nil
+            }
         }
     }
 
     /// One of our own lines.
     func line(_ message: String) {
-        lock.withLock { (file ?? .standardError).write(Data("[llama.cpp worker] \(message)\n".utf8)) }
+        lock.withLock {
+            try? (file ?? .standardError).write(contentsOf: Data("[llama.cpp worker] \(message)\n".utf8))
+        }
     }
 
     private func write(_ level: ggml_log_level, _ text: String) {
         lock.withLock {
             if level != GGML_LOG_LEVEL_CONT { self.level = level }
             guard self.level.rawValue >= GGML_LOG_LEVEL_WARN.rawValue else { return }
-            (file ?? .standardError).write(Data(text.utf8))
+            try? (file ?? .standardError).write(contentsOf: Data(text.utf8))
         }
     }
 }

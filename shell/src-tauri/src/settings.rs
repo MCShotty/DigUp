@@ -41,7 +41,7 @@ pub struct Settings {
     /// whose results come back wrong or empty. The helpers get `DIGUP_DEVICE=cpu`.
     pub processor_only: bool,
     /// Preferred compute device for the embedding model: "" (automatic — fastest measured), "npu" (Intel NPU via
-    /// LiteRT-LM + OpenVINO), "gpu", or "cpu". Supersedes `processor_only` when set.
+    /// OpenVINO), "gpu", or "cpu". Supersedes `processor_only` when set.
     pub device_preference: String,
     /// Windows: also toggle the search panel when pressing the dedicated hardware Copilot key (Win+Shift+F23).
     pub copilot_key: bool,
@@ -73,7 +73,20 @@ impl Settings {
 
     /// The file's settings, or the defaults when there's none (or it can't be read).
     pub fn load(path: &Path) -> Settings {
-        std::fs::read(path).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+        match std::fs::read(path) {
+            Ok(data) => match serde_json::from_slice(&data) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("digup-shell: can't parse {}: {error}", path.display());
+                    Settings::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(error) => {
+                eprintln!("digup-shell: can't read {}: {error}", path.display());
+                Settings::default()
+            }
+        }
     }
 
     /// Written whole to a temporary file first, so a crash never leaves half of it.
@@ -82,8 +95,26 @@ impl Settings {
             std::fs::create_dir_all(folder)?;
         }
         let temporary = path.with_extension("json.new");
-        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(temporary, path)
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        std::fs::write(&temporary, bytes)?;
+        let mut last_error = None;
+        for attempt in 0..6u32 {
+            match std::fs::rename(&temporary, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let retryable = error.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32));
+                    last_error = Some(error);
+                    if !retryable || attempt == 5 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temporary);
+        Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
     }
 }
 
@@ -121,5 +152,37 @@ mod tests {
 
         let with_copilot: Settings = serde_json::from_str(r#"{"copilotKey": true}"#).unwrap();
         assert!(with_copilot.copilot_key);
+    }
+
+    #[test]
+    fn save_and_load_round_trip_and_handle_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("digup-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        assert!(Settings::load(&path).folders.is_empty());
+
+        let mut settings = Settings::default();
+        settings.folders = vec!["/docs".into()];
+        settings.device_preference = "npu".into();
+        settings.set_up = true;
+        settings.save(&path).unwrap();
+
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.folders, vec!["/docs"]);
+        assert_eq!(loaded.device_preference, "npu");
+        assert!(loaded.set_up);
+        assert!(!path.with_extension("json.new").exists());
+
+        // Overwrite existing file cleanly.
+        settings.device_preference = "cpu".into();
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).device_preference, "cpu");
+
+        // Corrupt JSON falls back safely to defaults.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert!(!Settings::load(&path).set_up);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,12 +36,18 @@ impl Hours {
 pub fn now() -> u32 {
     #[cfg(unix)]
     {
-        // SAFETY: localtime_r fills the `tm` it's given and keeps no pointer to it.
+        extern "C" {
+            fn tzset();
+        }
+        // SAFETY: tzset refreshes local timezone state; localtime_r fills the `tm` it's given and keeps no pointer to it.
         unsafe {
+            tzset();
             let time = libc::time(std::ptr::null_mut());
             let mut parts: libc::tm = std::mem::zeroed();
-            libc::localtime_r(&time, &mut parts);
-            (parts.tm_hour * 60 + parts.tm_min) as u32
+            if libc::localtime_r(&time, &mut parts).is_null() {
+                return 0;
+            }
+            (parts.tm_hour.clamp(0, 23) * 60 + parts.tm_min.clamp(0, 59)) as u32
         }
     }
     #[cfg(windows)]

@@ -18,9 +18,19 @@ win() { cygpath -m "$1"; }
 echo "installing $setup"
 MSYS_NO_PATHCONV=1 "$setup" /S
 installed=$(cygpath -u "$LOCALAPPDATA")/DigUp
-ls "$installed/DigUp.exe" "$installed/helper/digup.exe" > /dev/null
+ls "$installed/DigUp.exe" "$installed/helper/digup.exe" "$installed/helper/npu-worker/digup_npu_worker.py" > /dev/null
 # The licenses of what the installer carries, beside the app.
 grep -q "GNU LESSER GENERAL PUBLIC LICENSE" "$installed/THIRD-PARTY-NOTICES.txt" || { echo "no license notices"; exit 1; }
+if [[ -d "$installed/helper/npu-worker/python" ]]; then
+  if find "$installed/helper/npu-worker" -name 'pyvenv.cfg' | grep -q .; then
+    echo "bundled NPU worker contains non-relocatable pyvenv.cfg"
+    exit 1
+  fi
+  "$installed/helper/npu-worker/python/python.exe" -I -c \
+    "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+  grep -q "OpenVINO" "$installed/THIRD-PARTY-NOTICES.txt" || { echo "missing OpenVINO notice"; exit 1; }
+  grep -q "CPython" "$installed/THIRD-PARTY-NOTICES.txt" || { echo "missing CPython notice"; exit 1; }
+fi
 
 mkdir -p "$work/files"
 cp Tests/LlamaRuntimeTests/Reference/photo.jpg Tests/LlamaRuntimeTests/Reference/screen.png \
@@ -72,4 +82,20 @@ PATH="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem" "$helper" status 
 grep -Eq '^vectors: 5 in 5 segments' "$work/status.txt" || { echo "not every file has a vector"; exit 1; }
 PATH="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem" DIGUP_MODELS="$models" \
   "$helper" search "how long to bake the cake" --index "$(win "$work/index")" -n 3
+PATH="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem" \
+  "$helper" doctor --json --index "$(win "$work/index")" --models "$models" > "$work/doctor.json"
+python=python3
+python3 -c '' 2> /dev/null || python=python
+"$python" - "$(win "$work/doctor.json")" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+assert data.get("event") == "doctor", f"unexpected doctor event: {data.get('event')!r}"
+tools = data.get("tools") or {}
+for name in ("ffmpeg", "ffprobe"):
+    assert isinstance(tools.get(name), str) and tools[name], f"doctor report missing tools.{name}"
+npu = data.get("npu") or {}
+assert isinstance(npu.get("worker_dir"), str) and npu["worker_dir"], "doctor report missing npu.worker_dir"
+print(f"doctor ok: ffmpeg={tools['ffmpeg']} ffprobe={tools['ffprobe']} npu_worker={npu['worker_dir']}")
+PY
 echo "ok"
