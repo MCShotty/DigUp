@@ -7,7 +7,15 @@ import WinSDK
 enum Vectors {
     static let dimension = 768
 
+    /// True when `vector` has `dimension` elements and every element stays finite as `Float16`.
+    static func isValid(_ vector: [Float]) -> Bool {
+        vector.count == dimension && vector.allSatisfy { $0.isFinite && Float16($0).isFinite }
+    }
+
     static func half(_ vector: [Float]) -> Data {
+        guard isValid(vector) else {
+            return Data(count: dimension * MemoryLayout<Float16>.stride)
+        }
         let halves = vector.map { Float16($0) }
         return halves.withUnsafeBufferPointer { Data(buffer: $0) }
     }
@@ -29,9 +37,12 @@ final class VectorStorage {
 
     init?(rows: Int) {
         guard rows > 0 else { return nil }
-        let halfBytes = rows * Vectors.dimension * MemoryLayout<Float16>.stride
+        let rowBytes = Vectors.dimension * MemoryLayout<Float16>.stride
+        let (halfBytes, halfOverflow) = rows.multipliedReportingOverflow(by: rowBytes)
         let blockBytes = Self.blockRows * Vectors.dimension * MemoryLayout<Float>.stride
-        bytes = halfBytes + blockBytes
+        let (totalBytes, totalOverflow) = halfBytes.addingReportingOverflow(blockBytes)
+        guard !halfOverflow, !totalOverflow, totalBytes > 0 else { return nil }
+        bytes = totalBytes
         #if os(Windows)
         guard let raw = VirtualAlloc(nil, SIZE_T(bytes), DWORD(MEM_COMMIT | MEM_RESERVE), DWORD(PAGE_READWRITE))
         else { return nil }

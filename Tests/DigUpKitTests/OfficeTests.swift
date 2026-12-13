@@ -271,6 +271,67 @@ import Compression
         #expect(found == [url.path])
     }
 
+    @Test func malformedXmlDepthUnderflowAndOdsParagraphReset() throws {
+        // Stray closing </rPh> before valid text must not underflow and suppress subsequent strings.
+        let xlsxParts: [(String, String)] = [
+            ("_rels/.rels", Self.workbook[0].1),
+            ("xl/workbook.xml", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" \
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>\
+                <sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>
+                """),
+            ("xl/_rels/workbook.xml.rels", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" \
+                Target="worksheets/sheet1.xml"/>\
+                <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" \
+                Target="sharedStrings.xml"/></Relationships>
+                """),
+            ("xl/sharedStrings.xml", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <sst><si></rPh><t>VisibleCell</t></si></sst>
+                """),
+            ("xl/worksheets/sheet1.xml", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>
+                """),
+        ]
+        let xlsx = file("underflow.xlsx")
+        try OfficeFiles.zip(xlsxParts, to: xlsx)
+        #expect(try DocExtractor.text(of: xlsx).contains("VisibleCell"))
+
+        // Stray </dc:creator> and stray </text:p> in ODS must neither drop text nor duplicate prior paragraphs.
+        let odsParts: [(String, String)] = [
+            ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+            ("content.xml", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" \
+                xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" \
+                xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/">\
+                <office:body><office:spreadsheet><table:table table:name="Sheet">\
+                <table:table-row><table:table-cell></dc:creator><text:p>Once</text:p></text:p>\
+                <text:p>Second</text:p></table:table-cell></table:table-row>\
+                </table:table></office:spreadsheet></office:body></office:document-content>
+                """),
+        ]
+        let ods = file("underflow.ods")
+        try OfficeFiles.zip(odsParts, to: ods)
+        #expect(try DocExtractor.text(of: ods) == "Sheet\nOnce Second")
+    }
+
+    @Test func htmlInlineTagsAndSinglePassEntities() {
+        #expect(DocExtractor.plainText(fromHTML: "<p><b>hel</b>lo <em>wo</em>rld</p>") == "hello world")
+        #expect(DocExtractor.plainText(fromHTML: "<p>&amp;lt; &amp;#39; &#X2014; &#x2014; &#39;</p>")
+                == "&lt; &#39; — — '")
+        #expect(DocExtractor.plainText(fromHTML: "<table><tr><td>alpha</td><td>beta</td></tr></table>")
+                == "alpha beta")
+        // Unclosed script/comment must terminate linearly without dropping text before them.
+        #expect(DocExtractor.plainText(fromHTML: "<p>Keep</p><script>var a = '<';") == "Keep")
+        #expect(DocExtractor.plainText(fromHTML: "<p>Before</p><!-- unclosed comment") == "Before")
+    }
+
     private func failure(_ url: URL) -> String? {
         do {
             _ = try DocExtractor.text(of: url)

@@ -104,10 +104,12 @@ final class IndexService: @unchecked Sendable {
         Thread.detachNewThread { [self] in readCommands() }
         var newFiles = Set<Int64>(), newCode = Set<Int64>()
         var codeCounted = code == nil
+        var failed = false
         while true {
             if lock.withLock({ () -> Bool in defer { syncRequested = false }; return syncRequested }) {
                 sync(main, into: &newFiles)
             }
+            if lock.withLock({ stopRequested }) { break }
             // The code folders are crawled with the first sync, so their counts show from the start (a big first pass
             // of the main index takes hours); their files are read once the main index has nothing waiting, below.
             if !codeCounted, let code {
@@ -123,12 +125,14 @@ final class IndexService: @unchecked Sendable {
                 break
             }
             if !newFiles.isEmpty {
-                guard run(main, only: newFiles) else { break }
+                guard run(main, only: newFiles) else { failed = true; break }
+                if lock.withLock({ stopRequested }) { break }
                 newFiles = left(main, of: newFiles)
                 continue
             }
             if (try? main.store.pendingCount()) ?? 0 > 0, lock.withLock({ backfillAllowed }) {
-                guard run(main, only: nil) else { break }
+                guard run(main, only: nil) else { failed = true; break }
+                if lock.withLock({ stopRequested }) { break }
                 if lock.withLock({ syncRequested }) { continue }
             }
             // The code index once the main one has nothing waiting: its own sync (code changes come in a while after
@@ -137,23 +141,28 @@ final class IndexService: @unchecked Sendable {
                 if lock.withLock({ () -> Bool in defer { codeSyncRequested = false }; return codeSyncRequested }) {
                     sync(code, into: &newCode)
                 }
+                if lock.withLock({ stopRequested }) { break }
                 if !newCode.isEmpty {
-                    guard run(code, only: newCode) else { break }
+                    guard run(code, only: newCode) else { failed = true; break }
+                    if lock.withLock({ stopRequested }) { break }
                     newCode = left(code, of: newCode)
                     continue
                 }
                 if (try? code.store.pendingCount()) ?? 0 > 0, lock.withLock({ backfillAllowed }) {
-                    guard run(code, only: nil) else { break }
+                    guard run(code, only: nil) else { failed = true; break }
+                    if lock.withLock({ stopRequested }) { break }
                     if lock.withLock({ syncRequested || codeSyncRequested }) { continue }
                 }
             }
             // Once nothing is waiting: the rest of long PDFs and documents, the same way.
             if lock.withLock({ backfillAllowed }), (try? main.store.pendingCount()) ?? 1 == 0,
                (try? code?.store.pendingCount() ?? 0) ?? 1 == 0, (try? main.store.unfinishedCount().files) ?? 0 > 0 {
-                guard finishLongFiles() else { break }
+                guard finishLongFiles() else { failed = true; break }
+                if lock.withLock({ stopRequested }) { break }
                 if lock.withLock({ syncRequested || codeSyncRequested }) { continue }
             }
-            if code != nil, lock.withLock({ codeSyncRequested }) { continue }
+            if lock.withLock({ stopRequested }) { break }
+            if lock.withLock({ syncRequested }) || (code != nil && lock.withLock({ codeSyncRequested })) { continue }
             pass = [:]   // the pass is over: the next one counts from zero
             emitCounts("idle")
             // Nothing warm to keep around: leave now. Else wait a little for more work.
@@ -161,7 +170,7 @@ final class IndexService: @unchecked Sendable {
         }
         finish()
         emit(["event": "exit"])
-        return 0
+        return failed ? 1 : 0
     }
 
     private func finish() {
@@ -399,15 +408,20 @@ final class SharedEmbedder: @unchecked Sendable {
     }
 }
 
+private let emitLock = NSLock()
+
 /// One JSON object per line on stdout, written straight to the file descriptor (print() would buffer in a pipe).
 /// The app may be gone by now (it quit while this helper lingered): a closed pipe is an error to ignore here, not the
 /// exception that `write(_:)` raises, which used to crash the helper on its way out.
 func emit(_ fields: [String: Any]) {
+    var errLine: Data?
     if fields["event"] as? String == "error", let message = fields["message"] as? String {
         let fatal = (fields["fatal"] as? Bool) == true ? " (fatal)" : ""
-        let line = "[index-service] error\(fatal): \(message)\n"
-        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+        errLine = Data("error\(fatal): \(message)\n".utf8)
     }
-    guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
-    try? FileHandle.standardOutput.write(contentsOf: data + [0x0A])
+    let jsonLine = (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])).map { $0 + [0x0A] }
+    emitLock.withLock {
+        if let errLine { try? FileHandle.standardError.write(contentsOf: errLine) }
+        if let jsonLine { try? FileHandle.standardOutput.write(contentsOf: jsonLine) }
+    }
 }

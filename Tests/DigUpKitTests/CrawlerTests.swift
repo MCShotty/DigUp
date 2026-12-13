@@ -40,4 +40,52 @@ import Testing
         #expect(report.leftOut[folder.path]?["inside a code project"] == 1)
         #expect(report.leftOut[folder.path]?["code or data file"] == 2)   // the two package.json files
     }
+
+    @Test func explicitlyChosenProjectInsideParentRootIsReadWhole() throws {
+        try write("app/package.json", "{}")
+        try write("app/docs/guide.md", "guide")
+        try write("other/package.json", "{}")
+        try write("other/readme.md", "readme")
+        let app = folder.appendingPathComponent("app")
+        let report = Crawler.crawl([folder, app], options: IndexOptions())
+        #expect(names(report) == ["app/docs/guide.md"])
+        #expect(report.skipped["inside a code project"] == 1)
+    }
+
+    #if !os(Windows)
+    @Test func overlappingSymlinkedRootsAreDeduplicatedWithoutDoubleCounting() throws {
+        let target = folder.appendingPathComponent("real")
+        let link = folder.appendingPathComponent("link")
+        try write("real/notes.md", "hello")
+        try write("real/blob.xyz", "ignored")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let report = Crawler.crawl([target, link], options: IndexOptions())
+        #expect(report.candidates.count == 1)
+        #expect(report.skipped["other type"] == 1)
+    }
+
+    @Test(.enabled(if: FileSystem.git != nil)) func symlinkedCodeRootStillFollowsGitignore() throws {
+        let repo = folder.appendingPathComponent("repo")
+        let link = folder.appendingPathComponent("repo-link")
+        try write("repo/.gitignore", "ignored.py\n")
+        try write("repo/keep.py", "print(1)\n")
+        try write("repo/ignored.py", "print(2)\n")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: FileSystem.git!)
+        process.arguments = ["-C", repo.path, "init", "-q"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: repo)
+
+        var options = IndexOptions()
+        options.code = true
+        let report = Crawler.crawl([link], options: options)
+        let files = report.candidates.map { ($0.path as NSString).lastPathComponent }
+        #expect(files == ["keep.py"])
+        #expect(report.skipped["ignored by git"] == 1)
+    }
+    #endif
 }

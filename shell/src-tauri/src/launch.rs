@@ -20,6 +20,9 @@ pub fn outside(program: impl AsRef<OsStr>) -> Command {
 #[cfg(target_os = "linux")]
 fn without_appimage(mut command: Command) -> Command {
     let Ok(appdir) = std::env::var("APPDIR") else { return command };
+    if appdir.trim_end_matches('/').is_empty() {
+        return command;
+    }
     for name in LISTS_APPRUN_CHANGES {
         if let Ok(value) = std::env::var(name) {
             match without(&value, &appdir) {
@@ -55,14 +58,52 @@ const SETTINGS_APPRUN_MAKES: [&str; 4] =
 #[cfg(any(target_os = "linux", test))]
 pub fn without(list: &str, appdir: &str) -> String {
     let appdir = appdir.trim_end_matches('/');
+    if appdir.is_empty() {
+        return list.to_string();
+    }
+    let prefix = format!("{appdir}/");
     list.split(':')
-        .filter(|entry| !entry.is_empty() && *entry != appdir && !entry.starts_with(&format!("{appdir}/")))
+        .filter(|entry| !entry.is_empty() && *entry != appdir && !entry.starts_with(&prefix))
         .collect::<Vec<_>>()
         .join(":")
 }
 
+/// Single lazy reaper thread for detached Unix child processes so launching apps never leaks one OS thread per app.
+#[cfg(not(windows))]
+fn reap_later(child: std::process::Child) {
+    use std::process::Child;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    static REAPER: OnceLock<Arc<(Mutex<Vec<Child>>, Condvar)>> = OnceLock::new();
+    let state = REAPER.get_or_init(|| {
+        let shared = Arc::new((Mutex::new(Vec::<Child>::new()), Condvar::new()));
+        let worker = shared.clone();
+        let _ = std::thread::Builder::new().name("digup-reaper".into()).spawn(move || {
+            let (lock, cv) = &*worker;
+            let mut children = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                while children.is_empty() {
+                    children = cv.wait(children).unwrap_or_else(|e| e.into_inner());
+                }
+                children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+                if !children.is_empty() {
+                    let (guard, _) = cv
+                        .wait_timeout(children, Duration::from_millis(250))
+                        .unwrap_or_else(|e| e.into_inner());
+                    children = guard;
+                }
+            }
+        });
+        shared
+    });
+    let (lock, cv) = &**state;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push(child);
+    cv.notify_one();
+}
+
 /// Starts `program` with `args`, without waiting for it: an editor's command line hands the file over and ends, an
-/// app that is its own program (a PDF viewer) stays; either way it's reaped when it ends.
+/// app that is its own program (a PDF viewer) stays; either way it's reaped when it ends without leaking threads.
 pub fn start(program: &Path, args: &[String]) -> std::io::Result<()> {
     let mut command = outside(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -70,21 +111,24 @@ pub fn start(program: &Path, args: &[String]) -> std::io::Result<()> {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: a .cmd would otherwise flash a console
+        let _child = command.spawn()?;
+        return Ok(());
     }
-    let mut child = command.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let child = command.spawn()?;
+        reap_later(child);
+        Ok(())
+    }
 }
 
-/// Opens `path` in its default app (or launches a Windows `ms-settings:` URI, `.exe`, `.lnk`, `.msc`, `.cpl`).
+/// Opens `path` in its default app (or launches a Windows `ms-settings:`/`shell:` URI, `.exe`, `.lnk`, `.msc`, `.cpl`).
 /// On Linux through `xdg-open` started here (the opener plugin can't be told the environment); on Windows via
-/// `ShellExecuteW` for URIs/apps/tools so settings URIs and executables start with their own working directory.
+/// `ShellExecuteW` for URIs/apps/tools so settings URIs and executables start cleanly without duplicate UAC prompts.
 pub fn open(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
     #[cfg(windows)]
-    if shell_execute_open(path) {
-        return Ok(());
+    if let Some(result) = shell_execute_open(path) {
+        return result;
     }
     #[cfg(target_os = "linux")]
     if start(Path::new("xdg-open"), &[path.to_string()]).is_ok() {
@@ -94,25 +138,76 @@ pub fn open(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
     app.opener().open_path(path, None::<&str>).map_err(|error| error.to_string())
 }
 
-#[cfg(windows)]
-fn shell_execute_open(target: &str) -> bool {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
+#[cfg(any(windows, test))]
+fn should_shell_execute(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
-    let use_shell = lower.starts_with("ms-settings:")
+    lower.starts_with("ms-settings:")
+        || lower.starts_with("shell:")
         || lower.ends_with(".exe")
         || lower.ends_with(".lnk")
         || lower.ends_with(".msc")
-        || lower.ends_with(".cpl");
-    if !use_shell {
-        return false;
+        || lower.ends_with(".cpl")
+}
+
+#[cfg(any(windows, test))]
+fn shell_execute_uses_parent_dir(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    !lower.starts_with("ms-settings:") && !lower.starts_with("shell:") && !lower.ends_with(".lnk")
+}
+
+#[cfg(windows)]
+struct StaComGuard {
+    initialized: bool,
+}
+
+#[cfg(windows)]
+impl StaComGuard {
+    fn enter() -> Self {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+        }
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+        const S_OK: i32 = 0;
+        const S_FALSE: i32 = 1;
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self { initialized: hr == S_OK || hr == S_FALSE }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoUninitialize();
+            }
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &str) -> Option<Result<(), String>> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !should_shell_execute(target) {
+        return None;
     }
 
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let work_dir: Option<Vec<u16>> = if !lower.starts_with("ms-settings:") {
-        Path::new(target)
+    let _com = StaComGuard::enter();
+    let lower = target.to_ascii_lowercase();
+    let is_uri = lower.starts_with("ms-settings:") || lower.starts_with("shell:");
+    let normalized = if is_uri { target.to_string() } else { target.replace('/', "\\") };
+
+    let file: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
+    let work_dir: Option<Vec<u16>> = if shell_execute_uses_parent_dir(&normalized) {
+        Path::new(&normalized)
             .parent()
             .filter(|dir| dir.is_dir())
             .map(|dir| dir.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect())
@@ -120,17 +215,26 @@ fn shell_execute_open(target: &str) -> bool {
         None
     };
     let dir_ptr = work_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    // Pass NULL verb so Windows uses the target's default verb (respecting custom verbs, `.lnk` properties, and UAC
+    // manifests) and NULL lpDirectory for `.lnk`/URIs so shortcuts keep their own Working Directory.
     let res = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
-            op.as_ptr(),
+            std::ptr::null(),
             file.as_ptr(),
             std::ptr::null(),
             dir_ptr,
             SW_SHOWNORMAL,
         )
     };
-    (res as isize) > 32
+    let code = res as isize;
+    if code > 32 {
+        Some(Ok(()))
+    } else if code == 5 {
+        Some(Err("cancelled or access denied".into()))
+    } else {
+        Some(Err(format!("Windows couldn't open {target} (code {code})")))
+    }
 }
 
 /// Shows `path` in the file manager, selected. On Linux the file manager is asked over D-Bus (it starts through the
@@ -155,7 +259,11 @@ pub fn reveal(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn show_items(path: &str) -> Result<(), String> {
     let url = tauri::Url::from_file_path(path).map_err(|_| "not an absolute path".to_string())?;
-    let connection = zbus::blocking::Connection::session().map_err(|error| error.to_string())?;
+    let connection = zbus::blocking::connection::Builder::session()
+        .map_err(|error| error.to_string())?
+        .method_timeout(std::time::Duration::from_secs(2))
+        .build()
+        .map_err(|error| error.to_string())?;
     let proxy = zbus::blocking::Proxy::new(&connection, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
                                            "org.freedesktop.FileManager1")
         .map_err(|error| error.to_string())?;
@@ -176,5 +284,29 @@ mod tests {
         // Another mount with the same prefix isn't this one.
         assert_eq!(without("/tmp/.mount_DigUpAb12x/lib", appdir), "/tmp/.mount_DigUpAb12x/lib");
         assert_eq!(without("", appdir), "");
+    }
+
+    #[test]
+    fn empty_or_root_appdir_never_wipes_path() {
+        let path = "/usr/local/bin:/usr/bin:/bin";
+        assert_eq!(without(path, ""), path);
+        assert_eq!(without(path, "/"), path);
+        assert_eq!(without(path, "///"), path);
+    }
+
+    #[test]
+    fn classifies_windows_shell_execute_targets() {
+        assert!(should_shell_execute("ms-settings:display"));
+        assert!(should_shell_execute(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
+        assert!(should_shell_execute(r"C:\Program Files\App\app.exe"));
+        assert!(should_shell_execute(r"C:\ProgramData\Start Menu\App.lnk"));
+        assert!(should_shell_execute("devmgmt.msc"));
+        assert!(should_shell_execute("sysdm.cpl"));
+        assert!(!should_shell_execute(r"C:\Users\me\report.pdf"));
+
+        assert!(shell_execute_uses_parent_dir(r"C:\Program Files\App\app.exe"));
+        assert!(!shell_execute_uses_parent_dir(r"C:\ProgramData\Start Menu\App.lnk"));
+        assert!(!shell_execute_uses_parent_dir("ms-settings:display"));
+        assert!(!shell_execute_uses_parent_dir(r"shell:AppsFolder\Foo!App"));
     }
 }

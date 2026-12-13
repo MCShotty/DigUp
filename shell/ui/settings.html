@@ -7,226 +7,294 @@
   <link rel="stylesheet" href="settings.css">
 </head>
 <body>
-  <nav class="tabs" id="tabs" role="tablist">
-    <button role="tab" data-tab="general">General</button>
-    <button role="tab" data-tab="folders">Folders</button>
-    <button role="tab" data-tab="code">Code</button>
-    <button role="tab" data-tab="storage">Storage</button>
-    <button role="tab" data-tab="diagnostics">Diagnostics</button>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Settings sections">
+    <button type="button" role="tab" id="tab-general" data-tab="general" aria-controls="general" aria-selected="true" tabindex="0">General</button>
+    <button type="button" role="tab" id="tab-folders" data-tab="folders" aria-controls="folders" aria-selected="false" tabindex="-1">Folders</button>
+    <button type="button" role="tab" id="tab-code" data-tab="code" aria-controls="code" aria-selected="false" tabindex="-1">Code</button>
+    <button type="button" role="tab" id="tab-storage" data-tab="storage" aria-controls="storage" aria-selected="false" tabindex="-1">Storage</button>
+    <button type="button" role="tab" id="tab-diagnostics" data-tab="diagnostics" aria-controls="diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
   </nav>
-  <main class="settings">
-    <section class="tab" id="general" role="tabpanel">
-      <label class="option" id="login-option" hidden>
-        <input type="checkbox" id="login">
-        <span class="text">
-          <span class="name">Open DigUp at login</span>
-          <span class="info">DigUp lives in the tray and keeps your folders indexed.</span>
-        </span>
-      </label>
 
-      <div class="option" id="tray-click-option" hidden>
-        <span class="text">
-          <span class="name">Clicking DigUp's tray icon</span>
+  <div class="problem-bar" id="problem-bar" role="alert" aria-live="assertive" hidden>
+    <p class="problem-text" id="problem"></p>
+    <button class="problem-dismiss" id="problem-dismiss" type="button" aria-label="Dismiss error" title="Dismiss">×</button>
+  </div>
+
+  <main class="settings">
+    <div class="settings-inner">
+      <section class="tab" id="general" role="tabpanel" aria-labelledby="tab-general">
+        <label class="option" id="login-option" hidden>
+          <input type="checkbox" id="login">
+          <span class="text">
+            <span class="name">Open DigUp at login</span>
+            <span class="info">DigUp lives in the tray and keeps your folders indexed.</span>
+          </span>
+        </label>
+
+        <fieldset class="option-fieldset" id="tray-click-option" hidden>
+          <legend>Clicking DigUp's tray icon</legend>
           <label class="choice"><input type="radio" name="tray-click" value="window"> Opens the window</label>
           <label class="choice"><input type="radio" name="tray-click" value="panel"> Shows the search panel</label>
           <span class="info">Right-click it for the menu.</span>
-        </span>
-      </div>
+        </fieldset>
 
-      <label class="option" id="center-option" hidden>
-        <input type="checkbox" id="center">
-        <span class="text">
-          <span class="name">Center the search panel</span>
-          <span class="info">This desktop decides where new windows open, so the panel opens where it puts them.
-            Centered, it opens where it does on a Mac, but DigUp then keeps a transparent window over the whole screen:
-            about 50 MB more memory on a 1080p screen (up to 200 MB on a 4K one), and more processor time while you type
-            on computers without graphics acceleration.</span>
-        </span>
-      </label>
+        <label class="option" id="center-option" hidden>
+          <input type="checkbox" id="center">
+          <span class="text">
+            <span class="name">Center the search panel</span>
+            <span class="info">This desktop decides where new windows open, so the panel opens where it puts them.
+              Centered, it opens where it does on a Mac, but DigUp then keeps a transparent window over the whole screen:
+              about 50 MB more memory on a 1080p screen (up to 200 MB on a 4K one), and more processor time while you type
+              on computers without graphics acceleration.</span>
+          </span>
+        </label>
 
-      <div class="option" id="device-option" hidden>
-        <span class="text">
-          <span class="name">Where the model runs</span>
-          <select class="field" id="device-select">
-            <option value="auto">Automatic (fastest measured)</option>
-            <option value="npu">Intel NPU (OpenVINO)</option>
-            <option value="gpu">Graphics card (GPU)</option>
-            <option value="cpu">Processor only (CPU)</option>
-          </select>
-          <span class="info" id="device-info">DigUp times the Intel NPU, graphics card and processor and uses whichever
-            is fastest. Switching between the Intel NPU and GPU/CPU reindexes once.</span>
-        </span>
-      </div>
-
-      <label class="option" id="processor-option">
-        <input type="checkbox" id="processor">
-        <span class="text">
-          <span class="name">Run the model on the processor</span>
-          <span class="info">DigUp uses the graphics card where it measured faster. If searches find nothing or the wrong
-            files on this computer, turn this on: the model then runs on the processor, more slowly, from the next
-            indexing on.</span>
-        </span>
-      </label>
-
-      <h3>The shortcut</h3>
-      <div class="keys" id="keys"></div>
-      <button class="link" id="change-shortcut" hidden>Change Shortcut…</button>
-      <p class="note" id="recording" hidden></p>
-      <p class="shortcut-note" id="shortcut-note" hidden></p>
-      <code class="command" id="shortcut-command" hidden></code>
-      <label class="option" id="copilot-key-option" hidden>
-        <input type="checkbox" id="copilot-key">
-        <span class="text">
-          <span class="name">Use the Copilot key</span>
-          <span class="info">Press the dedicated Copilot key on your keyboard to open or hide the search panel, alongside
-            your regular shortcut.</span>
-        </span>
-      </label>
-
-      <h3>Updates</h3>
-      <label class="option">
-        <input type="checkbox" id="update-checks">
-        <span class="text">
-          <span class="name">Check for updates automatically</span>
-          <span class="info" id="update-info"></span>
-        </span>
-      </label>
-      <div class="update-row">
-        <button class="link" id="update-version"></button>
-        <button id="check-now">Check Now</button>
-      </div>
-    </section>
-
-    <section class="tab" id="folders" role="tabpanel" hidden>
-      <div class="card status-card">
-        <div class="status-text">
-          <div class="status-line" id="status-line"></div>
-          <div class="bar" id="status-bar" hidden><div class="fill" id="status-fill"></div></div>
-          <div class="status-detail" id="status-detail"></div>
-          <div class="status-error" id="status-error" hidden></div>
+        <div class="option" id="device-option" hidden>
+          <div class="text">
+            <label class="name" for="device-select">Where the model runs</label>
+            <select class="field" id="device-select">
+              <option value="auto">Automatic (fastest measured)</option>
+              <option value="npu">Intel NPU (OpenVINO)</option>
+              <option value="gpu">Graphics card (GPU)</option>
+              <option value="cpu">Processor only (CPU)</option>
+            </select>
+            <span class="info" id="device-info">DigUp times the Intel NPU, graphics card and processor and uses whichever
+              is fastest. Switching between the Intel NPU and GPU/CPU reindexes once.</span>
+          </div>
         </div>
-        <button id="pause" hidden>Pause</button>
-      </div>
 
-      <h3>Folders to search</h3>
-      <div class="card list" id="folder-rows"></div>
-      <button class="link" id="add-folders">Add Folders…</button>
+        <label class="option" id="processor-option">
+          <input type="checkbox" id="processor">
+          <span class="text">
+            <span class="name">Run the model on the processor</span>
+            <span class="info">DigUp uses the graphics card where it measured faster. If searches find nothing or the wrong
+              files on this computer, turn this on: the model then runs on the processor, more slowly, from the next
+              indexing on.</span>
+          </span>
+        </label>
 
-      <h3>Skip these folders</h3>
-      <div class="card list" id="skipped-rows"></div>
-      <button class="link" id="skip-folder">Skip a Folder…</button>
+        <h3>The shortcut</h3>
+        <div class="keys" id="keys"></div>
+        <button class="link" id="change-shortcut" type="button" hidden>Change Shortcut…</button>
+        <p class="note" id="recording" role="status" aria-live="polite" hidden></p>
+        <p class="shortcut-note" id="shortcut-note" hidden></p>
+        <code class="command" id="shortcut-command" hidden></code>
+        <label class="option" id="copilot-key-option" hidden>
+          <input type="checkbox" id="copilot-key">
+          <span class="text">
+            <span class="name">Use the Copilot key</span>
+            <span class="info">Press the dedicated Copilot key on your keyboard to open or hide the search panel, alongside
+              your regular shortcut.</span>
+          </span>
+        </label>
 
-      <h3>Skip these file types</h3>
-      <input class="field" id="types" type="text" placeholder="e.g. heic, txt" spellcheck="false" autocomplete="off">
-      <p class="note">DigUp reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
-        certificates and password files are never read, nor are hidden folders.</p>
-
-      <label class="option hours-option">
-        <input type="checkbox" id="hours">
-        <span class="text">
-          <span class="name">Index only at set hours</span>
-          <span class="info">Files are read only between these times, and what changed meanwhile is picked up when
-            they begin. Search works all day.</span>
-          <span class="times" id="times" hidden>From <input type="time" id="hours-start"> to
-            <input type="time" id="hours-end"></span>
-        </span>
-      </label>
-    </section>
-
-    <section class="tab" id="code" role="tabpanel" hidden>
-      <p class="intro">DigUp can find code by what it does. Type “code:” in the search panel and say what the code does,
-        or pick Code in the window. Results open in your editor at the line.</p>
-      <div class="card status-card" id="code-status" hidden>
-        <div class="status-text">
-          <div class="status-line" id="code-status-line"></div>
-          <div class="status-detail" id="code-status-detail"></div>
+        <h3>Updates</h3>
+        <label class="option">
+          <input type="checkbox" id="update-checks">
+          <span class="text">
+            <span class="name">Check for updates automatically</span>
+            <span class="info" id="update-info"></span>
+          </span>
+        </label>
+        <div class="update-row">
+          <button class="link" id="update-version" type="button" disabled></button>
+          <button id="check-now" type="button">Check Now</button>
         </div>
-      </div>
+      </section>
 
-      <h3>Code folders</h3>
-      <div class="card list" id="code-rows"></div>
-      <button class="link" id="add-code">Add Folders…</button>
-
-      <h3>Open code in</h3>
-      <select class="field" id="code-editor"></select>
-      <p class="note">DigUp reads what git keeps in these folders: source, configuration, a repository's docs and
-        notebooks. It leaves out what git ignores, dependencies and build output, data files, keys and password files.
-        Code gets an index of its own and shows up only when you search for code.</p>
-
-      <button class="link danger" id="code-off" hidden>Turn Off Code Search…</button>
-      <div class="confirm" id="code-off-confirm" hidden>
-        <p id="code-off-text"></p>
-        <div class="actions">
-          <button id="code-off-cancel">Cancel</button>
-          <button class="danger" id="code-off-go">Turn Off</button>
+      <section class="tab" id="folders" role="tabpanel" aria-labelledby="tab-folders" hidden>
+        <div class="card status-card">
+          <div class="status-text">
+            <div class="status-line" id="status-line"></div>
+            <div class="bar" id="status-bar" hidden><div class="fill" id="status-fill"></div></div>
+            <div class="status-detail" id="status-detail"></div>
+            <div class="status-error" id="status-error" role="alert" hidden></div>
+          </div>
+          <button id="pause" type="button" hidden>Pause</button>
         </div>
-      </div>
-    </section>
 
-    <section class="tab" id="storage" role="tabpanel" hidden>
-      <h3>Model</h3>
-      <div class="card facts">
-        <div class="fact"><span>EmbeddingGemma 2</span><span id="model-summary">Google · Apache 2.0</span></div>
-        <div class="fact"><span>Status</span><span id="model-status"></span></div>
-        <div class="fact"><span>Location</span><button class="path-button" id="model-path"></button></div>
-      </div>
-      <h3>Index</h3>
-      <div class="card facts">
-        <div class="fact"><span>Size on disk</span><span id="index-size"></span></div>
-        <div class="fact"><span>Location</span><button class="path-button" id="index-path"></button></div>
-      </div>
-      <h3>Privacy</h3>
-      <p class="privacy-text">DigUp reads the folders you choose and keeps what it learns in its index, on this
-        computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
-        about your files.</p>
-      <p class="note"><span id="version"></span> <button class="link inline" id="licenses" hidden>Licenses</button></p>
-    </section>
+        <h3>Folders to search</h3>
+        <div class="card list" id="folder-rows"></div>
+        <button class="link" id="add-folders" type="button">Add Folders…</button>
 
-    <section class="tab" id="diagnostics" role="tabpanel" hidden>
-      <div class="diag-actions">
-        <button id="diag-copy" class="primary">Copy Diagnostics</button>
-        <button id="diag-open-logs">Open Logs Folder</button>
-        <button id="diag-rerun-speed">Re-run Benchmark</button>
-        <button id="diag-refresh">Refresh</button>
-        <span class="diag-feedback" id="diag-feedback"></span>
-      </div>
+        <h3>Skip these folders</h3>
+        <div class="card list" id="skipped-rows"></div>
+        <button class="link" id="skip-folder" type="button">Skip a Folder…</button>
 
-      <div class="card diag-banner" id="diag-error" hidden></div>
+        <h3 id="types-heading">Skip these file types</h3>
+        <input class="field" id="types" type="text" aria-labelledby="types-heading" placeholder="e.g. heic, txt" spellcheck="false" autocomplete="off">
+        <p class="note">DigUp reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
+          certificates and password files are never read, nor are hidden folders.</p>
 
-      <h3>Live Status &amp; Throughput</h3>
-      <div class="card facts" id="diag-live"></div>
+        <div class="option hours-option">
+          <input type="checkbox" id="hours">
+          <div class="text">
+            <label class="name" for="hours">Index only at set hours</label>
+            <span class="info">Files are read only between these times, and what changed meanwhile is picked up when
+              they begin. Search works all day.</span>
+            <div class="times" id="times" hidden>
+              <label for="hours-start">From</label>
+              <input type="time" id="hours-start" aria-label="Start time">
+              <label for="hours-end">to</label>
+              <input type="time" id="hours-end" aria-label="End time">
+            </div>
+          </div>
+        </div>
+      </section>
 
-      <h3>Search Latency</h3>
-      <div class="card facts" id="diag-search"></div>
+      <section class="tab" id="code" role="tabpanel" aria-labelledby="tab-code" hidden>
+        <p class="intro">DigUp can find code by what it does. Type “code:” in the search panel and say what the code does,
+          or pick Code in the window. Results open in your editor at the line.</p>
+        <div class="card status-card" id="code-status" hidden>
+          <div class="status-text">
+            <div class="status-line" id="code-status-line"></div>
+            <div class="status-detail" id="code-status-detail"></div>
+          </div>
+        </div>
 
-      <h3>Hardware Benchmark</h3>
-      <div class="card" id="diag-benchmark"></div>
+        <h3>Code folders</h3>
+        <div class="card list" id="code-rows"></div>
+        <button class="link" id="add-code" type="button">Add Folders…</button>
 
-      <h3>Real-World Indexing Speed</h3>
-      <div class="card facts" id="diag-indexing-speed"></div>
+        <h3 id="code-editor-heading">Open code in</h3>
+        <select class="field" id="code-editor" aria-labelledby="code-editor-heading"></select>
+        <p class="note">DigUp reads what git keeps in these folders: source, configuration, a repository's docs and
+          notebooks. It leaves out what git ignores, dependencies and build output, data files, keys and password files.
+          Code gets an index of its own and shows up only when you search for code.</p>
 
-      <h3>Runtime &amp; Health</h3>
-      <div class="card facts" id="diag-health"></div>
+        <button class="link danger" id="code-off" type="button" hidden>Turn Off Code Search…</button>
+        <div class="confirm" id="code-off-confirm" hidden>
+          <p id="code-off-text"></p>
+          <div class="actions">
+            <button id="code-off-cancel" type="button">Cancel</button>
+            <button class="danger" id="code-off-go" type="button">Turn Off</button>
+          </div>
+        </div>
+      </section>
 
-      <div id="diag-failed-section" hidden>
-        <h3>Failed Files</h3>
-        <div class="card list" id="diag-failed"></div>
-      </div>
+      <section class="tab" id="storage" role="tabpanel" aria-labelledby="tab-storage" hidden>
+        <h3>Model</h3>
+        <div class="card facts">
+          <div class="fact"><span>EmbeddingGemma 2</span><span id="model-summary">Google · Apache 2.0</span></div>
+          <div class="fact">
+            <span>Status</span>
+            <span class="fact-val">
+              <span id="model-status"></span>
+              <button class="btn-compact" id="storage-retry-model" type="button" hidden>Retry</button>
+            </span>
+          </div>
+          <div class="fact"><span>Location</span><button class="path-button" id="model-path" type="button"></button></div>
+        </div>
+        <h3>Index</h3>
+        <div class="card facts">
+          <div class="fact"><span>Size on disk</span><span id="index-size"></span></div>
+          <div class="fact"><span>Location</span><button class="path-button" id="index-path" type="button"></button></div>
+        </div>
+        <h3>Privacy</h3>
+        <p class="privacy-text">DigUp reads the folders you choose and keeps what it learns in its index, on this
+          computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
+          about your files.</p>
+        <p class="note"><span id="version"></span> <button class="link inline" id="licenses" type="button" hidden>Licenses</button></p>
+      </section>
 
-      <div class="diag-log-header">
-        <h3>Logs</h3>
-        <select class="field diag-log-select" id="diag-log-select">
-          <option value="worker.log">worker.log (NPU / embedder)</option>
-          <option value="index.log">index.log (indexer)</option>
-          <option value="speed.log">speed.log (benchmark)</option>
-          <option value="model.log">model.log (downloads)</option>
-          <option value="worker-query.log">worker-query.log (search encoder)</option>
-        </select>
-      </div>
-      <pre class="card diag-log" id="diag-log-tail">Loading…</pre>
-    </section>
+      <section class="tab" id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+        <div class="diag-toolbar">
+          <div class="diag-actions">
+            <button id="diag-copy" class="primary" type="button">Copy Diagnostics</button>
+            <button id="diag-rerun-speed" type="button">Re-run Benchmark</button>
+            <button id="diag-open-logs" type="button">Open Logs</button>
+            <button id="diag-refresh" type="button">Refresh</button>
+          </div>
+          <div class="diag-status-meta">
+            <span class="diag-feedback" id="diag-feedback" role="status" aria-live="polite"></span>
+            <span class="diag-updated" id="diag-updated"></span>
+          </div>
+        </div>
 
-    <p class="note problem" id="problem" hidden></p>
+        <div class="card diag-banner" id="diag-doctor-error" role="alert" hidden>
+          <span class="diag-banner-text" id="diag-doctor-error-text"></span>
+          <button id="diag-retry-doctor" type="button">Retry</button>
+        </div>
+
+        <div class="card diag-banner" id="diag-error" role="alert" hidden>
+          <span class="diag-banner-text" id="diag-error-text"></span>
+        </div>
+
+        <div class="kpi-grid" id="diag-kpis" aria-label="Key diagnostics metrics"></div>
+
+        <div class="section-head">
+          <h3>Hardware Benchmark</h3>
+          <div class="section-pills" id="diag-bench-pills"></div>
+        </div>
+        <div class="card" id="diag-benchmark"></div>
+
+        <div class="diag-two-col">
+          <div class="diag-col">
+            <div class="section-head">
+              <h3>Live Activity</h3>
+              <div class="section-pills" id="diag-live-pills"></div>
+            </div>
+            <div class="card facts" id="diag-live"></div>
+          </div>
+          <div class="diag-col">
+            <div class="section-head">
+              <h3>Search Latency</h3>
+              <div class="section-pills" id="diag-search-pills"></div>
+            </div>
+            <div class="card facts" id="diag-search"></div>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h3>Real-World Indexing Speed</h3>
+          <div class="section-pills"><span class="pill muted">Saved · on disk</span></div>
+        </div>
+        <div class="card" id="diag-indexing-speed"></div>
+
+        <div class="section-head">
+          <h3>Health &amp; Environment</h3>
+          <div class="section-pills" id="diag-health-pills"></div>
+        </div>
+        <div class="health-grid" id="diag-health"></div>
+
+        <details class="diag-disclosure" id="diag-errors-section" hidden>
+          <summary id="diag-errors-summary"></summary>
+          <div class="diag-errors-list" id="diag-errors-list"></div>
+        </details>
+
+        <div id="diag-failed-section" hidden>
+          <div class="section-head">
+            <h3>Failed Files</h3>
+            <div class="section-pills" id="diag-failed-pills"></div>
+          </div>
+          <div class="card list" id="diag-failed"></div>
+        </div>
+
+        <div class="diag-log-header">
+          <div class="diag-log-title">
+            <h3>Logs</h3>
+            <span class="diag-log-meta" id="diag-log-meta"></span>
+          </div>
+          <div class="diag-log-controls">
+            <select class="field diag-log-select" id="diag-log-select" aria-label="Select log file">
+              <option value="index.log">index.log (indexer)</option>
+              <option value="worker.log">worker.log (NPU / embedder)</option>
+              <option value="search.log">search.log (search service)</option>
+              <option value="worker-query.log">worker-query.log (search encoder)</option>
+              <option value="speed.log">speed.log (benchmark)</option>
+              <option value="model.log">model.log (downloads)</option>
+              <option value="updates.log">updates.log (updates)</option>
+            </select>
+            <label class="diag-log-follow">
+              <input type="checkbox" id="diag-log-autoscroll" checked>
+              Auto-scroll
+            </label>
+            <button class="btn-compact" id="diag-copy-log" type="button">Copy Log</button>
+          </div>
+        </div>
+        <pre class="card diag-log" id="diag-log-tail">Loading…</pre>
+      </section>
+    </div>
   </main>
   <script src="shortcut.js"></script>
   <script src="settings.js"></script>

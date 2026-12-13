@@ -37,9 +37,16 @@ public final class IndexStore {
         didSet {
             guard let scope else { (scopeSQL, scopeValues) = ("", []); return }
             let ranges = scope.flatMap(Self.pathRanges(under:))
+            #if os(Windows)
+            scopeSQL = ranges.isEmpty ? " AND 0"
+                : " AND (" + ranges.map { _ in "(LOWER(replace(path, '\\', '/')) >= ? AND LOWER(replace(path, '\\', '/')) < ?)" }
+                    .joined(separator: " OR ") + ")"
+            scopeValues = ranges.flatMap { [SQLValue.text($0.from.lowercased()), .text($0.to.lowercased())] }
+            #else
             scopeSQL = ranges.isEmpty ? " AND 0"
                 : " AND (" + ranges.map { _ in "(path >= ? AND path < ?)" }.joined(separator: " OR ") + ")"
             scopeValues = ranges.flatMap { [SQLValue.text($0.from), .text($0.to)] }
+            #endif
         }
     }
     private var scopeSQL = ""
@@ -51,9 +58,10 @@ public final class IndexStore {
     /// Drive's "내 드라이브"). Swift's `==` takes those for the same folder; SQLite compares bytes. So: a range for the
     /// folder as given, and one for its real path when that's spelled differently.
     static func pathRanges(under folder: String) -> [(from: String, to: String)] {
-        var spellings = [folder]
-        let real = FolderSelection.realPath(folder)
-        if !real.utf8.elementsEqual(folder.utf8) { spellings.append(real) }
+        let normalized = FolderSelection.normalizedPath(folder)
+        var spellings = [normalized]
+        let real = FolderSelection.normalizedPath(FolderSelection.realPath(normalized))
+        if !real.utf8.elementsEqual(normalized.utf8) { spellings.append(real) }
         return spellings.map { path in
             let prefix = path.hasSuffix("/") ? path : path + "/"
             return (prefix, prefix + "\u{10FFFF}")
@@ -74,6 +82,7 @@ public final class IndexStore {
         file = directory.appendingPathComponent(name)
         db = try Database(path: file.path)
         try migrate()
+        try ensureIndexes()
     }
 
     /// Bytes on disk: the database and its write-ahead log.
@@ -98,11 +107,36 @@ public final class IndexStore {
         defer { try? db.execute("PRAGMA busy_timeout = 5000") }
         try db.transaction {
             try db.query("PRAGMA user_version") { version = $0.int(0) }
+            guard version <= Self.schemaVersion else {
+                throw Database.Failure(message: "this index was made by a newer DigUp (schema \(version))")
+            }
+            guard version < Self.schemaVersion else { return }
             if version == 0 { try create() }
             if version == 1 { try migrateKeywordSearch() }
             if (1...2).contains(version) { try migrateScreenshotText() }
             if (1...3).contains(version) { try migrateVectorNames() }
             if (1...4).contains(version) { try migrateLongFiles() }
+        }
+    }
+
+    /// Adds covering indexes for `counts()` and `failedFiles()` on indexes created before they existed, without
+    /// bumping `schemaVersion` so older builds remain compatible. Takes no write lock once present.
+    private func ensureIndexes() throws {
+        var present = 0
+        try db.query("""
+            SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+            AND name IN ('segments_counts', 'segments_kind_modality', 'files_failed')
+            """) { present = Int($0.int(0)) }
+        guard present < 3 else { return }
+        try db.execute("PRAGMA busy_timeout = 60000")
+        defer { try? db.execute("PRAGMA busy_timeout = 5000") }
+        try db.transaction {
+            try db.execute("""
+                UPDATE segments SET modality = 'none' WHERE vec IS NULL AND modality != 'none';
+                CREATE INDEX IF NOT EXISTS segments_counts ON segments(file, kind, modality);
+                CREATE INDEX IF NOT EXISTS segments_kind_modality ON segments(kind, modality);
+                CREATE INDEX IF NOT EXISTS files_failed ON files(state, indexed_at) WHERE state = 'failed';
+                """)
         }
     }
 
@@ -122,8 +156,8 @@ public final class IndexStore {
                 info TEXT,                                -- JSON: pixels, pages, duration, date taken; read_to/read_end
                 indexed_at REAL
             );
-            CREATE INDEX files_inode ON files(device, inode);
             CREATE INDEX files_state ON files(state, kind);
+            CREATE INDEX files_failed ON files(state, indexed_at) WHERE state = 'failed';
             CREATE TABLE segments(
                 id INTEGER PRIMARY KEY,
                 file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -135,6 +169,8 @@ public final class IndexStore {
                 vec BLOB                  -- 768 × float16, L2-normalized
             );
             CREATE INDEX segments_file ON segments(file);
+            CREATE INDEX segments_counts ON segments(file, kind, modality);
+            CREATE INDEX segments_kind_modality ON segments(kind, modality);
             CREATE VIRTUAL TABLE fts USING fts5(\(Self.ftsColumns));
             PRAGMA user_version = \(Self.schemaVersion);
             """)
@@ -196,10 +232,11 @@ public final class IndexStore {
         let limits = IndexOptions()
         try db.execute("""
             UPDATE files SET detail = 'read to page 30', info = json_set(info, '$.read_to', '30', '$.read_end',
-                CAST(MIN(CAST(json_extract(info, '$.pages') AS INTEGER), \(limits.maxPages)) AS TEXT))
+                CAST(MIN(COALESCE(CAST(json_extract(info, '$.pages') AS INTEGER), \(limits.pdfStep + 1)),
+                         \(limits.maxPages)) AS TEXT))
             WHERE kind = 'pdf' AND state = 'partial' AND info IS NOT NULL;
             UPDATE files SET state = 'partial', detail = 'read to chunk 40', info = json_set(info, '$.read_to', '40',
-                '$.read_end', CAST(MIN(MAX(41, (CAST(json_extract(info, '$.chars') AS INTEGER) + 1599) / 1600),
+                '$.read_end', CAST(MIN(MAX(41, (COALESCE(CAST(json_extract(info, '$.chars') AS INTEGER), 0) + 1599) / 1600),
                                        \(limits.maxChunks)) AS TEXT))
             WHERE kind = 'doc' AND state = 'done' AND json_extract(info, '$.chunks') = '40';
             PRAGMA user_version = 5;
@@ -239,11 +276,21 @@ public final class IndexStore {
         // A folder inside another one listed is already covered.
         for root in roots where !roots.contains(where: { FolderSelection.isInside(root, $0) }) {
             for range in Self.pathRanges(under: root) {
+                #if os(Windows)
+                try db.query("""
+                    SELECT \(Self.fileColumns) FROM files
+                    WHERE LOWER(replace(path, '\\', '/')) >= ? AND LOWER(replace(path, '\\', '/')) < ?
+                    """, [.text(range.from.lowercased()), .text(range.to.lowercased())]) { row in
+                    let record = Self.record(row)
+                    if seen.insert(record.id).inserted { out.append(record) }
+                }
+                #else
                 try db.query("SELECT \(Self.fileColumns) FROM files WHERE path >= ? AND path < ?",
                              [.text(range.from), .text(range.to)]) { row in
                     let record = Self.record(row)
                     if seen.insert(record.id).inserted { out.append(record) }
                 }
+                #endif
             }
         }
         return out
@@ -253,9 +300,9 @@ public final class IndexStore {
     public func failedFiles(limit: Int = 20) throws -> [(path: String, kind: FileKind, detail: String?)] {
         var out: [(path: String, kind: FileKind, detail: String?)] = []
         try db.query("""
-            SELECT path, kind, detail FROM files WHERE state = 'failed'
+            SELECT path, kind, detail FROM files WHERE state = 'failed'\(scopeSQL)
             ORDER BY COALESCE(indexed_at, mtime) DESC LIMIT ?
-            """, [.int(Int64(max(1, limit)))]) { row in
+            """, scopeValues + [.int(Int64(max(1, limit)))]) { row in
             let path = row.text(0) ?? ""
             let kind = FileKind(rawValue: row.text(1) ?? "") ?? .doc
             out.append((path: path, kind: kind, detail: row.text(2)))
@@ -266,7 +313,7 @@ public final class IndexStore {
     /// Adds a file (pending) and returns its id.
     @discardableResult
     public func insert(_ file: Candidate) throws -> Int64 {
-        try db.transaction {   // the row and its name entry together
+        try db.ensureTransaction {   // the row and its name entry together
             try db.run("INSERT INTO files(path, kind, size, mtime, inode, device) VALUES(?, ?, ?, ?, ?, ?)",
                        [.text(file.path), .text(file.kind.rawValue), .int(file.size), .double(file.mtime),
                         .int(Int64(bitPattern: file.inode)), .int(Int64(bitPattern: file.device))])
@@ -278,7 +325,7 @@ public final class IndexStore {
 
     /// The file changed on disk: drop what was extracted from it and queue it again.
     public func requeue(_ id: Int64, as file: Candidate) throws {
-        try db.transaction {
+        try db.ensureTransaction {
             try deleteSegments(of: id, keepingName: true)
             try db.run("""
                 UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', detail = NULL,
@@ -290,7 +337,7 @@ public final class IndexStore {
 
     /// Extract and embed the file again, as it is (after a better way to read it arrived).
     func requeue(_ id: Int64) throws {
-        try db.transaction {
+        try db.ensureTransaction {
             try deleteSegments(of: id, keepingName: true)
             try db.run("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL WHERE id = ?",
                        [.int(id)])
@@ -300,7 +347,7 @@ public final class IndexStore {
     /// Same inode, size and date at a new path: a move or rename. Only the path changes; nothing is re-embedded.
     /// (Screenshot tools move screenshots into project folders all the time.)
     public func move(_ id: Int64, to path: String) throws {
-        try db.transaction {   // the path and its name entry together
+        try db.ensureTransaction {   // the path and its name entry together
             try db.run("UPDATE files SET path = ? WHERE id = ?", [.text(path), .int(id)])
             try db.run("""
                 UPDATE fts SET name = ?, body = ? WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind = 'name')
@@ -310,22 +357,35 @@ public final class IndexStore {
     }
 
     public func delete(_ id: Int64) throws {
-        try db.run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)", [.int(id)])
-        try db.run("DELETE FROM files WHERE id = ?", [.int(id)])
+        try db.ensureTransaction {
+            try db.run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)", [.int(id)])
+            try db.run("DELETE FROM files WHERE id = ?", [.int(id)])
+        }
     }
 
     /// Removes every file that isn't under one of `roots` (folders taken out of the app). Returns how many went.
     @discardableResult
     public func prune(keepingUnder roots: [String]) throws -> Int {
-        let prefixes = roots.flatMap { Self.pathRanges(under: $0).map(\.from) }   // a folder under /var: /private/var too
+        let allowedRoots = roots.flatMap { root -> [String] in
+            let norm = FolderSelection.normalizedPath(root)
+            let real = FolderSelection.normalizedPath(FolderSelection.realPath(norm))
+            return FolderSelection.samePath(norm, real) ? [norm] : [norm, real]
+        }
         var gone: [Int64] = []
         try db.query("SELECT id, path FROM files") { row in
             let path = row.text(1) ?? ""
-            if !prefixes.contains(where: { path.hasPrefix($0) }) { gone.append(row.int(0)) }
+            if !allowedRoots.contains(where: { FolderSelection.isInside(path, $0) }) { gone.append(row.int(0)) }
         }
         guard !gone.isEmpty else { return 0 }
         try db.transaction {
-            for id in gone { try delete(id) }
+            var start = 0
+            while start < gone.count {
+                let end = min(start + 500, gone.count)
+                let list = gone[start..<end].map(String.init).joined(separator: ",")
+                try db.run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file IN (\(list)))")
+                try db.run("DELETE FROM files WHERE id IN (\(list))")
+                start = end
+            }
         }
         return gone.count
     }
@@ -385,8 +445,9 @@ public final class IndexStore {
     public func info(of id: Int64) throws -> [String: String] {
         var info: [String: String] = [:]
         try db.query("SELECT info FROM files WHERE id = ?", [.int(id)]) { row in
-            if let json = row.text(0)?.data(using: .utf8) {
-                info = (try? JSONSerialization.jsonObject(with: json) as? [String: String]) ?? [:]
+            if let json = row.text(0)?.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any] {
+                info = object.compactMapValues { $0 as? String }
             }
         }
         return info
@@ -432,14 +493,19 @@ public final class IndexStore {
     }
 
     /// A file the indexing helper had to stop on (reading it ran away): it isn't read again until it changes. A long
-    /// file that was being finished keeps what was read of it. False when no file has that path.
+    /// file that was being finished keeps what was read of it (and its metadata). A file already `done` is never
+    /// downgraded. False when no file has that path.
     @discardableResult
     public func markStopped(_ path: String, why: String) throws -> Bool {
         var found: (id: Int64, state: String)?
         try db.query("SELECT id, state FROM files WHERE path = ?", [.text(path)]) { found = ($0.int(0), $0.text(1) ?? "") }
         guard let found else { return false }
+        if found.state == "done" { return true }
         if found.state == "partial" {
-            try finish(found.id, state: "done", detail: "The rest couldn't be read: it \(why)")
+            var existingInfo = try info(of: found.id)
+            existingInfo["read_to"] = nil
+            existingInfo["read_end"] = nil
+            try finish(found.id, state: "done", detail: "The rest couldn't be read: it \(why)", info: existingInfo)
         } else {
             try finish(found.id, state: "failed", detail: "It \(why)")
         }
@@ -451,11 +517,13 @@ public final class IndexStore {
     /// Adds a segment; `text` goes into keyword search (normalized, see `SearchText`), `vector` into meaning search.
     public func addSegment(file: Int64, kind: SegmentKind, modality: Modality, loc: Double? = nil, locEnd: Double? = nil,
                            excerpt: String? = nil, text: String? = nil, vector: [Float]? = nil) throws {
-        try db.transaction {   // the segment and its keyword text together
+        let validVector = vector.flatMap { Vectors.isValid($0) ? $0 : nil }
+        try db.ensureTransaction {   // the segment and its keyword text together
             try db.run("INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                       [.int(file), .text(kind.rawValue), .text(vector == nil ? Modality.none.rawValue : modality.rawValue),
+                       [.int(file), .text(kind.rawValue),
+                        .text(validVector == nil ? Modality.none.rawValue : modality.rawValue),
                         .optional(loc), .optional(locEnd), .optional(excerpt),
-                        vector.map { .blob(Vectors.half($0)) } ?? .null])
+                        validVector.map { .blob(Vectors.half($0)) } ?? .null])
             if let text, !text.isEmpty {
                 try db.run("INSERT INTO fts(rowid, name, body, original) VALUES(?, '', ?, ?)",
                            [.int(db.lastInsertID)] + Self.keywordText(text))
@@ -484,14 +552,23 @@ public final class IndexStore {
 
     /// "Screenshot 2026-10-01 at 9.41.07 PM.png" → searchable words.
     static func nameText(_ path: String) -> String {
-        (path as NSString).lastPathComponent
+        (FolderSelection.normalizedPath(path) as NSString).lastPathComponent
     }
 
+    private static let cachedHome = FolderSelection.normalizedPath(FileManager.default.homeDirectoryForCurrentUser.path)
+
     /// The folders a file sits in, relative to the home folder ("Downloads Invoices"), as low-weight keywords.
-    static func folderText(_ path: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var folder = (path as NSString).deletingLastPathComponent
-        if folder.hasPrefix(home) { folder = String(folder.dropFirst(home.count)) }
+    static func folderText(_ path: String, home: String = IndexStore.cachedHome) -> String {
+        var folder = FolderSelection.normalizedPath((FolderSelection.normalizedPath(path) as NSString).deletingLastPathComponent)
+        let normHome = FolderSelection.normalizedPath(home)
+        if !normHome.isEmpty {
+            if FolderSelection.samePath(folder, normHome) {
+                folder = ""
+            } else if FolderSelection.isInside(folder, normHome) {
+                let drop = normHome.hasSuffix("/") ? normHome.count : normHome.count + 1
+                folder = String(folder.dropFirst(drop))
+            }
+        }
         return folder.split(separator: "/").joined(separator: " ")
     }
 
@@ -512,8 +589,11 @@ public final class IndexStore {
             counts.byKindAndState[$0.text(0) ?? "?", default: [:]][$0.text(1) ?? "?"] = Int($0.int(2))
         }
         (counts.unfinished, counts.left) = try unfinishedCount()
+        // Counting via `modality != 'none'` lets SQLite satisfy the query from the covering index
+        // `segments(file, kind, modality)` / `segments(kind, modality)` without scanning 1.5 KB vector BLOB pages.
         let inScope = scope == nil ? "" : " AND file IN (SELECT id FROM files WHERE 1\(scopeSQL))"
-        try db.query("SELECT COUNT(*), COUNT(vec) FROM segments WHERE kind != 'name'\(inScope)", scopeValues) {
+        try db.query("SELECT COUNT(*), COALESCE(SUM(modality != 'none'), 0) FROM segments WHERE kind != 'name'\(inScope)",
+                     scopeValues) {
             counts.segments = Int($0.int(0))
             counts.vectors = Int($0.int(1))
         }

@@ -40,4 +40,43 @@ import Testing
         try await VideoExtractor.frame(at: seconds, of: Self.shots, pixels: 320, to: out)
         #expect(try ImageTests.decode(out.path).quadrants[0] == color)
     }
+
+    #if !canImport(AVFoundation)
+    @Test func keyframesDoNotUpscaleSmallVideos() async throws {
+        let frames = try await VideoExtractor.keyframes(of: Self.shots, every: 3, maxPixel: 1024, to: folder).frames
+        #expect(!frames.isEmpty)
+        for frame in frames {
+            let decoded = try ImageTests.decode(frame.path)
+            #expect(decoded.width == 320 && decoded.height == 192)
+        }
+    }
+
+    @Test func frameRemovesStaleOutputAndRejectsInvalidInput() async throws {
+        let out = folder.appendingPathComponent("stale.jpg")
+        try Data("stale".utf8).write(to: out)
+        try await VideoExtractor.frame(at: 5.0, of: Self.shots, pixels: 320, to: out)
+        #expect(try ImageTests.decode(out.path).quadrants[0] == "G")
+
+        let corrupt = folder.appendingPathComponent("corrupt.mp4")
+        try Data("not a video".utf8).write(to: corrupt)
+        let staleOut = folder.appendingPathComponent("stale-fail.jpg")
+        try Data("stale".utf8).write(to: staleOut)
+        await #expect(throws: ExtractError.self) {
+            try await VideoExtractor.frame(at: 1.0, of: corrupt, pixels: 320, to: staleOut)
+        }
+        #expect(!FileManager.default.fileExists(atPath: staleOut.path))
+    }
+
+    @Test(.enabled(if: FFmpeg.ffmpeg != nil)) func ffmpegRunTerminatesChildWhenReadThrows() {
+        struct StopRead: Error {}
+        let start = Date()
+        #expect(throws: StopRead.self) {
+            try FFmpeg.run(FFmpeg.ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                                           "-t", "30", "-f", "s16le", "-"]) { _ in
+                throw StopRead()
+            }
+        }
+        #expect(Date().timeIntervalSince(start) < 5)
+    }
+    #endif
 }

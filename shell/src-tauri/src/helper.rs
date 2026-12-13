@@ -5,16 +5,117 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// Rotate a log file (`foo.log` -> `foo.log.1`) before appending once it reaches 5 MB.
+pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Opens a log file for appending, rotating `path` -> `<path>.1` when its size reaches `MAX_LOG_BYTES`.
+pub fn open_log(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let mut backup = path.as_os_str().to_os_string();
+            backup.push(".1");
+            let backup = PathBuf::from(backup);
+            let _ = std::fs::remove_file(&backup);
+            if std::fs::rename(path, &backup).is_err() {
+                // On Windows another process may still hold the file open; fall back to best-effort truncation.
+                let _ = OpenOptions::new().write(true).truncate(true).open(path);
+            }
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Per-helper process-tree cleanup guard (per-process Job Object on Windows; process group on Unix).
+struct ProcessGuard {
+    #[cfg(windows)]
+    job: Option<Arc<job::ProcessJob>>,
+}
+
+impl ProcessGuard {
+    fn for_child(child: &Child) -> ProcessGuard {
+        #[cfg(windows)]
+        {
+            let job = job::ProcessJob::for_child(child);
+            if job.is_none() {
+                // Fallback to the shared shell job if a per-helper job couldn't be assigned.
+                job::add(child);
+            }
+            ProcessGuard { job }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            ProcessGuard {}
+        }
+    }
+}
+
+/// Terminates `child` and its descendants (e.g. `digup_npu_worker.py` / `ffmpeg`). Must only be called before `child`
+/// is reaped so its PID/PGID cannot be recycled.
+fn kill_tree(child: &mut Child, guard: &ProcessGuard) {
+    #[cfg(windows)]
+    if let Some(job) = &guard.job {
+        job.terminate();
+    }
+    #[cfg(unix)]
+    {
+        let _ = guard;
+        let pid = child.id() as libc::pid_t;
+        if pid > 1 {
+            // SAFETY: pid is the process group leader of our un-reaped child (`setpgid(0, 0)` on spawn).
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = guard;
+    let _ = child.kill();
+}
+
+/// Builds a `Command` for DigUp's own `digup` helper binary.
+/// On Linux AppImage, `digup` still relies on `$APPDIR/usr/lib` in `LD_LIBRARY_PATH` (for bundled `libcurl.so.4`
+/// and `libgomp.so.1`), so `LD_LIBRARY_PATH` is preserved for `digup` itself while AppImage `PYTHONPATH` and
+/// GTK/GStreamer hooks are stripped (`digup` strips `$APPDIR` from `LD_LIBRARY_PATH` when spawning external children).
+pub fn command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "linux")]
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        if !appdir.trim_end_matches('/').is_empty() {
+            if let Ok(pypath) = std::env::var("PYTHONPATH") {
+                let cleaned = crate::launch::without(&pypath, &appdir);
+                if cleaned.is_empty() {
+                    cmd.env_remove("PYTHONPATH");
+                } else {
+                    cmd.env("PYTHONPATH", cleaned);
+                }
+            }
+            for var in [
+                "GTK_THEME",
+                "GST_REGISTRY_REUSE_PLUGIN_SCANNER",
+                "GST_PLUGIN_SCANNER_1_0",
+                "GST_PTP_HELPER_1_0",
+            ] {
+                cmd.env_remove(var);
+            }
+        }
+    }
+    cmd
+}
 
 /// How a helper is started.
 #[derive(Clone)]
@@ -29,14 +130,14 @@ pub struct Launch {
 }
 
 impl Launch {
-    fn spawn(&self) -> Result<(Child, ChildStdin, ChildStdout), String> {
-        let mut command = Command::new(&self.program);
+    fn spawn(&self) -> Result<(Child, ChildStdin, ChildStdout, ProcessGuard), String> {
+        let mut command = command(&self.program);
         command
             .args(&self.args)
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(match self.log.as_ref().and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok()) {
+            .stderr(match self.log.as_deref().and_then(|path| open_log(path).ok()) {
                 Some(file) => Stdio::from(file),
                 None => Stdio::null(),
             });
@@ -47,22 +148,79 @@ impl Launch {
             command.creation_flags(0x0800_0000 | if self.background { 0x0000_4000 } else { 0 });
         }
         #[cfg(unix)]
-        if self.background {
+        {
             use std::os::unix::process::CommandExt;
-            // SAFETY: nice() only changes the new process's own priority, between fork and exec.
+            let background = self.background;
+            // SAFETY: setpgid() and nice() are async-signal-safe and only affect the new process between fork and exec.
             unsafe {
-                command.pre_exec(|| {
-                    libc::nice(10);
+                command.pre_exec(move || {
+                    let _ = libc::setpgid(0, 0);
+                    if background {
+                        libc::nice(10);
+                    }
                     Ok(())
                 });
             }
         }
         let mut child = command.spawn().map_err(|error| format!("can't start {}: {error}", self.program.display()))?;
-        #[cfg(windows)]
-        job::add(&child);
+        let guard = ProcessGuard::for_child(&child);
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
-        Ok((child, stdin, stdout))
+        Ok((child, stdin, stdout, guard))
+    }
+}
+
+/// Runs a one-shot helper command (e.g. `digup doctor --json`) with a hard wall-clock timeout, draining stdout on a
+/// background thread to avoid pipe deadlocks and terminating the entire process tree if it exceeds `timeout`.
+pub fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<(ExitStatus, Vec<u8>), String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpgid() is async-signal-safe and isolates the child's process group so timeout cleanup kills grandchildren.
+        unsafe {
+            command.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let guard = ProcessGuard::for_child(&child);
+    let mut stdout = child.stdout.take().ok_or_else(|| "no stdout".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return Ok((status, bytes));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_tree(&mut child, &guard);
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(format!("timed out after {} s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                kill_tree(&mut child, &guard);
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(error.to_string());
+            }
+        }
     }
 }
 
@@ -82,8 +240,9 @@ pub fn end_all() {
     job::end_all();
 }
 
-/// Asks the process to stop (`farewell` on stdin, then stdin closed), and ends it if it hasn't within two seconds.
-fn stop(mut child: Child, mut stdin: ChildStdin, farewell: &str) {
+/// Asks the process to stop (`farewell` on stdin, then stdin closed), and ends its process tree if it hasn't within two
+/// seconds.
+fn stop(mut child: Child, mut stdin: ChildStdin, farewell: &str, guard: ProcessGuard) {
     let _ = writeln!(stdin, "{farewell}").and_then(|_| stdin.flush());
     drop(stdin);
     for _ in 0..40 {
@@ -92,23 +251,25 @@ fn stop(mut child: Child, mut stdin: ChildStdin, farewell: &str) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.kill();
+    kill_tree(&mut child, &guard);
     let _ = child.wait();
 }
 
 /// Each helper started gets a number, so the thread reading it knows whether its slot still holds it or a newer one.
 static STARTED: AtomicU64 = AtomicU64::new(1);
 
-/// A helper whose output ended is on its way out: waits for it (up to five seconds) and gives its exit code.
-fn reap(child: &mut Child) -> Option<i32> {
+/// A helper whose output ended is on its way out: waits for it (up to five seconds), forcefully killing and reaping it
+/// if it refuses to exit so no zombie or orphaned process is ever left behind.
+fn reap(child: &mut Child, guard: &ProcessGuard) -> Option<i32> {
     for _ in 0..100 {
         match child.try_wait() {
             Ok(Some(status)) => return status.code(),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return None,
+            Err(_) => break,
         }
     }
-    None
+    kill_tree(child, guard);
+    child.wait().ok().and_then(|status| status.code())
 }
 
 /// `digup search-service`: started on the first request, and again after it died.
@@ -122,6 +283,7 @@ pub struct SearchService {
 struct Searching {
     child: Child,
     stdin: ChildStdin,
+    guard: ProcessGuard,
     number: u64,
     /// Replies still to come, by request id. Each process has its own, so one that dies fails only its own requests.
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -142,11 +304,21 @@ impl SearchService {
         self.launch.lock().unwrap().env = env;
     }
 
-    /// Sends a request and waits for its reply.
+    /// Updates the launch arguments passed to future `search-service` launches (e.g. after folders/skips change).
+    pub fn set_args(&self, args: Vec<String>) {
+        self.launch.lock().unwrap().args = args;
+    }
+
+    /// Current running `search-service` PID, if any.
+    pub fn pid(&self) -> Option<u32> {
+        self.running.lock().unwrap().as_ref().map(|searching| searching.child.id())
+    }
+
+    /// Sends a request and waits for its reply, starting `search-service` if it isn't running.
     pub async fn ask(&self, mut request: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         request["id"] = json!(id);
-        let reply = self.send(id, &request)?;
+        let reply = self.send(id, &request, true)?.ok_or_else(|| "DigUp's helper stopped".to_string())?;
         let reply = reply.await.map_err(|_| "DigUp's helper stopped".to_string())?;
         match reply.get("ok") {
             Some(Value::Bool(false)) => Err(reply["error"].as_str().unwrap_or("the helper failed").to_string()),
@@ -154,14 +326,42 @@ impl SearchService {
         }
     }
 
-    fn send(&self, id: u64, request: &Value) -> Result<oneshot::Receiver<Value>, String> {
+    /// Sends a request ONLY if `search-service` is already running; returns `Ok(None)` without spawning if stopped.
+    pub async fn ask_if_running(&self, mut request: Value) -> Result<Option<Value>, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        request["id"] = json!(id);
+        let Some(reply) = self.send(id, &request, false)? else {
+            return Ok(None);
+        };
+        let reply = reply.await.map_err(|_| "DigUp's helper stopped".to_string())?;
+        match reply.get("ok") {
+            Some(Value::Bool(false)) => Err(reply["error"].as_str().unwrap_or("the helper failed").to_string()),
+            _ => Ok(Some(reply)),
+        }
+    }
+
+    fn send(&self, id: u64, request: &Value, start_if_stopped: bool) -> Result<Option<oneshot::Receiver<Value>>, String> {
         let mut running = self.running.lock().unwrap();
         if let Some(searching) = running.as_mut() {
-            if !matches!(searching.child.try_wait(), Ok(None)) {
-                *running = None;
+            match searching.child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    *running = None;
+                }
+                Err(_) => {
+                    if let Some(mut dead) = running.take() {
+                        std::thread::spawn(move || {
+                            kill_tree(&mut dead.child, &dead.guard);
+                            let _ = dead.child.wait();
+                        });
+                    }
+                }
             }
         }
         if running.is_none() {
+            if !start_if_stopped {
+                return Ok(None);
+            }
             *running = Some(self.start()?);
         }
         let searching = running.as_mut().unwrap();
@@ -169,15 +369,22 @@ impl SearchService {
         searching.pending.lock().unwrap().insert(id, sender);
         if let Err(error) = writeln!(searching.stdin, "{request}").and_then(|_| searching.stdin.flush()) {
             searching.pending.lock().unwrap().remove(&id);
-            *running = None;
+            let broken = running.take();
+            drop(running);
+            if let Some(mut broken) = broken {
+                std::thread::spawn(move || {
+                    kill_tree(&mut broken.child, &broken.guard);
+                    let _ = broken.child.wait();
+                });
+            }
             return Err(format!("DigUp's helper isn't answering: {error}"));
         }
-        Ok(receiver)
+        Ok(Some(receiver))
     }
 
     fn start(&self) -> Result<Searching, String> {
         let launch = self.launch.lock().unwrap().clone();
-        let (child, stdin, stdout) = launch.spawn()?;
+        let (child, stdin, stdout, guard) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
         let (replies, on_event, slot) = (pending.clone(), self.on_event.clone(), self.running.clone());
@@ -196,30 +403,52 @@ impl SearchService {
             }
             // Gone: its waiting requests fail (their senders drop here), and the next request starts another.
             replies.lock().unwrap().clear();
-            let mut slot = slot.lock().unwrap();
-            if slot.as_ref().is_some_and(|searching| searching.number == number) {
-                if let Some(mut searching) = slot.take() {
-                    reap(&mut searching.child);
+            let taken = {
+                let mut slot = slot.lock().unwrap();
+                if slot.as_ref().is_some_and(|searching| searching.number == number) {
+                    slot.take()
+                } else {
+                    None
                 }
+            };
+            if let Some(mut searching) = taken {
+                reap(&mut searching.child, &searching.guard);
             }
-            drop(slot);
             on_event(json!({"event": "exit"}));
         });
-        Ok(Searching { child, stdin, number, pending })
+        Ok(Searching { child, stdin, guard, number, pending })
     }
 
     pub fn stop(&self) {
-        if let Some(searching) = self.running.lock().unwrap().take() {
-            stop(searching.child, searching.stdin, &json!({"op": "quit"}).to_string());
+        let taken = self.running.lock().unwrap().take();
+        if let Some(searching) = taken {
+            stop(searching.child, searching.stdin, &json!({"op": "quit"}).to_string(), searching.guard);
         }
     }
 }
 
+/// Strips one-shot `--prune` from `args` so steady-state sync requests reuse a running `index-service` launched with
+/// `--prune`, while a new `--prune` request still triggers a fresh launch.
+fn canonical_index_args(args: &[String]) -> (Vec<String>, bool) {
+    let mut needs_prune = false;
+    let mut canonical = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--prune" {
+            needs_prune = true;
+        } else {
+            canonical.push(arg.clone());
+        }
+    }
+    (canonical, needs_prune)
+}
+
 /// `digup index-service`: syncs the index with the folders, indexes what's new, and exits once it's done (after a
-/// minute with nothing to do). `run` starts it, asks the running one to sync again, or, when the folders changed (another
-/// launch), starts it over with them. When it ends by itself, `on_event` gets {"event": "ended", "status": its exit
-/// code, "owed": whether a sync asked of it never started}; one stopped here doesn't report.
+/// minute with nothing to do). `run` starts it, asks the running one to sync again, or, when the folders or environment
+/// changed (another launch), starts it over with them. When it ends by itself, `on_event` gets {"event": "ended",
+/// "status": its exit code, "owed": whether a sync asked of it never started, "owed_code": whether a code sync never
+/// started}; one stopped here doesn't report.
 pub struct IndexService {
+    lifecycle: Mutex<()>,
     running: Arc<Mutex<Option<Indexing>>>,
     on_event: EventSink,
 }
@@ -227,99 +456,167 @@ pub struct IndexService {
 struct Indexing {
     child: Child,
     stdin: ChildStdin,
-    args: Vec<String>,
+    guard: ProcessGuard,
+    canonical_args: Vec<String>,
+    env: Vec<(String, String)>,
     number: u64,
     /// Asked to sync, and it hasn't started that sync yet: owed if it exits first (it was leaving as it was asked).
-    owed: bool,
+    owed: Arc<AtomicBool>,
+    owed_code: Arc<AtomicBool>,
 }
 
 impl IndexService {
     pub fn new(on_event: impl Fn(Value) + Send + Sync + 'static) -> IndexService {
-        IndexService { running: Arc::default(), on_event: Arc::new(on_event) }
+        IndexService { lifecycle: Mutex::new(()), running: Arc::default(), on_event: Arc::new(on_event) }
+    }
+
+    /// Current running `index-service` PID, if any. Never blocks on `stop()`.
+    pub fn pid(&self) -> Option<u32> {
+        self.running.lock().unwrap().as_ref().map(|indexing| indexing.child.id())
     }
 
     pub fn run(&self, launch: &Launch) -> Result<(), String> {
-        let mut running = self.running.lock().unwrap();
-        if let Some(indexing) = running.as_mut() {
-            if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args {
-                indexing.owed = true;
-                return writeln!(indexing.stdin, "sync").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string());
+        self.run_or_sync(launch, false)
+    }
+
+    /// Code search's folders changed: the running helper syncs the code index (`run` would sync the main one), or one
+    /// starts (it syncs both).
+    pub fn sync_code(&self, launch: &Launch) -> Result<(), String> {
+        self.run_or_sync(launch, true)
+    }
+
+    fn run_or_sync(&self, launch: &Launch, code_only: bool) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let (canonical, needs_prune) = canonical_index_args(&launch.args);
+        let old = {
+            let mut running = self.running.lock().unwrap();
+            if let Some(indexing) = running.as_mut() {
+                if matches!(indexing.child.try_wait(), Ok(None))
+                    && !needs_prune
+                    && indexing.canonical_args == canonical
+                    && indexing.env == launch.env
+                {
+                    let (cmd, flag) = if code_only {
+                        ("sync code", &indexing.owed_code)
+                    } else {
+                        ("sync", &indexing.owed)
+                    };
+                    flag.store(true, Ordering::SeqCst);
+                    if writeln!(indexing.stdin, "{cmd}").and_then(|_| indexing.stdin.flush()).is_ok() {
+                        return Ok(());
+                    }
+                    // BrokenPipe / write failure as the helper exited: fall through to stop & spawn anew.
+                }
             }
+            running.take()
+        };
+        // Stop any previous helper outside `self.running` so reader EOF and `pid()` never stall.
+        if let Some(Indexing { child, stdin, guard, .. }) = old {
+            stop(child, stdin, "stop", guard);
         }
-        // Gone, or other folders: (stop it and) start anew.
-        if let Some(Indexing { child, stdin, .. }) = running.take() {
-            stop(child, stdin, "stop");
-        }
-        let (child, stdin, stdout) = launch.spawn()?;
+        let (child, stdin, stdout, guard) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
+        let owed = Arc::new(AtomicBool::new(false));
+        let owed_code = Arc::new(AtomicBool::new(false));
+        *self.running.lock().unwrap() = Some(Indexing {
+            child,
+            stdin,
+            guard,
+            canonical_args: canonical,
+            env: launch.env.clone(),
+            number,
+            owed: owed.clone(),
+            owed_code: owed_code.clone(),
+        });
         let (on_event, slot) = (self.on_event.clone(), self.running.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
                 if event["event"] == "sync" {
-                    if let Some(indexing) = slot.lock().unwrap().as_mut().filter(|indexing| indexing.number == number) {
-                        indexing.owed = false;
+                    if event["code"] == true {
+                        owed_code.store(false, Ordering::SeqCst);
+                    } else {
+                        owed.store(false, Ordering::SeqCst);
                     }
                 }
                 on_event(event);
             }
-            let mut slot = slot.lock().unwrap();
-            if slot.as_ref().is_some_and(|indexing| indexing.number == number) {
-                if let Some(mut indexing) = slot.take() {
-                    drop(slot);
-                    let status = reap(&mut indexing.child);
-                    on_event(json!({"event": "ended", "status": status, "owed": indexing.owed}));
+            let taken = {
+                let mut slot = slot.lock().unwrap();
+                if slot.as_ref().is_some_and(|indexing| indexing.number == number) {
+                    slot.take()
+                } else {
+                    None
                 }
+            };
+            if let Some(mut indexing) = taken {
+                let status = reap(&mut indexing.child, &indexing.guard);
+                on_event(json!({
+                    "event": "ended",
+                    "status": status,
+                    "owed": indexing.owed.load(Ordering::SeqCst),
+                    "owed_code": indexing.owed_code.load(Ordering::SeqCst),
+                }));
             }
         });
-        *running = Some(Indexing { child, stdin, args: launch.args.clone(), number, owed: false });
         Ok(())
     }
 
-    /// Code search's folders changed: the running helper syncs the code index (`run` would sync the main one), or one
-    /// starts (it syncs both).
-    pub fn sync_code(&self, launch: &Launch) -> Result<(), String> {
-        {
-            let mut running = self.running.lock().unwrap();
-            if let Some(indexing) = running.as_mut() {
-                if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args {
-                    return writeln!(indexing.stdin, "sync code").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string());
-                }
-            }
-        }
-        self.run(launch)
-    }
-
     pub fn stop(&self) {
-        if let Some(indexing) = self.running.lock().unwrap().take() {
-            stop(indexing.child, indexing.stdin, "stop");
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let taken = self.running.lock().unwrap().take();
+        if let Some(indexing) = taken {
+            stop(indexing.child, indexing.stdin, "stop", indexing.guard);
         }
     }
 }
 
 /// `digup download-model`: the model files, from the Hugging Face cache or downloaded with resume, each checked. One at
-/// a time; `run` again while it runs does nothing. Its events ("progress", "done", "error"…) go to `on_event`.
+/// a time; `run` again while it runs with the same environment does nothing, and restarts it if the environment changed.
+/// Its events ("progress", "done", "error"…) go to `on_event`.
 pub struct ModelDownload {
-    running: Arc<Mutex<Option<(Child, u64)>>>,
+    lifecycle: Mutex<()>,
+    running: Arc<Mutex<Option<Downloading>>>,
     on_event: EventSink,
+}
+
+struct Downloading {
+    child: Child,
+    guard: ProcessGuard,
+    env: Vec<(String, String)>,
+    number: u64,
 }
 
 impl ModelDownload {
     pub fn new(on_event: impl Fn(Value) + Send + Sync + 'static) -> ModelDownload {
-        ModelDownload { running: Arc::default(), on_event: Arc::new(on_event) }
+        ModelDownload { lifecycle: Mutex::new(()), running: Arc::default(), on_event: Arc::new(on_event) }
+    }
+
+    /// Current running `download-model` PID, if any.
+    pub fn pid(&self) -> Option<u32> {
+        self.running.lock().unwrap().as_ref().map(|dl| dl.child.id())
     }
 
     pub fn run(&self, launch: &Launch) -> Result<(), String> {
-        let mut running = self.running.lock().unwrap();
-        if let Some((child, _)) = running.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                return Ok(());
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let old = {
+            let mut running = self.running.lock().unwrap();
+            if let Some(dl) = running.as_mut() {
+                if matches!(dl.child.try_wait(), Ok(None)) && dl.env == launch.env {
+                    return Ok(());
+                }
             }
+            running.take()
+        };
+        if let Some(mut old) = old {
+            kill_tree(&mut old.child, &old.guard);
+            let _ = old.child.wait();
         }
-        let (child, stdin, stdout) = launch.spawn()?;
+        let (child, stdin, stdout, guard) = launch.spawn()?;
         drop(stdin);
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
+        *self.running.lock().unwrap() = Some(Downloading { child, guard, env: launch.env.clone(), number });
         let (on_event, slot) = (self.on_event.clone(), self.running.clone());
         std::thread::spawn(move || {
             let mut ended = false;
@@ -330,88 +627,206 @@ impl ModelDownload {
                     on_event(event);
                 }
             }
-            let mut slot = slot.lock().unwrap();
-            if slot.as_ref().is_some_and(|(_, started)| *started == number) {
-                if let Some((mut child, _)) = slot.take() {
-                    reap(&mut child);
+            let taken = {
+                let mut slot = slot.lock().unwrap();
+                if slot.as_ref().is_some_and(|dl| dl.number == number) {
+                    slot.take()
+                } else {
+                    None
                 }
+            };
+            let intentional_stop = taken.is_none();
+            if let Some(mut dl) = taken {
+                reap(&mut dl.child, &dl.guard);
             }
-            drop(slot);
-            if !ended {
-                // No final word: the helper died (after a finished file, on some Linux systems). What to make of it is
-                // the app's call: the files may all be there.
+            if !ended && !intentional_stop {
+                // No final word: the helper died unexpectedly (not stopped by `ModelDownload::stop()`).
                 on_event(json!({"event": "stopped"}));
             }
         });
-        *running = Some((child, number));
         Ok(())
     }
 
     pub fn stop(&self) {
-        if let Some((mut child, _)) = self.running.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let taken = self.running.lock().unwrap().take();
+        if let Some(mut dl) = taken {
+            kill_tree(&mut dl.child, &dl.guard);
+            let _ = dl.child.wait();
         }
     }
 }
 
-/// On Windows the helpers go into a job that closes with this process, so they end even if the shell crashes (on Linux
-/// and macOS the helpers watch their parent themselves: `ParentWatch` in Sources/digup). Their own children follow
-/// them into it.
+/// On Windows the helpers go into Job Objects that close with this process, so they and their children (such as the
+/// OpenVINO Python worker or ffmpeg) end even if the shell crashes or a single helper is stopped (on Linux and macOS
+/// each helper has its own process group and watches its parent via `ParentWatch`).
 #[cfg(windows)]
 mod job {
     use std::os::windows::io::AsRawHandle;
-    use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    struct Job(HANDLE);
-    // SAFETY: a job's handle may be used from any thread; it's never closed (the system closes it with this process).
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
-
-    fn job() -> Option<&'static Job> {
-        static JOB: OnceLock<Option<Job>> = OnceLock::new();
-        JOB.get_or_init(|| unsafe {
+    fn create_kill_on_close_handle() -> Option<HANDLE> {
+        unsafe {
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if handle.is_null() {
                 return None;
             }
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set = SetInformationJobObject(handle, JobObjectExtendedLimitInformation,
-                                              &limits as *const _ as *const _, std::mem::size_of_val(&limits) as u32);
-            (set != 0).then_some(Job(handle))
-        })
-        .as_ref()
+            let set = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const _,
+                std::mem::size_of_val(&limits) as u32,
+            );
+            if set == 0 {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(handle)
+        }
+    }
+
+    fn active_processes(handle: HANDLE) -> u32 {
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            let asked = QueryInformationJobObject(
+                handle,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            );
+            if asked == 0 { 0 } else { info.ActiveProcesses }
+        }
+    }
+
+    struct GlobalJob(HANDLE);
+    // SAFETY: a job's handle may be used from any thread; it's never closed (the system closes it with this process).
+    unsafe impl Send for GlobalJob {}
+    unsafe impl Sync for GlobalJob {}
+
+    fn global_job() -> Option<&'static GlobalJob> {
+        static JOB: OnceLock<Option<GlobalJob>> = OnceLock::new();
+        JOB.get_or_init(|| create_kill_on_close_handle().map(GlobalJob)).as_ref()
+    }
+
+    pub struct ProcessJob(HANDLE);
+    // SAFETY: a job's handle may be used from any thread and is closed once in Drop.
+    unsafe impl Send for ProcessJob {}
+    unsafe impl Sync for ProcessJob {}
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            // SAFETY: owned valid job handle created by create_kill_on_close_handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn active_jobs() -> &'static Mutex<Vec<Weak<ProcessJob>>> {
+        static JOBS: OnceLock<Mutex<Vec<Weak<ProcessJob>>>> = OnceLock::new();
+        JOBS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    impl ProcessJob {
+        pub fn for_child(child: &std::process::Child) -> Option<Arc<ProcessJob>> {
+            let handle = create_kill_on_close_handle()?;
+            let job = ProcessJob(handle);
+            // SAFETY: both handles are valid; `job` closes `handle` automatically if assignment fails.
+            let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+            if assigned == 0 {
+                return None;
+            }
+            let arc = Arc::new(job);
+            let mut list = active_jobs().lock().unwrap();
+            list.retain(|weak| weak.strong_count() > 0);
+            list.push(Arc::downgrade(&arc));
+            Some(arc)
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: `self.0` is valid for the lifetime of `self`.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
     }
 
     pub fn add(child: &std::process::Child) {
-        if let Some(job) = job() {
+        if let Some(job) = global_job() {
             // SAFETY: both handles are valid: the job's for this process's life, the child's while `child` lives.
-            unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+            unsafe {
+                AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE);
+            }
         }
     }
 
     pub fn end_all() {
-        let Some(job) = job() else { return };
-        // SAFETY: the job's handle is valid for this process's life; `info` is the size the query is told.
-        unsafe {
-            TerminateJobObject(job.0, 1);
-            for _ in 0..100 {
-                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
-                let asked = QueryInformationJobObject(job.0, JobObjectBasicAccountingInformation,
-                                                      &mut info as *mut _ as *mut _, std::mem::size_of_val(&info) as u32,
-                                                      std::ptr::null_mut());
-                if asked == 0 || info.ActiveProcesses == 0 {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+        let handles: Vec<Arc<ProcessJob>> = {
+            let mut list = active_jobs().lock().unwrap();
+            list.retain(|weak| weak.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        if let Some(job) = global_job() {
+            unsafe {
+                TerminateJobObject(job.0, 1);
             }
         }
+        for job in &handles {
+            job.terminate();
+        }
+        for _ in 0..100 {
+            let global_active = global_job().map_or(0, |job| active_processes(job.0));
+            let per_helper_active: u32 = handles.iter().map(|job| active_processes(job.0)).sum();
+            if global_active == 0 && per_helper_active == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_index_args_strips_prune_and_reports_flag() {
+        let args = vec!["index-service".into(), "--backfill".into(), "--prune".into(), "/docs".into()];
+        let (canonical, needs_prune) = canonical_index_args(&args);
+        assert!(needs_prune);
+        assert_eq!(canonical, vec!["index-service", "--backfill", "/docs"]);
+
+        let plain = vec!["index-service".into(), "--backfill".into(), "/docs".into()];
+        let (canonical2, needs_prune2) = canonical_index_args(&plain);
+        assert!(!needs_prune2);
+        assert_eq!(canonical2, canonical);
+    }
+
+    #[test]
+    fn open_log_rotates_files_over_max_size() {
+        let dir = std::env::temp_dir().join(format!("digup-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("test.log");
+        let backup = dir.join("test.log.1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, vec![b'a'; (MAX_LOG_BYTES as usize) + 16]).unwrap();
+
+        let mut file = open_log(&path).unwrap();
+        writeln!(file, "fresh line").unwrap();
+        drop(file);
+
+        assert!(backup.is_file());
+        assert!(std::fs::metadata(&backup).unwrap().len() > MAX_LOG_BYTES);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh line\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,8 +27,22 @@ public struct IndexHours: Equatable, Sendable {
     /// a clock change skips (02:30 on the night clocks go forward) counts as the next one that exists. Nil: all day.
     public func nextChange(after date: Date, calendar: Calendar = .current) -> Date? {
         guard start != end else { return nil }
-        let minute = contains(date, calendar: calendar) ? end : start
-        return calendar.nextDate(after: date, matching: DateComponents(hour: minute / 60, minute: minute % 60, second: 0),
-                                 matchingPolicy: .nextTime)
+        let inside = contains(date, calendar: calendar)
+        let minute = inside ? end : start
+        let target = DateComponents(hour: minute / 60, minute: minute % 60, second: 0)
+        var candidates: [Date] = []
+        if let first = calendar.nextDate(after: date, matching: target, matchingPolicy: .nextTime,
+                                         repeatedTimePolicy: .first) {
+            candidates.append(first)
+        }
+        if let last = calendar.nextDate(after: date, matching: target, matchingPolicy: .nextTime,
+                                        repeatedTimePolicy: .last) {
+            candidates.append(last)
+        }
+        if let transition = calendar.timeZone.nextDaylightSavingTimeTransition(after: date),
+           contains(transition, calendar: calendar) != inside {
+            candidates.append(transition)
+        }
+        return candidates.min()
     }
 }

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import LlamaRuntime
 
@@ -6,6 +7,18 @@ import Testing
     @Test func aZeroSidedImageHasNoTargetSize() {
         #expect(ImageSizing.targetSize(height: 0, width: 1440, budget: 140) == nil)
         #expect(ImageSizing.targetSize(height: 900, width: 0, budget: 140) == nil)
+        #expect(ImageSizing.targetSize(height: -10, width: 1440, budget: 140) == nil)
+        #expect(ImageSizing.targetSize(height: 900, width: -10, budget: 140) == nil)
+        #expect(ImageSizing.targetSize(height: 900, width: 1440, budget: 0) == nil)
+        #expect(ImageSizing.targetSize(height: 900, width: 1440, budget: -140) == nil)
+    }
+
+    @Test func hugeDimensionsDoNotOverflowIntMultiplication() {
+        // 1e10 × 1e10 exceeds Int64.max; Double multiplication keeps targetSize safe.
+        let sized = ImageSizing.targetSize(height: 10_000_000_000, width: 10_000_000_000, budget: 140)
+        #expect(sized != nil)
+        #expect(sized?.height == 528)
+        #expect(sized?.width == 528)
     }
 
     @Test func targetSizeFillsTheBudget() {
@@ -22,6 +35,38 @@ import Testing
     @Test func targetSizeOfAThinImage() {
         // One side rounds to zero: it gets one 48 px row, the other side capped at the budget.
         #expect(ImageSizing.targetSize(height: 10, width: 4000, budget: 140)! == (48, 6720))
+    }
+
+    @Test func llamaModelsLocatePrefersCompleteFolderAndResolvesSplitMedia() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DigUpLlamaModelsTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let installed = root.appendingPathComponent("installed")
+        let hfCache = root.appendingPathComponent("hf-cache")
+        try FileManager.default.createDirectory(at: installed, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: hfCache, withIntermediateDirectories: true)
+
+        // Installed has only text, HF cache has both text + media -> prefer HF cache.
+        try Data("t1".utf8).write(to: installed.appendingPathComponent(LlamaModels.textFile))
+        try Data("t2".utf8).write(to: hfCache.appendingPathComponent(LlamaModels.textFile))
+        try Data("m2".utf8).write(to: hfCache.appendingPathComponent(LlamaModels.mediaFile))
+        let complete = try LlamaModels.locate(in: [installed, hfCache])
+        #expect(complete.text.path == hfCache.appendingPathComponent(LlamaModels.textFile).path)
+        #expect(complete.media?.path == hfCache.appendingPathComponent(LlamaModels.mediaFile).path)
+
+        // Installed has text only, HF cache has media only -> pair them instead of dropping media to nil.
+        try FileManager.default.removeItem(at: hfCache.appendingPathComponent(LlamaModels.textFile))
+        let split = try LlamaModels.locate(in: [installed, hfCache])
+        #expect(split.text.path == installed.appendingPathComponent(LlamaModels.textFile).path)
+        #expect(split.media?.path == hfCache.appendingPathComponent(LlamaModels.mediaFile).path)
+
+        // Installed has text only, HF cache empty -> returns media: nil cleanly.
+        try FileManager.default.removeItem(at: hfCache.appendingPathComponent(LlamaModels.mediaFile))
+        let textOnly = try LlamaModels.locate(in: [installed, hfCache])
+        #expect(textOnly.text.path == installed.appendingPathComponent(LlamaModels.textFile).path)
+        #expect(textOnly.media == nil)
     }
 
     /// A 7×5 image resized by PIL (Image.resize, BICUBIC) in the worker's Python environment.

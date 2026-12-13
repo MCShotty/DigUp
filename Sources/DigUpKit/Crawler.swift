@@ -18,6 +18,8 @@ public struct CrawlReport: Sendable {
     /// What each chosen folder left out, by reason (the same counts as `skipped`, split by folder), so the apps can
     /// say why a folder shows fewer files than it holds.
     public var leftOut: [String: [String: Int]] = [:]
+    /// Roots or subfolders that failed to open/list during the crawl; `Indexer.sync` keeps existing rows under them.
+    public var unreadableFolders: [String] = []
 }
 
 /// Entries checked during a folder walk, including files that may later be skipped.
@@ -51,40 +53,123 @@ public enum Crawler {
         var projectRoots = Set<String>()
         var repos = GitRepos()
         var found: [Candidate] = []
-        var foundRoot: [String: String] = [:]   // path → the chosen folder it was found under (a folder inside
-                                                // another root would be walked twice)
+        var foundRoot: [String: String] = [:]   // canonical path → the chosen folder it was found under
+        var seenFiles = Set<String>()           // canonical file paths already visited across roots
+        var seenSkippedDirs = Set<String>()     // canonical skipped folder paths (avoid double-counting)
+        final class UnreadableCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths = Set<String>()
+            func add(_ path: String) { lock.withLock { _ = paths.insert(path) } }
+            func all() -> [String] { lock.withLock { Array(paths).sorted() } }
+        }
+        let unreadable = UnreadableCollector()
+
         func leftOut(_ reason: String, under root: String) {
             report.skipped[reason, default: 0] += 1
             report.leftOut[root, default: [:]][reason, default: 0] += 1
         }
-        let rootPaths = Set(roots.map { $0.standardizedFileURL.path })
+
+        let standardizedRoots = roots.map { $0.standardizedFileURL }
+        var rootPaths = Set<String>()
+        for root in standardizedRoots {
+            let norm = FolderSelection.normalizedPath(root.path)
+            let real = FolderSelection.normalizedPath(FolderSelection.realPath(norm))
+            rootPaths.insert(norm)
+            rootPaths.insert(real)
+        }
         var checked = 0
         let clock = ContinuousClock()
         var lastUpdate = clock.now
 
-        for root in roots.map({ $0.standardizedFileURL }) {
+        for root in standardizedRoots {
             progress?(CrawlProgress(checked: checked, root: root.path))
             lastUpdate = clock.now
+            let normRoot = FolderSelection.normalizedPath(root.path)
+            let real = FolderSelection.normalizedPath(FolderSelection.realPath(normRoot))
+            guard Crawler.canList(root) else {
+                unreadable.add(normRoot)
+                unreadable.add(real)
+                continue
+            }
             if Rules.isCacheDirectory(root) {
-                report.skippedFolders["cache folder", default: 0] += 1
+                if seenSkippedDirs.insert(real).inserted {
+                    report.skippedFolders["cache folder", default: 0] += 1
+                }
                 continue
             }
             // A folder chosen on purpose is read whole, whatever markers it holds (a home folder with its dotfiles in
             // git, a repo of notes and pictures); the code-project rule applies to project folders found inside it.
-            if options.code { repos.enterRoot(root.path) }
+            if options.code { repos.enterRoot(path: normRoot, real: real) }
             // A skip applies inside the chosen folders that contain it: a folder chosen inside a skipped one is
             // walked whole (`FolderSelection`). The walk reports real paths (/private/var, where the root says /var).
-            let real = FolderSelection.realPath(root.path)
-            let skips = options.excludedFolders.filter {
-                FolderSelection.isInside($0, root.path) || FolderSelection.isInside($0, real)
+            let skips = options.excludedFolders.filter { excluded in
+                let realExcluded = FolderSelection.realPath(excluded)
+                return FolderSelection.isInside(excluded, normRoot)
+                    || FolderSelection.isInside(excluded, real)
+                    || FolderSelection.isInside(realExcluded, normRoot)
+                    || FolderSelection.isInside(realExcluded, real)
             }.flatMap { [$0, FolderSelection.realPath($0)] }
+
+            let rootIsAlias = !FolderSelection.samePath(normRoot, real)
+            let normPrefix = normRoot.hasSuffix("/") ? normRoot : normRoot + "/"
+            let realPrefix = real.hasSuffix("/") ? real : real + "/"
+            let canonical: @Sendable (String) -> String = { rawPath in
+                let norm = FolderSelection.normalizedPath(rawPath)
+                guard rootIsAlias else { return norm }
+                if FolderSelection.samePath(norm, normRoot) { return real }
+                #if os(Windows)
+                if let range = norm.range(of: normPrefix, options: [.anchored, .caseInsensitive]) {
+                    return realPrefix + norm[range.upperBound...]
+                }
+                #else
+                if norm.hasPrefix(normPrefix) {
+                    return realPrefix + norm.dropFirst(normPrefix.count)
+                }
+                #endif
+                return norm
+            }
+
+            func hasProjectAncestor(_ folder: String) -> Bool {
+                var current = folder
+                while !FolderSelection.samePath(current, real), !FolderSelection.samePath(current, normRoot) {
+                    if projectRoots.contains(current) { return true }
+                    let parent = FolderSelection.normalizedPath((current as NSString).deletingLastPathComponent)
+                    guard !FolderSelection.samePath(parent, current), !parent.isEmpty else { break }
+                    current = parent
+                }
+                return false
+            }
+
             #if os(Windows)
-            guard let walker = FileSystem.walk(root) else { continue }
+            guard let walker = FileSystem.walk(root) else {
+                unreadable.add(normRoot)
+                unreadable.add(real)
+                continue
+            }
             #else
-            guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: keys,
+            // Pass the resolved `real` URL: on Linux `swift-corelibs-foundation`'s `enumerator(at:)` uses `FTS_PHYSICAL`
+            // and yields zero entries for a symlinked root URL; macOS already traverses `real`, keeping both consistent.
+            guard let walker = fm.enumerator(at: URL(fileURLWithPath: real), includingPropertiesForKeys: keys,
                                              options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                                             errorHandler: { _, _ in true }) else { continue }
+                                             errorHandler: { url, _ in
+                                                 let norm = FolderSelection.normalizedPath(url.path)
+                                                 unreadable.add(norm)
+                                                 unreadable.add(canonical(norm))
+                                                 return true
+                                             }) else {
+                unreadable.add(normRoot)
+                unreadable.add(real)
+                continue
+            }
             #endif
+
+            func markProjectParent(of entryURL: URL) {
+                let parent = FolderSelection.normalizedPath(entryURL.deletingLastPathComponent().path)
+                guard !FolderSelection.samePath(parent, normRoot), !FolderSelection.samePath(parent, real) else { return }
+                projectRoots.insert(parent)
+                projectRoots.insert(canonical(parent))
+            }
+
             func visit(_ url: URL) {
                 #if os(Windows)
                 // Foundation's resource values can trap on 2–4 GiB files, even for isDirectory alone.
@@ -96,25 +181,53 @@ public enum Crawler {
                 let isDirectory = values?.isDirectory == true
                 #endif
                 let isPackage = FileSystem.isPackage(url, values)
+                let canonPath = canonical(url.path)
                 if isDirectory, !isPackage {
                     if let reason = Rules.skipReason(forFolder: url, home: home, excluded: skips)
                         ?? (options.code ? Rules.codeSkipReason(forFolder: url) : nil) {
                         walker.skipDescendants()
-                        report.skippedFolders[reason, default: 0] += 1
-                        report.leftOut[root.path, default: [:]]["folders " + reason, default: 0] += 1
-                    } else if options.code {
-                        repos.enter(url.path)
-                    } else if Rules.isProjectRoot(url.path) {
-                        projectRoots.insert(url.path)
+                        if seenSkippedDirs.insert(canonPath).inserted {
+                            report.skippedFolders[reason, default: 0] += 1
+                            report.leftOut[root.path, default: [:]]["folders " + reason, default: 0] += 1
+                        }
+                    } else {
+                        #if os(Windows)
+                        if !FileSystem.canList(url.path) {
+                            walker.skipDescendants()
+                            unreadable.add(FolderSelection.normalizedPath(url.path))
+                            unreadable.add(canonPath)
+                            return
+                        }
+                        #endif
+                        if options.code {
+                            repos.enter(url.path, canonical: canonPath)
+                        } else if !hasProjectAncestor(canonPath) {
+                            let dir = FolderSelection.normalizedPath(url.path)
+                            let dotGit = dir.hasSuffix("/") ? dir + ".git" : dir + "/.git"
+                            if FileSystem.info(of: dotGit) != nil {
+                                // Visible project markers (`package.json`, `Cargo.toml`, `*.xcodeproj`, …) are caught from
+                                // the walker stream as their entries arrive; `.git` is hidden, so one `lstat` checks it.
+                                projectRoots.insert(dir)
+                                projectRoots.insert(canonPath)
+                            }
+                        }
                     }
                     return
                 }
                 if isPackage {
                     walker.skipDescendants()   // macOS's enumerator never enters one; elsewhere it would
+                    if !options.code, Rules.projectBundleExtensions.contains(url.pathExtension.lowercased()) {
+                        markProjectParent(of: url)
+                    }
+                    guard seenFiles.insert(canonPath).inserted else { return }
                     let library = ["photoslibrary", "photolibrary"].contains(url.pathExtension.lowercased())
                     leftOut(library ? "Photos library" : "app or bundle", under: root.path)
                     return
                 }
+                if !options.code, Rules.visibleProjectMarkers.contains(url.lastPathComponent) {
+                    markProjectParent(of: url)
+                }
+                guard seenFiles.insert(canonPath).inserted else { return }
                 let classification = options.code ? Rules.classifyCode(url, options: options)
                     : Rules.classify(url, values: values, options: options)
                 switch classification {
@@ -152,7 +265,6 @@ public enum Crawler {
                             return
                         }
                     }
-                    guard foundRoot[url.path] == nil else { return }
                     foundRoot[url.path] = root.path
                     found.append(Candidate(path: url.path, kind: kind, size: info.size, mtime: info.mtime,
                                            inode: info.inode, device: info.device))
@@ -176,13 +288,23 @@ public enum Crawler {
             }
         }
 
-        // Inside a code project only screenshots count (assets, fixtures and datasets don't).
+        // Inside a code project only screenshots count (assets, fixtures and datasets don't). Stop climbing at any
+        // explicitly chosen root so a chosen project (or subfolder of it) is read whole even when its parent is chosen.
         var inProject: [String: Bool] = [:]
         func isInProject(_ folder: String) -> Bool {
-            if let known = inProject[folder] { return known }
-            let parent = (folder as NSString).deletingLastPathComponent
-            let answer = projectRoots.contains(folder) || (parent != folder && parent.count > 1 && isInProject(parent))
-            inProject[folder] = answer
+            let norm = FolderSelection.normalizedPath(folder)
+            if let known = inProject[norm] { return known }
+            if rootPaths.contains(norm) {
+                inProject[norm] = false
+                return false
+            }
+            if projectRoots.contains(norm) {
+                inProject[norm] = true
+                return true
+            }
+            let parent = FolderSelection.normalizedPath((norm as NSString).deletingLastPathComponent)
+            let answer = !FolderSelection.samePath(parent, norm) && !parent.isEmpty && isInProject(parent)
+            inProject[norm] = answer
             return answer
         }
         var kept: [Candidate] = []
@@ -196,13 +318,13 @@ public enum Crawler {
 
         if !options.includeDatasets, !options.code {
             let datasets = Rules.datasetFolders(kept.map {
-                (($0.path as NSString).deletingLastPathComponent,
+                (FolderSelection.normalizedPath(($0.path as NSString).deletingLastPathComponent),
                  (($0.path as NSString).lastPathComponent as NSString).deletingPathExtension, $0.kind)
             }, roots: rootPaths)
             if !datasets.isEmpty {
                 report.datasets = datasets
                 kept.removeAll { file in
-                    let skip = datasets[(file.path as NSString).deletingLastPathComponent] != nil
+                    let skip = datasets[FolderSelection.normalizedPath((file.path as NSString).deletingLastPathComponent)] != nil
                         && [.image, .audio, .video].contains(file.kind)
                     if skip { leftOut("dataset", under: foundRoot[file.path] ?? "") }
                     return skip
@@ -210,6 +332,7 @@ public enum Crawler {
             }
         }
         report.candidates = kept
+        report.unreadableFolders = unreadable.all()
         progress?(CrawlProgress(checked: checked, root: nil))
         return report
     }
@@ -223,47 +346,103 @@ struct GitRepos {
     private var files: [String: Set<String>?] = [:]
     /// Folder → the repo it's in (nil: none), as the walk found them.
     private var repoOf: [String: String?] = [:]
+    /// Symlinked chosen root → canonical real path, so paths walked through a symlink resolve against the repo root.
+    private var rootAliases: [(from: String, to: String)] = []
 
     /// A chosen folder: a repo itself, or inside one (a repo's subfolder chosen on its own).
-    mutating func enterRoot(_ path: String) {
-        var folder = path
+    mutating func enterRoot(path: String, real: String? = nil) {
+        let normPath = FolderSelection.normalizedPath(path)
+        let normReal = FolderSelection.normalizedPath(real ?? FolderSelection.realPath(normPath))
+        if !FolderSelection.samePath(normPath, normReal) {
+            rootAliases.append((from: normPath, to: normReal))
+            rootAliases.sort { $0.from.count > $1.from.count }
+        }
+        var folder = normReal
         while true {
-            if FileManager.default.fileExists(atPath: folder + "/.git") {
-                files[folder] = GitFiles.list(folder)
-                repoOf[path] = folder
+            let gitEntry = folder.hasSuffix("/") ? folder + ".git" : folder + "/.git"
+            if FileManager.default.fileExists(atPath: gitEntry) {
+                if files[folder] == nil {
+                    files[folder] = Self.normalizeKept(GitFiles.list(folder))
+                }
+                repoOf[normReal] = folder
+                repoOf[normPath] = folder
                 return
             }
-            let parent = (folder as NSString).deletingLastPathComponent
-            guard parent != folder, parent.count > 1 else { break }
+            let parent = FolderSelection.normalizedPath((folder as NSString).deletingLastPathComponent)
+            guard !FolderSelection.samePath(parent, folder), !parent.isEmpty else { break }
             folder = parent
         }
-        repoOf[path] = .some(nil)
+        repoOf[normReal] = .some(nil)
+        repoOf[normPath] = .some(nil)
     }
 
     /// A folder the walk goes into: a repo of its own when it has a .git folder (a submodule's or a worktree's .git
     /// file keeps it out of the walk: `Rules.codeSkipReason`).
-    mutating func enter(_ path: String) {
+    mutating func enter(_ path: String, canonical: String? = nil) {
+        let norm = FolderSelection.normalizedPath(path)
+        let canon = FolderSelection.normalizedPath(canonical ?? norm)
         var isFolder: ObjCBool = false
-        if FileManager.default.fileExists(atPath: path + "/.git", isDirectory: &isFolder), isFolder.boolValue {
-            files[path] = GitFiles.list(path)
-            repoOf[path] = path
+        let gitEntry = norm.hasSuffix("/") ? norm + ".git" : norm + "/.git"
+        if FileManager.default.fileExists(atPath: gitEntry, isDirectory: &isFolder), isFolder.boolValue {
+            if files[canon] == nil {
+                files[canon] = Self.normalizeKept(GitFiles.list(canon))
+            }
+            repoOf[canon] = canon
+            repoOf[norm] = canon
         }
+    }
+
+    private static func normalizeKept(_ list: Set<String>?) -> Set<String>? {
+        guard let list else { return nil }
+        #if os(Windows)
+        return Set(list.map { $0.lowercased() })
+        #else
+        return list
+        #endif
+    }
+
+    private func resolveAlias(_ path: String) -> String {
+        let norm = FolderSelection.normalizedPath(path)
+        for alias in rootAliases {
+            if FolderSelection.samePath(norm, alias.from) { return alias.to }
+            let prefix = alias.from.hasSuffix("/") ? alias.from : alias.from + "/"
+            let replacement = alias.to.hasSuffix("/") ? alias.to : alias.to + "/"
+            #if os(Windows)
+            if let range = norm.range(of: prefix, options: [.anchored, .caseInsensitive]) {
+                return replacement + norm[range.upperBound...]
+            }
+            #else
+            if norm.hasPrefix(prefix) {
+                return replacement + norm.dropFirst(prefix.count)
+            }
+            #endif
+        }
+        return norm
     }
 
     /// The repo `folder` is in, from the closest folder the walk has seen.
     private mutating func repo(of folder: String) -> String? {
-        if let known = repoOf[folder] { return known }
-        let parent = (folder as NSString).deletingLastPathComponent
-        let answer = parent != folder && parent.count > 1 ? repo(of: parent) : nil
-        repoOf[folder] = answer
+        let norm = FolderSelection.normalizedPath(folder)
+        if let known = repoOf[norm] { return known }
+        let parent = FolderSelection.normalizedPath((norm as NSString).deletingLastPathComponent)
+        let answer = !FolderSelection.samePath(parent, norm) && !parent.isEmpty ? repo(of: parent) : nil
+        repoOf[norm] = answer
         return answer
     }
 
     /// Whether git ignores the file at `path` (in a repo whose files git listed).
     mutating func ignores(_ path: String) -> Bool {
-        guard let repo = repo(of: (path as NSString).deletingLastPathComponent), let kept = files[repo] ?? nil
+        let resolved = resolveAlias(path)
+        guard let repo = repo(of: (resolved as NSString).deletingLastPathComponent), let kept = files[repo] ?? nil
         else { return false }
-        return !kept.contains(String(path.dropFirst(repo.count + 1)))
+        let drop = repo.hasSuffix("/") ? repo.count : repo.count + 1
+        guard resolved.count >= drop else { return false }
+        let relative = String(resolved.dropFirst(drop))
+        #if os(Windows)
+        return !kept.contains(relative.lowercased())
+        #else
+        return !kept.contains(relative)
+        #endif
     }
 }
 
@@ -285,8 +464,26 @@ enum GitFiles {
         process.arguments = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=\(nullDevice)", "-C", repo,
                              "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
         // Reading only: never wait for, or take, the repo's lock (an editor's git may be busy in it).
+        #if os(Windows)
+        let hostEnv = ProcessInfo.processInfo.environment
+        var env: [String: String] = [
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": nullDevice,
+        ]
+        for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PATHEXT"] {
+            if let match = hostEnv.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
+                env[match.key] = match.value
+            }
+        }
+        let gitDir = (git as NSString).deletingLastPathComponent
+        let existingPath = hostEnv.first(where: { $0.key.caseInsensitiveCompare("PATH") == .orderedSame })?.value
+        env["Path"] = existingPath.map { "\(gitDir);\($0)" } ?? gitDir
+        process.environment = env
+        #else
         process.environment = ["GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": nullDevice,
                                "PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory()]
+        #endif
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice

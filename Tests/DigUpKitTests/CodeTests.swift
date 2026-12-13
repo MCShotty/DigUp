@@ -307,6 +307,36 @@ import Testing
         #expect(CodeLookup.identifier("Renamer") == nil)
         #expect(CodeLookup.identifier("retry with backoff") == nil)
         #expect(CodeLookup.identifier("hamming distance") == nil)
+        // Punctuation-only tokens have no searchable word parts and must return nil.
+        #expect(CodeLookup.identifier("_") == nil)
+        #expect(CodeLookup.identifier("__") == nil)
+        #expect(CodeLookup.identifier("$") == nil)
+        #expect(CodeLookup.identifier("_._") == nil)
+    }
+
+    @Test func crlfLineCountAndMinifiedCheck() throws {
+        #expect(CodeExtractor.lineCount("") == 0)
+        #expect(CodeExtractor.lineCount("a\r\nb\r\n") == 2)
+        #expect(CodeExtractor.lineCount("a\r\nb") == 2)
+        // Wide non-minified CRLF file (avg > 300 chars/line, total > 3000 chars, each line 400 <= 3000) must pass.
+        let wideLine = "let value = \"" + String(repeating: "x", count: 380) + "\";"
+        let wideCRLF = Array(repeating: wideLine, count: 12).joined(separator: "\r\n") + "\r\n"
+        try CodeExtractor.check(wideCRLF, source: true)
+        // Truly minified CRLF file (> 3000 chars on one line) must still be left out.
+        let minifiedCRLF = "!function(){" + String(repeating: "var a=1;", count: 500) + "}();\r\n"
+        #expect(throws: ExtractError.self) { try CodeExtractor.check(minifiedCRLF, source: true) }
+    }
+
+    @Test func placeTerminatesOutsideHomeAndPreservesRootRepoTitle() {
+        // Must terminate promptly on drive-style paths outside the user's home folder.
+        let outside = CodeExtractor.place(of: "D:/Temp/loose.py")
+        #expect(outside.repo == nil)
+        #expect(outside.title == "Temp/loose.py")
+        // Root-level repositories must not lose the first character of their name.
+        #expect(CodeExtractor.repoTitle(of: "/myrepo/src/a.py", inRepo: "/myrepo") == "myrepo/src/a.py")
+        #expect(CodeExtractor.repoTitle(of: "C:/myrepo/src/a.py", inRepo: "C:/myrepo") == "myrepo/src/a.py")
+        #expect(CodeExtractor.repoTitle(of: "/Users/me/billing/payments/retry.py", inRepo: "/Users/me/billing")
+                == "billing/payments/retry.py")
     }
 
     @Test func definitionsOverUses() {

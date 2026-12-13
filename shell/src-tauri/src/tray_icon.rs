@@ -4,11 +4,37 @@
 //! top right, as on the Mac.
 
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 use tauri::image::Image;
 
 const LOGO: &[u8] = include_bytes!("../../../Resources/AppIcon/tray.png");
 const DIMMED: &[u8] = include_bytes!("../../../Resources/AppIcon/tray-dim.png");
 const PAUSED: &[u8] = include_bytes!("../../../Resources/AppIcon/tray-paused.png");
+
+struct Decoded {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl Decoded {
+    fn from_png(png: &[u8]) -> Self {
+        let img = Image::from_bytes(png).expect("the tray's pictures are PNGs");
+        Self { rgba: img.rgba().to_vec(), width: img.width(), height: img.height() }
+    }
+
+    fn as_image(&'static self) -> Image<'static> {
+        Image::new(&self.rgba, self.width, self.height)
+    }
+}
+
+static LOGO_DECODED: OnceLock<Decoded> = OnceLock::new();
+static DIMMED_DECODED: OnceLock<Decoded> = OnceLock::new();
+static PAUSED_DECODED: OnceLock<Decoded> = OnceLock::new();
+
+fn cached(slot: &'static OnceLock<Decoded>, png: &'static [u8]) -> &'static Decoded {
+    slot.get_or_init(|| Decoded::from_png(png))
+}
 
 /// What the icon shows: progress (0…1) or none, whether indexing is paused, and whether an update waits.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,7 +47,12 @@ pub struct Look {
 
 impl Look {
     pub fn new(progress: Option<f64>, paused: bool) -> Look {
-        Look { step: progress.map(|progress| (progress.clamp(0.0, 1.0) * 24.0).round() as u8), paused, update: false }
+        let step = if paused {
+            None
+        } else {
+            progress.filter(|p| p.is_finite()).map(|progress| (progress.clamp(0.0, 1.0) * 24.0).round() as u8)
+        };
+        Look { step, paused, update: false }
     }
 
     pub fn with_update(self, update: bool) -> Look {
@@ -54,21 +85,27 @@ pub fn image(look: Look) -> Image<'static> {
 }
 
 fn picture(look: Look) -> Image<'static> {
-    let picture = |png: &[u8]| Image::from_bytes(png).expect("the tray's pictures are PNGs");
     if look.paused {
-        return picture(PAUSED);
+        return cached(&PAUSED_DECODED, PAUSED).as_image();
     }
-    let Some(step) = look.step else { return picture(LOGO) };
-    let (logo, dimmed) = (picture(LOGO), picture(DIMMED));
-    let (width, height) = (logo.width(), logo.height());
+    let Some(step) = look.step else { return cached(&LOGO_DECODED, LOGO).as_image() };
+    if step == 0 {
+        return cached(&DIMMED_DECODED, DIMMED).as_image();
+    }
+    if step >= 24 {
+        return cached(&LOGO_DECODED, LOGO).as_image();
+    }
+    let logo = cached(&LOGO_DECODED, LOGO);
+    let dimmed = cached(&DIMMED_DECODED, DIMMED);
+    let (width, height) = (logo.width, logo.height);
     let reached = f64::from(step) / 24.0;
-    let mut rgba = dimmed.rgba().to_vec();
+    let mut rgba = dimmed.rgba.clone();
     for (index, pixel) in rgba.chunks_mut(4).enumerate() {
         let x = (index as u32 % width) as f64 + 0.5 - f64::from(width) / 2.0;
         let y = (index as u32 / width) as f64 + 0.5 - f64::from(height) / 2.0;
         // How far round from the top, clockwise (0…1).
         if (x.atan2(-y) / TAU).rem_euclid(1.0) < reached {
-            pixel.copy_from_slice(&logo.rgba()[index * 4..index * 4 + 4]);
+            pixel.copy_from_slice(&logo.rgba[index * 4..index * 4 + 4]);
         }
     }
     Image::new_owned(rgba, width, height)
@@ -98,5 +135,13 @@ mod tests {
         let dotted = pixels(Look::new(None, false).with_update(true));
         assert_eq!(at(&dotted, width * 15 / 18, width * 3 / 18), vec![255, 59, 48, 255]);
         assert_eq!(at(&dotted, width / 2, width / 2), at(&idle, width / 2, width / 2));
+    }
+
+    #[test]
+    fn normalizes_paused_and_non_finite_progress() {
+        assert_eq!(Look::new(Some(f64::NAN), false), Look::new(None, false));
+        assert_eq!(Look::new(Some(f64::INFINITY), false), Look::new(None, false));
+        assert_eq!(Look::new(Some(0.2), true), Look::new(Some(0.8), true));
+        assert_eq!(Look::new(Some(0.5), true).step, None);
     }
 }

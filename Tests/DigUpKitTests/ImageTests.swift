@@ -63,6 +63,65 @@ import ImageIO
             try Data(ftyp + box("meta", [0, 0, 0, 0] + iinf + iloc)).write(to: file)
             #expect(EXIF.read(file)?.orientation == nil)
         }
+
+        // Zero-byte extent fields with 65,535 extents per item previously spun for billions of iterations.
+        var zeroStrideBody: [UInt8] = [0, 0, 0, 0, 0x00, 0x00] + bigEndian(1000, width: 2)
+        for itemID in 1...1000 {
+            zeroStrideBody += bigEndian(UInt64(itemID), width: 2) + [0, 0] + bigEndian(65_535, width: 2)
+        }
+        let dosFile = folder.appendingPathComponent("zero-stride-iloc.heic")
+        try Data(ftyp + box("meta", [0, 0, 0, 0] + iinf + box("iloc", zeroStrideBody))).write(to: dosFile)
+        #expect(EXIF.read(dosFile) == nil)
+
+        // Invalid iloc size nibbles (not in {0, 4, 8}) must be rejected.
+        let badSizes = box("iloc", [0, 0, 0, 0, 0x11, 0x00] + bigEndian(1, width: 2)
+            + bigEndian(1, width: 2) + [0, 0] + bigEndian(1, width: 2) + [0, 0])
+        let badSizeFile = folder.appendingPathComponent("bad-size-iloc.heic")
+        try Data(ftyp + box("meta", [0, 0, 0, 0] + iinf + badSizes)).write(to: badSizeFile)
+        #expect(EXIF.read(badSizeFile) == nil)
+    }
+
+    @Test func jpegFillBytesBeforeApp1AreParsed() throws {
+        // Minimal little-endian TIFF with Orientation=6 and ExifIFD DateTimeOriginal="2025:01:02 03:04:05".
+        var tiff: [UInt8] = [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]
+        // IFD0 at offset 8: 2 entries
+        tiff += [0x02, 0x00]
+        tiff += [0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]
+        tiff += [0x69, 0x87, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x26, 0x00, 0x00, 0x00]
+        tiff += [0x00, 0x00, 0x00, 0x00]
+        // Exif IFD at offset 38: 1 entry pointing to offset 56
+        tiff += [0x01, 0x00]
+        tiff += [0x03, 0x90, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00]
+        tiff += [0x00, 0x00, 0x00, 0x00]
+        tiff += Array("2025:01:02 03:04:05\0".utf8)
+
+        let app1Length = UInt16(2 + 6 + tiff.count)
+        var jpeg: [UInt8] = [0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xE1, UInt8(app1Length >> 8), UInt8(app1Length & 0xFF)]
+        jpeg += Array("Exif\0\0".utf8) + tiff + [0xFF, 0xD9]
+
+        let file = folder.appendingPathComponent("fill-bytes.jpg")
+        try Data(jpeg).write(to: file)
+        let exif = try #require(EXIF.read(file))
+        #expect(exif.orientation == 6)
+        #expect(exif.dateTimeOriginal == "2025:01:02 03:04:05")
+    }
+
+    @Test func resizeBeforeOrientAndOversizedImageCap() throws {
+        // Resizing before EXIF orientation must keep identical final dimensions and rotated quadrants.
+        let prepared = try ImageExtractor.prepare(Self.pictures.appendingPathComponent("pattern-o6.jpg"),
+                                                  maxPixel: 200, minSide: 64, to: folder, png: true)
+        #expect(prepared.width == 400 && prepared.height == 240)
+        let shown = try Self.decode(prepared.path)
+        #expect(shown.width == 120 && shown.height == 200)
+        #expect(shown.quadrants == ["B", "R", "Y", "G"])
+
+        // A PPM declaring 400 MP (> 250 MP cap) must be rejected before decoding pixels.
+        let huge = folder.appendingPathComponent("huge.ppm")
+        try Data("P6\n20000 20000\n255\n".utf8).write(to: huge)
+        #expect(RGBImage.load(huge.path) == nil)
+        #expect(throws: ExtractError.self) {
+            try ImageExtractor.prepare(huge, maxPixel: 1024, minSide: 64, to: folder, png: true)
+        }
     }
     #endif
 

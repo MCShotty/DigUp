@@ -54,14 +54,17 @@ impl Status {
         if event["code"] == true {
             return;
         }
+        let kind = event["event"].as_str().unwrap_or_default();
         let count = |key: &str| event[key].as_u64().unwrap_or(0);
-        if event["files"].is_u64() {
+        // Only count-bearing events carry the full index totals; "rest", "pruned", and "rescan" use "files" for
+        // step/pruned/rescanned counts and omit "searchable", "pending", and "unfinished".
+        if matches!(kind, "sync" | "idle" | "waiting" | "counts") && event["files"].is_u64() {
             self.files = count("files");
             self.searchable = count("searchable");
             self.pending = count("pending");
             self.unfinished = count("unfinished");
         }
-        match event["event"].as_str().unwrap_or_default() {
+        match kind {
             "scanning" if !matches!(self.activity, Activity::Failed(_)) => self.activity = Activity::Scanning,
             "reading" => {
                 if let Some(path) = event["path"].as_str() {
@@ -70,18 +73,17 @@ impl Status {
                     self.current_kind = event["kind"].as_str().map(String::from);
                 }
             }
-            "sync" if count("new") > 0 => {
+            "sync" => {
+                if event["left_out"].is_object() {
+                    self.left_out = event["left_out"].clone();
+                }
                 self.last_error = None;
-                self.activity = Activity::Indexing { done: 0, total: count("new") };
-            }
-            "sync" if event["left_out"].is_object() => {
-                self.left_out = event["left_out"].clone();
-                if matches!(self.activity, Activity::Scanning) { self.activity = Activity::Idle; }
-            }
-            // A sync after a failure, or after a scan: the helper works again, or has found nothing new.
-            "sync" if matches!(self.activity, Activity::Failed(_) | Activity::Scanning) => {
-                self.last_error = None;
-                self.activity = Activity::Idle;
+                let new = count("new");
+                if new > 0 {
+                    self.activity = Activity::Indexing { done: 0, total: new };
+                } else if matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Failed(_)) {
+                    self.activity = Activity::Idle;
+                }
             }
             "file" => {
                 self.current_file = None;
@@ -99,7 +101,13 @@ impl Status {
                 self.current_kind = None;
                 self.activity = Activity::Finishing { done: count("done"), total: count("total"), files: count("files") };
             }
-            "idle" | "waiting" => {
+            "idle" => {
+                self.current_file = None;
+                self.current_kind = None;
+                self.last_error = None;
+                self.activity = Activity::Idle;
+            }
+            "waiting" => {
                 self.current_file = None;
                 self.current_kind = None;
                 self.activity = Activity::Idle;
@@ -123,13 +131,22 @@ impl Status {
             }
             // The helper is gone: whatever it was doing is over.
             "exit" | "ended" => {
-                self.current_file = None;
-                self.current_kind = None;
-                if matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. }) {
-                    self.activity = Activity::Idle;
-                }
+                self.clear_active();
             }
             _ => {}
+        }
+    }
+
+    /// Clears in-flight file and active pass state when `index-service` is stopped intentionally (Pause, quiet hours,
+    /// benchmark, device switch, turning off code search) and may be terminated mid-file without emitting "exit".
+    pub fn clear_active(&mut self) {
+        self.current_file = None;
+        self.current_kind = None;
+        if matches!(
+            self.activity,
+            Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. }
+        ) {
+            self.activity = Activity::Idle;
         }
     }
 
@@ -148,9 +165,25 @@ impl Status {
         if self.measuring {
             return "Checking this computer's speed…".into();
         }
+        // Paused or outside set hours takes precedence over any in-flight indexing activity while the helper winds down.
+        if self.paused || self.held_until.is_some() {
+            if self.pending > 0 {
+                let waiting = format!("{} {} waiting", number(self.pending), plural(self.pending, "file", "files"));
+                return match &self.held_until {
+                    _ if self.paused => format!("Paused · {waiting}"),
+                    Some(start) => format!("{waiting} · indexing from {start}"),
+                    None => format!("{waiting} to be indexed"),
+                };
+            }
+            let indexed = format!("{} {} indexed", number(self.searchable), plural(self.searchable, "file", "files"));
+            return match &self.held_until {
+                _ if self.paused => format!("{indexed} · paused"),
+                Some(start) => format!("{indexed} · indexing from {start}"),
+                None => indexed,
+            };
+        }
         match self.activity {
-            // Held or paused, no index helper runs to say it has started: what's indexed stands.
-            Activity::Starting if !self.paused && self.held_until.is_none() => "Starting…".into(),
+            Activity::Starting => "Starting…".into(),
             Activity::Scanning => "Checking folders…".into(),
             Activity::Indexing { done, total } => format!("Indexing {}% · {} of {}", percent(done, total), number(done), number(total)),
             Activity::Finishing { done, total, files } => {
@@ -159,19 +192,10 @@ impl Status {
             }
             _ if self.pending > 0 => {
                 let waiting = format!("{} {} waiting", number(self.pending), plural(self.pending, "file", "files"));
-                match &self.held_until {
-                    _ if self.paused => format!("Paused · {waiting}"),
-                    Some(start) => format!("{waiting} · indexing from {start}"),
-                    None => format!("{waiting} to be indexed"),
-                }
+                format!("{waiting} to be indexed")
             }
             _ => {
-                let indexed = format!("{} {} indexed", number(self.searchable), plural(self.searchable, "file", "files"));
-                match &self.held_until {
-                    _ if self.paused => format!("{indexed} · paused"),
-                    Some(start) => format!("{indexed} · indexing from {start}"),
-                    None => indexed,
-                }
+                format!("{} {} indexed", number(self.searchable), plural(self.searchable, "file", "files"))
             }
         }
     }
@@ -186,6 +210,9 @@ impl Status {
         }
         if self.paused && self.pending > 0 {
             return Some("Indexing paused".into());
+        }
+        if self.paused || self.held_until.is_some() {
+            return None;
         }
         match self.activity {
             Activity::Indexing { done, total } if total > 0 => Some(format!("Indexing {}%", percent(done, total))),
@@ -204,9 +231,12 @@ impl Status {
         if model["state"] == "downloading" {
             return Some(fraction(model));
         }
+        if self.paused || self.held_until.is_some() {
+            return None;
+        }
         match self.activity {
             Activity::Indexing { done, total } | Activity::Finishing { done, total, .. } if total > 0 => {
-                Some(done as f64 / total as f64)
+                Some((done as f64 / total as f64).clamp(0.0, 1.0))
             }
             _ => None,
         }
@@ -222,9 +252,11 @@ impl Status {
             Some("waiting" | "failed") => return Some("Matching words only: the model isn't downloaded".into()),
             _ => {}
         }
-        if let Activity::Indexing { done, total } = self.activity {
-            if total > 0 {
-                return Some(format!("Still indexing ({}%): some files aren't in yet", percent(done, total)));
+        if !self.paused && self.held_until.is_none() {
+            if let Activity::Indexing { done, total } = self.activity {
+                if total > 0 {
+                    return Some(format!("Still indexing ({}%): some files aren't in yet", percent(done, total)));
+                }
             }
         }
         (self.pending > 0).then(|| {
@@ -238,11 +270,16 @@ impl Status {
             Activity::Indexing { done, total } => json!({"done": done, "total": total}),
             _ => Value::Null,
         };
+        let rest = match self.activity {
+            Activity::Finishing { done, total, files } => json!({"done": done, "total": total, "files": files}),
+            _ => Value::Null,
+        };
         json!({
             "line": self.line(has_folders, model),
             "progress": self.progress(model),
             "caveat": self.caveat(model),
             "indexing": indexing,
+            "rest": rest,
             "files": self.files,
             "searchable": self.searchable,
             "pending": self.pending,
@@ -288,7 +325,11 @@ fn fraction(model: &Value) -> f64 {
 
 /// Rounded down, so 100% means done.
 fn percent(done: u64, total: u64) -> u64 {
-    if total == 0 { 0 } else { done * 100 / total }
+    if total == 0 {
+        0
+    } else {
+        (u128::from(done.min(total)) * 100 / u128::from(total)) as u64
+    }
 }
 
 fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
@@ -354,6 +395,79 @@ mod tests {
         held.held_until = None;
         held.paused = true;
         assert_eq!(held.line(true, &ready), "Paused · 4 files waiting");
+    }
+
+    #[test]
+    fn rest_pruned_and_rescan_do_not_wipe_global_counts() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({
+            "event": "sync", "new": 0, "files": 500, "searchable": 490, "pending": 5, "unfinished": 3, "left_out": {}
+        }));
+        assert_eq!((status.files, status.searchable, status.pending, status.unfinished), (500, 490, 5, 3));
+
+        status.apply(&json!({"event": "rest", "done": 20, "total": 80, "files": 3}));
+        assert_eq!((status.files, status.searchable, status.pending, status.unfinished), (500, 490, 5, 3));
+        let snap = status.snapshot(true, &ready);
+        assert_eq!(snap["rest"], json!({"done": 20, "total": 80, "files": 3}));
+
+        status.apply(&json!({"event": "pruned", "files": 12}));
+        assert_eq!((status.files, status.searchable, status.pending, status.unfinished), (500, 490, 5, 3));
+
+        status.apply(&json!({"event": "rescan", "files": 7}));
+        assert_eq!((status.files, status.searchable, status.pending, status.unfinished), (500, 490, 5, 3));
+    }
+
+    #[test]
+    fn sync_preserves_left_out_and_clears_failed_and_last_error() {
+        let mut status = Status::default();
+        status.apply(&json!({"event": "error", "message": "worker crashed", "fatal": true}));
+        assert_eq!(status.activity, Activity::Failed("Indexing stopped".into()));
+        assert_eq!(status.last_error.as_deref(), Some("worker crashed"));
+
+        // Zero-new sync with left_out clears Failed and last_error while saving left_out.
+        let left_out = json!({"/docs": {"code": 4}});
+        status.apply(&json!({
+            "event": "sync", "new": 0, "files": 10, "searchable": 10, "pending": 0, "unfinished": 0, "left_out": left_out
+        }));
+        assert_eq!(status.activity, Activity::Idle);
+        assert_eq!(status.last_error, None);
+        assert_eq!(status.left_out, left_out);
+
+        // Positive-new sync also preserves left_out and clears last_error.
+        status.apply(&json!({"event": "error", "message": "transient error"}));
+        let updated_left_out = json!({"/docs": {"code": 9}});
+        status.apply(&json!({
+            "event": "sync", "new": 5, "files": 15, "searchable": 10, "pending": 5, "unfinished": 0, "left_out": updated_left_out
+        }));
+        assert_eq!(status.activity, Activity::Indexing { done: 0, total: 5 });
+        assert_eq!(status.last_error, None);
+        assert_eq!(status.left_out, updated_left_out);
+    }
+
+    #[test]
+    fn clear_active_and_paused_precedence() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({"event": "sync", "new": 10, "files": 100, "searchable": 90, "pending": 10}));
+        status.apply(&json!({"event": "reading", "path": "/a/big.mp4", "kind": "video"}));
+        assert_eq!(status.current_file.as_deref(), Some("big.mp4"));
+
+        // Pausing mid-file immediately reflects paused in line/progress even before clear_active runs.
+        status.paused = true;
+        assert_eq!(status.line(true, &ready), "Paused · 10 files waiting");
+        assert_eq!(status.progress(&ready), None);
+
+        status.clear_active();
+        assert_eq!(status.current_file, None);
+        assert_eq!(status.current_kind, None);
+        assert_eq!(status.activity, Activity::Idle);
+
+        // clear_active preserves Failed state.
+        status.paused = false;
+        status.apply(&json!({"event": "error", "message": "fatal", "fatal": true}));
+        status.clear_active();
+        assert_eq!(status.activity, Activity::Failed("Indexing stopped".into()));
     }
 
     #[test]

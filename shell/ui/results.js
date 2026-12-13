@@ -8,9 +8,9 @@ const invoke = (command, args) => tauri.core.invoke(command, args);
 const ask = (request) => invoke("ask", { request });
 const fileURL = (path) => tauri.core.convertFileSrc(path);
 
-const isMac = /Mac/.test(navigator.platform);
-const isWindows = /Win/.test(navigator.platform);
-const isLinux = /Linux/.test(navigator.platform);
+const isMac = /Mac/.test(navigator.platform || "");
+const isWindows = /Win/.test(navigator.platform || "");
+const isLinux = /Linux/.test(navigator.platform || "");
 const MOD = isMac ? "⌘" : "Ctrl+";
 const FILE_MANAGER = isMac ? "Finder" : isWindows ? "Explorer" : "Files";
 // Pictures every web view shows as they are; anything else (HEIC, TIFF, RAW…) comes as JPEG from the helper.
@@ -22,7 +22,17 @@ const KIND_TITLE = { app: "App", setting: "Windows Setting", screenshot: "Screen
 
 /// The home folder, for "~/Pictures" (filled in as the page starts).
 let homeFolder = "";
-tauri.path.homeDir().then((home) => { homeFolder = home.replace(/[\\/]$/, ""); }).catch(() => {});
+function setHomeFolder(home) {
+  homeFolder = String(home || "").replace(/[\\/]+$/, "");
+}
+if (tauri?.path?.homeDir) {
+  tauri.path.homeDir().then((home) => {
+    setHomeFolder(home);
+    if (homeFolder && typeof window !== "undefined" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("digup-home-ready"));
+    }
+  }).catch(() => {});
+}
 
 /// The page or moment that matched, as a badge: "p. 3", "0:06", "♪ 0:25" (a video's sound), "L12–40" (code).
 function placeOf(hit) {
@@ -49,17 +59,34 @@ function openResult(hit) {
   return invoke("open_path", { path: hit.path, ...placeToOpen(hit) });
 }
 
-/// Ctrl+C on a result: the file, to paste elsewhere; but text selected in the page, or in the field before the arrows or
-/// a click chose a result (`navigated`), is copied as text. True when it took the keys.
-function copyResult(event, hit, navigated) {
+/// Ctrl+C on a result: the file (or URI for a Windows Setting), to paste elsewhere; but text selected in the page, or
+/// in the field before the arrows or a click chose a result (`navigated`), is copied as text. True when it took the keys.
+function copyResult(event, hit, navigated, onFeedback) {
   const field = document.activeElement;
   const fieldText = field?.selectionStart != null && field.selectionStart !== field.selectionEnd;
   // (WebKit may count the field's selected text in the page's.)
   const textSelected = fieldText ? !navigated : Boolean(window.getSelection()?.toString());
-  if (!hit || hit.kind === "setting" || textSelected) return false;
+  if (!hit || textSelected) return false;
   event.preventDefault();
-  invoke("copy_file", { path: hit.path }).catch(() => {});
+  const isSetting = hit.kind === "setting";
+  const op = isSetting
+    ? navigator.clipboard.writeText(hit.path)
+    : invoke("copy_file", { path: hit.path });
+  Promise.resolve(op).then(
+    () => onFeedback?.(true, isSetting ? "Copied URI" : "Copied file"),
+    (error) => onFeedback?.(false, String(error)),
+  );
   return true;
+}
+
+/// True when focus is inside a native media player whose Space/Arrow/Enter controls should not be hijacked.
+function isMediaTarget(target) {
+  return Boolean(target?.closest?.("video, audio"));
+}
+
+/// True when focus is on a button, link, or other control whose Enter/Space activation should not be hijacked.
+function isControlTarget(target) {
+  return Boolean(target?.closest?.("button, a[href], select, textarea, summary, [role='button'], [role='menuitem']"));
 }
 
 /// Where a result opens: a PDF's page past the first, a recording's or video's moment past its first second (the Mac
@@ -126,7 +153,9 @@ function details(hit) {
     return parts.join(" · ");
   }
   const info = hit.info || {};
-  const parts = [KIND_TITLE[hit.kind] || "File", dateOf(hit.modified)];
+  const parts = [KIND_TITLE[hit.kind] || "File"];
+  const modified = dateOf(hit.modified);
+  if (modified) parts.push(modified);
   if (info.width && info.height) parts.push(`${info.width} × ${info.height}`);
   const readTo = info.read_to != null ? Number(info.read_to) : null;
   if (info.pages) {
@@ -140,7 +169,7 @@ function details(hit) {
 }
 
 function nameOf(path) {
-  return path.split(/[\\/]/).pop();
+  return String(path || "").split(/[\\/]/).pop();
 }
 
 function titleOf(hit) {
@@ -153,27 +182,55 @@ function extensionOf(path) {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+function normalizePath(path) {
+  return String(path || "").replaceAll("\\", "/").replace(/\/+$/, "");
+}
+
+function pathMatchesPrefix(normPath, normPrefix, caseInsensitive = isWindows) {
+  if (!normPrefix) return false;
+  const p = caseInsensitive ? normPath.toLowerCase() : normPath;
+  const pre = caseInsensitive ? normPrefix.toLowerCase() : normPrefix;
+  return p === pre || p.startsWith(pre + "/");
+}
+
 /// Where the file is: "~/Downloads/Screenshots"; code says where it is in its repo: "billing/payments".
 function folderOf(hit) {
   if (hit.kind === "setting") return hit.subtitle || hit.path;
-  const folder = hit.path.slice(0, Math.max(0, hit.path.search(/[\\/][^\\/]*$/)));
+  const rawPath = String(hit.path || "");
+  const slash = Math.max(rawPath.lastIndexOf("/"), rawPath.lastIndexOf("\\"));
+  let folder = slash > 0 ? rawPath.slice(0, slash) : slash === 0 ? rawPath[0] : "";
+  if (/^[A-Za-z]:$/.test(folder)) folder += isWindows ? "\\" : "/";
+  const normPath = normalizePath(rawPath);
+  const normFolder = normalizePath(folder);
   const repo = hit.info?.repo;
-  if (hit.kind === "code" && repo && hit.path.startsWith(repo + "/")) {
-    return folder.slice(repo.slice(0, repo.search(/[\\/][^\\/]*$/)).length + 1);
+  const normRepo = repo ? normalizePath(repo) : "";
+  if (hit.kind === "code" && normRepo && pathMatchesPrefix(normPath, normRepo)) {
+    const repoName = normRepo.slice(normRepo.lastIndexOf("/") + 1);
+    const rel = normFolder.length > normRepo.length ? normFolder.slice(normRepo.length + 1) : "";
+    return rel ? `${repoName}/${rel}` : repoName;
   }
-  const shown = homeFolder && folder.startsWith(homeFolder) ? "~" + folder.slice(homeFolder.length) : folder;
+  const normHome = normalizePath(homeFolder);
+  const shown = normHome && pathMatchesPrefix(normFolder, normHome)
+    ? "~" + normFolder.slice(normHome.length)
+    : folder;
   return isWindows ? shown.replaceAll("/", "\\") : shown;
 }
 
 function clock(seconds) {
-  const total = Math.trunc(seconds);
+  const numeric = Number(seconds);
+  const total = Number.isFinite(numeric) ? Math.max(0, Math.trunc(numeric)) : 0;
   const two = (n) => String(n).padStart(2, "0");
   return total >= 3600 ? `${Math.trunc(total / 3600)}:${two(Math.trunc(total / 60) % 60)}:${two(total % 60)}`
                        : `${Math.trunc(total / 60)}:${two(total % 60)}`;
 }
 
 function dateOf(seconds) {
-  return new Date(seconds * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  if (seconds == null) return "";
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  const date = new Date(value * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
 /// Sizes the way file managers count them (1 KB = 1,000 bytes): "62 KB", "2.1 MB".
@@ -185,9 +242,23 @@ function bytes(count) {
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
+/// Truncates an excerpt safely without splitting inside a «…» keyword highlight pair.
+function sliceExcerpt(excerpt, limit = 600) {
+  const text = String(excerpt || "");
+  if (text.length <= limit) return text;
+  let cut = text.slice(0, limit);
+  const open = cut.lastIndexOf("«"), close = cut.lastIndexOf("»");
+  if (open > close) {
+    const end = text.indexOf("»", open);
+    if (end !== -1 && end - limit <= 32) cut = text.slice(0, end + 1);
+    else cut = cut.slice(0, open) + cut.slice(open + 1);
+  }
+  return cut + "…";
+}
+
 /// An excerpt with the words keyword search found (marked « ») in bold.
 function marked(excerpt) {
-  return escaped(excerpt).replace(/«([^»]*)»/g, "<b>$1</b>");
+  return escaped(String(excerpt ?? "")).replace(/«([^»]*)»/g, "<b>$1</b>");
 }
 
 /// The words keyword search found in an excerpt (marked « »).
@@ -201,42 +272,58 @@ const STOPWORDS = new Set(["a", "an", "the", "of", "in", "on", "at", "to", "for"
 
 /// The query's words, as the preview marks them.
 function queryWords(query) {
-  return [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((word) => word.length > 1 && !STOPWORDS.has(word)))];
+  return [...new Set(String(query || "").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((word) => word.length > 1 && !STOPWORDS.has(word)))];
 }
 
-/// A passage with these words marked where they start a word.
+function escapeRegex(word) {
+  return word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/// A passage with these words marked where they start a word. Matches against raw text first (longest words first) and
+/// escapes HTML per segment so query terms like "39" or "amp" never corrupt HTML entities.
 function highlighted(text, query, more = []) {
-  const words = [...new Set([...queryWords(query), ...more.map((word) => word.toLowerCase())])].filter((word) => word.length > 1);
-  const html = escaped(text);
-  if (!words.length) return html;
-  const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(${words.map((w) => escaped(w).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "giu");
-  return html.replace(pattern, "<mark>$1</mark>");
+  const raw = String(text ?? "");
+  const words = [...new Set([...queryWords(query), ...more.map((word) => String(word || "").toLowerCase())])]
+    .filter((word) => word.length > 1)
+    .sort((a, b) => b.length - a.length);
+  if (!words.length) return escaped(raw);
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(${words.map(escapeRegex).join("|")})`, "giu");
+  let out = "", last = 0;
+  for (const match of raw.matchAll(pattern)) {
+    const at = match.index;
+    if (at > last) out += escaped(raw.slice(last, at));
+    out += `<mark>${escaped(match[0])}</mark>`;
+    last = at + match[0].length;
+  }
+  if (last < raw.length) out += escaped(raw.slice(last));
+  return out;
 }
 
 /// Up to ~900 characters of a document's passage, from just before the first of the words (the Mac app's Passage).
 function passageAround(text, words) {
-  const lower = text.toLowerCase();
-  const first = Math.min(...words.map((word) => {
-    const at = lower.indexOf(word.toLowerCase());
+  const raw = String(text ?? "");
+  const lower = raw.toLowerCase();
+  const first = words.length ? Math.min(...words.map((word) => {
+    const at = lower.indexOf(String(word).toLowerCase());
     return at < 0 ? Infinity : at;
-  }));
+  })) : Infinity;
   let start = 0;
   if (Number.isFinite(first) && first > 200) {
     start = first - 160;
-    while (start < first && !/\s/.test(text[start])) start += 1;
+    while (start < first && !/\s/.test(raw[start])) start += 1;
   }
-  const shown = text.slice(start, start + 900);
-  return (start > 0 ? "…" : "") + shown + (text.length - start > 900 ? "…" : "");
+  const shown = raw.slice(start, start + 900);
+  return (start > 0 ? "…" : "") + shown + (raw.length - start > 900 ? "…" : "");
 }
 
 /// Arabic or Hebrew text reads from the right.
 function isRightToLeft(text) {
-  const letter = text.match(/\p{L}/u)?.[0];
+  const letter = String(text ?? "").match(/\p{L}/u)?.[0];
   return letter != null && /[֐-ࣿיִ-ﻼ]/.test(letter);
 }
 
 function escaped(text) {
-  return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
 function element(tag, className, text) {
@@ -252,12 +339,44 @@ function kindIcon(kind) {
   return icon;
 }
 
-/// The helper's JPEG of a page, a frame or a picture, asked for once per file and place.
+/// The helper's JPEG of a page, a frame or a picture, asked for once per file, place, and mtime (bounded LRU; failures
+/// are evicted so transient helper errors never stick).
+const MAX_RENDERS = 300;
 const renders = new Map();
-function rendered(path, kind, loc, pixels) {
-  const key = `${path}|${kind}|${loc}|${pixels}`;
-  if (!renders.has(key)) renders.set(key, ask({ op: "render", path, kind, loc, pixels }).then((reply) => reply.image));
-  return renders.get(key);
+
+function renderKey(path, kind, loc, pixels, modified = "") {
+  return `${path}|${kind}|${loc}|${pixels}|${modified ?? ""}`;
+}
+
+function peekRender(path, kind, loc, pixels, modified = "") {
+  return renders.get(renderKey(path, kind, loc, pixels, modified));
+}
+
+function clearRenders() {
+  renders.clear();
+}
+
+function rendered(path, kind, loc, pixels, modified = "") {
+  const key = renderKey(path, kind, loc, pixels, modified);
+  if (renders.has(key)) {
+    const existing = renders.get(key);
+    renders.delete(key);
+    renders.set(key, existing);
+    return existing;
+  }
+  const promise = ask({ op: "render", path, kind, loc, pixels }).then((reply) => {
+    if (!reply?.image) throw new Error("Preview unavailable");
+    return reply.image;
+  });
+  renders.set(key, promise);
+  while (renders.size > MAX_RENDERS) {
+    const oldest = renders.keys().next().value;
+    renders.delete(oldest);
+  }
+  promise.catch(() => {
+    if (renders.get(key) === promise) renders.delete(key);
+  });
+  return promise;
 }
 
 /// What the helper renders for a result's picture: [kind, place], or null when it has none (documents, audio, code).

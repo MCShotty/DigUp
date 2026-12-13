@@ -1,6 +1,13 @@
 import Foundation
 import Testing
 @testable import DigUpKit
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 @Suite struct RulesTests {
     let folder: URL = {
@@ -219,11 +226,19 @@ import Testing
         // DigUp's own index and log, with the home folder chosen: a change there asked for a sync, whose log line was
         // a change again.
         #expect(!walked("/Users/me/Library/Application Support/DigUp/index.noindex/app.log"))
+        #if os(macOS)
         #expect(!walked("/Users/me/Library/Caches/com.apple.Safari/Cache.db"))
+        #else
+        #expect(walked("/Users/me/Library/Caches/com.apple.Safari/Cache.db"))
+        #endif
         #expect(!walked("/Users/me/Projects/site/node_modules/left-pad/index.js"))
         #expect(!walked("/Users/me/Movies/Exports.noindex/clip.mov"))
         #expect(!walked("/Users/me/Documents/.git/index"))
         #expect(!walked("/Users/me/Downloads/big.iso", skipping: ["/Users/me/Downloads"]))
+        #expect(!walked("/Users/me/Downloads/big.iso", skipping: ["/Users/me/Downloads/"]))
+        // Trailing slash on root works without creating "//", and file basenames named like skipped folders are walked.
+        #expect(walked("/Users/me/Documents/Pods", root: "/Users/me/"))
+        #expect(walked("/Users/me/Documents/notes.noindex", root: "/Users/me/"))
         // A folder chosen inside ~/Library (iCloud Drive) is walked.
         let drive = "/Users/me/Library/Mobile Documents/com~apple~CloudDocs"
         #expect(walked(drive + "/Notes/plan.md", root: drive))
@@ -231,4 +246,14 @@ import Testing
         #expect(walked("/Users/me/Documentsx/a.pdf", root: "/Users/me/Documentsx"))
         #expect(!walked("/Users/me/Documentsx/a.pdf", root: "/Users/me/Documents"))
     }
+
+    #if !os(Windows)
+    @Test func mpegSniffDoesNotBlockOnFIFO() throws {
+        let fifo = folder.appendingPathComponent("named_pipe.ts")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        defer { try? FileManager.default.removeItem(at: fifo) }
+        #expect(!Rules.isMPEGTransportStream(fifo))
+        #expect(Rules.classifyCode(fifo, options: IndexOptions()) == .index(.code))
+    }
+    #endif
 }

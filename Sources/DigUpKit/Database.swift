@@ -13,6 +13,8 @@ public final class Database {
     }
 
     let handle: OpaquePointer
+    private var statementCache: [String: Statement] = [:]
+    private static let statementCacheLimit = 64
 
     public init(path: String) throws {
         var db: OpaquePointer?
@@ -38,10 +40,14 @@ public final class Database {
         }
         // Keyword search (bm25 over FTS5) spends most of its time pinning purgeable page-cache pages on macOS.
         // Mapping the file skips that path; on a 64k-vector index keystroke search is ~2× faster (issue #93).
-        try execute("PRAGMA mmap_size = 1073741824")
+        // A 32 MB page cache and in-memory temp store also keep bulk syncs and scans out of disk temp files.
+        try execute("PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY;")
     }
 
-    deinit { sqlite3_close_v2(handle) }
+    deinit {
+        statementCache.removeAll()
+        sqlite3_close_v2(handle)
+    }
 
     public func execute(_ sql: String) throws {
         var error: UnsafeMutablePointer<CChar>?
@@ -50,13 +56,41 @@ public final class Database {
             sqlite3_free(error)
             throw Failure(message: "\(message) (in: \(sql.prefix(120)))")
         }
+        // DDL can invalidate cached prepared statements (e.g. DROP/ALTER TABLE during migrations).
+        let trimmed = sql.drop { $0.isWhitespace }
+        if !trimmed.hasPrefix("BEGIN"), !trimmed.hasPrefix("COMMIT"), !trimmed.hasPrefix("ROLLBACK"),
+           !trimmed.hasPrefix("SAVEPOINT"), !trimmed.hasPrefix("RELEASE") {
+            statementCache.removeAll()
+        }
+    }
+
+    private static func shouldCache(_ sql: String) -> Bool {
+        // Dynamic IN (...) lists produce unique SQL strings per query and would churn the cache.
+        !sql.contains(" IN (")
     }
 
     /// Runs `sql` with `values` bound and calls `row` for each result row.
     public func query(_ sql: String, _ values: [SQLValue] = [], row: (Statement) throws -> Void = { _ in }) throws {
-        let statement = try Statement(self, sql)
+        try queryStopping(sql, values) { statement in
+            try row(statement)
+            return true
+        }
+    }
+
+    /// Runs `sql` with `values` bound and calls `row` for each result row until `row` returns `false` or rows end.
+    func queryStopping(_ sql: String, _ values: [SQLValue] = [], row: (Statement) throws -> Bool) throws {
+        let cacheable = Self.shouldCache(sql)
+        let statement = try (cacheable ? statementCache.removeValue(forKey: sql) : nil) ?? Statement(self, sql)
+        defer {
+            statement.reset()
+            if cacheable, statementCache.count < Self.statementCacheLimit {
+                statementCache[sql] = statement
+            }
+        }
         try statement.bind(values)
-        while try statement.step() { try row(statement) }
+        while try statement.step() {
+            if try !row(statement) { break }
+        }
     }
 
     public func run(_ sql: String, _ values: [SQLValue] = []) throws { try query(sql, values) }
@@ -86,6 +120,32 @@ public final class Database {
         }
     }
 
+    /// Runs `body` in a write transaction when none is active, avoiding nested `SAVEPOINT` overhead when an outer
+    /// batch transaction already wraps the work.
+    @discardableResult
+    public func ensureTransaction<T>(_ body: () throws -> T) throws -> T {
+        if transactionDepth > 0 { return try body() }
+        return try transaction(body)
+    }
+
+    /// Runs `body` inside a single `BEGIN DEFERRED` read snapshot when no transaction is active, so multiple SELECTs
+    /// observe a consistent point-in-time view under concurrent WAL writes without blocking writers.
+    @discardableResult
+    public func readTransaction<T>(_ body: () throws -> T) throws -> T {
+        if transactionDepth > 0 { return try body() }
+        transactionDepth += 1
+        defer { transactionDepth -= 1 }
+        try execute("BEGIN DEFERRED")
+        do {
+            let result = try body()
+            try execute("COMMIT")
+            return result
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
     public var lastInsertID: Int64 { sqlite3_last_insert_rowid(handle) }
     var errorMessage: String { String(cString: sqlite3_errmsg(handle)) }
 }
@@ -99,7 +159,7 @@ public enum SQLValue {
 
 public final class Statement {
     private let statement: OpaquePointer
-    private let db: Database
+    private let dbHandle: OpaquePointer
 
     init(_ db: Database, _ sql: String) throws {
         var statement: OpaquePointer?
@@ -107,10 +167,17 @@ public final class Statement {
             throw Database.Failure(message: "\(db.errorMessage) (in: \(sql.prefix(160)))")
         }
         self.statement = statement
-        self.db = db
+        self.dbHandle = db.handle
     }
 
     deinit { sqlite3_finalize(statement) }
+
+    private var errorMessage: String { String(cString: sqlite3_errmsg(dbHandle)) }
+
+    func reset() {
+        sqlite3_reset(statement)
+        sqlite3_clear_bindings(statement)
+    }
 
     func bind(_ values: [SQLValue]) throws {
         for (offset, value) in values.enumerated() {
@@ -119,12 +186,29 @@ public final class Statement {
             switch value {
             case .int(let number): status = sqlite3_bind_int64(statement, index, number)
             case .double(let number): status = sqlite3_bind_double(statement, index, number)
-            case .text(let text): status = sqlite3_bind_text(statement, index, text, -1, transient)
+            case .text(let text):
+                var copy = text
+                status = copy.withUTF8 { buffer in
+                    if buffer.isEmpty {
+                        var zero: CChar = 0
+                        return sqlite3_bind_text(statement, index, &zero, 0, transient)
+                    }
+                    return buffer.withMemoryRebound(to: CChar.self) { chars in
+                        sqlite3_bind_text(statement, index, chars.baseAddress, Int32(chars.count), transient)
+                    }
+                }
             case .blob(let data):
-                status = data.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), transient) }
+                if data.isEmpty {
+                    var zero: UInt8 = 0
+                    status = sqlite3_bind_blob(statement, index, &zero, 0, transient)
+                } else {
+                    status = data.withUnsafeBytes {
+                        sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), transient)
+                    }
+                }
             case .null: status = sqlite3_bind_null(statement, index)
             }
-            guard status == SQLITE_OK else { throw Database.Failure(message: db.errorMessage) }
+            guard status == SQLITE_OK else { throw Database.Failure(message: errorMessage) }
         }
     }
 
@@ -132,7 +216,7 @@ public final class Statement {
         switch sqlite3_step(statement) {
         case SQLITE_ROW: return true
         case SQLITE_DONE: return false
-        default: throw Database.Failure(message: db.errorMessage)
+        default: throw Database.Failure(message: errorMessage)
         }
     }
 
@@ -141,12 +225,18 @@ public final class Statement {
     public func isNull(_ column: Int32) -> Bool { sqlite3_column_type(statement, column) == SQLITE_NULL }
 
     public func text(_ column: Int32) -> String? {
-        sqlite3_column_text(statement, column).map { String(cString: $0) }
+        guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
+        guard let bytes = sqlite3_column_text(statement, column) else { return "" }
+        let count = Int(sqlite3_column_bytes(statement, column))
+        guard count > 0 else { return "" }
+        return String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
     }
 
     public func blob(_ column: Int32) -> Data? {
-        guard let bytes = sqlite3_column_blob(statement, column) else { return nil }
-        return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, column)))
+        guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
+        let count = Int(sqlite3_column_bytes(statement, column))
+        guard count > 0, let bytes = sqlite3_column_blob(statement, column) else { return Data() }
+        return Data(bytes: bytes, count: count)
     }
 
     /// Copies the blob at `column` into `destination` when its length is exactly `bytes` (loading vectors into the

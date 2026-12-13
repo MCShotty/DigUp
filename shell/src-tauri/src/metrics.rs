@@ -99,12 +99,15 @@ impl Metrics {
                 if let Some(err) = event["error"].as_str() {
                     self.encoder_error = Some(err.to_string());
                     self.push_error("search-encoder", err);
-                } else if self.encoder_state == "ready" {
+                } else if matches!(self.encoder_state.as_str(), "ready" | "starting") {
                     self.encoder_error = None;
                 }
             }
             "exit" => {
                 self.encoder_state = "stopped".to_string();
+                self.encoder_load_seconds = None;
+                self.encoder_source = None;
+                self.encoder_error = None;
             }
             _ => {}
         }
@@ -122,24 +125,28 @@ impl Metrics {
                     });
                 }
             }
-            "file" | "rest" => {
+            "file" => {
                 self.current_file = None;
-                let now = Instant::now();
-                self.session_indexed += 1;
-                self.completed_at.push_back(now);
-                self.prune_throughput(now);
-                if let (Some(kind), Some(seconds)) = (event["kind"].as_str(), event["seconds"].as_f64()) {
-                    if seconds.is_finite() && seconds > 0.0 {
-                        let ms = (seconds * 1000.0).round() as u64;
-                        let queue = self.kind_ms.entry(kind.to_string()).or_default();
-                        if queue.len() >= MAX_KIND_SAMPLES {
-                            queue.pop_front();
+                let counted = !matches!(event["state"].as_str(), Some("skipped" | "failed" | "stopped" | "error"));
+                if counted {
+                    let now = Instant::now();
+                    self.session_indexed += 1;
+                    self.completed_at.push_back(now);
+                    self.prune_throughput(now);
+                    if let (Some(kind), Some(seconds)) = (event["kind"].as_str(), event["seconds"].as_f64()) {
+                        if seconds.is_finite() && seconds > 0.0 {
+                            let ms = (seconds * 1000.0).round() as u64;
+                            let queue = self.kind_ms.entry(kind.to_string()).or_default();
+                            if queue.len() >= MAX_KIND_SAMPLES {
+                                queue.pop_front();
+                            }
+                            queue.push_back(ms);
                         }
-                        queue.push_back(ms);
                     }
                 }
             }
-            "idle" | "exit" | "ended" => {
+            // "rest" reports partial page/chunk steps of a long file; don't inflate session file counts or files/min.
+            "rest" | "idle" | "exit" | "ended" => {
                 self.current_file = None;
             }
             "error" => {
@@ -156,6 +163,16 @@ impl Metrics {
             }
             _ => {}
         }
+    }
+
+    /// Clears the active reading indicator when `index-service` is stopped intentionally mid-file.
+    pub fn clear_current_file(&mut self) {
+        self.current_file = None;
+    }
+
+    /// Records a shell-detected error (e.g. non-zero helper crash or watchdog stop limit) in `recentErrors`.
+    pub fn record_error(&mut self, source: &str, message: &str) {
+        self.push_error(source, message);
     }
 
     pub fn record_model_event(&mut self, event: &Value) {
@@ -301,37 +318,83 @@ pub fn basename(path: &str) -> String {
 /// Redacts the local user's home directory path (e.g. `C:\Users\alice` or `/home/alice`) to `~` so diagnostic
 /// reports are safe to paste into GitHub issues or chat.
 pub fn redact_paths(text: &str) -> String {
-    let mut out = text.to_string();
     let home = std::env::var("USERPROFILE")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("HOME").ok().filter(|v| !v.is_empty()));
-    if let Some(home) = home {
-        let normalized = home.trim_end_matches(['/', '\\']);
-        if normalized.len() > 2 {
-            out = out.replace(normalized, "~");
-            let alt = if normalized.contains('\\') {
-                normalized.replace('\\', "/")
+    match home {
+        Some(home) => redact_home(text, &home, cfg!(windows)),
+        None => text.to_string(),
+    }
+}
+
+fn redact_home(text: &str, home: &str, case_insensitive: bool) -> String {
+    let normalized = home.trim_end_matches(['/', '\\']);
+    if normalized.len() <= 2 {
+        return text.to_string();
+    }
+    let out = replace_home_variant(text, normalized, case_insensitive);
+    let alt = if normalized.contains('\\') {
+        normalized.replace('\\', "/")
+    } else {
+        normalized.replace('/', "\\")
+    };
+    replace_home_variant(&out, &alt, case_insensitive)
+}
+
+fn replace_home_variant(text: &str, needle: &str, case_insensitive: bool) -> String {
+    if needle.is_empty() || needle.len() > text.len() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let len = text.len();
+    let nlen = needle.len();
+    while i < len {
+        if i + nlen <= len && text.is_char_boundary(i) && text.is_char_boundary(i + nlen) {
+            let slice = &text[i..i + nlen];
+            let matched = if case_insensitive {
+                slice.eq_ignore_ascii_case(needle)
             } else {
-                normalized.replace('/', "\\")
+                slice == needle
             };
-            out = out.replace(&alt, "~");
+            if matched {
+                let after = text[i + nlen..].chars().next();
+                let boundary_ok = after.map_or(true, |c| !c.is_alphanumeric() && c != '_' && c != '-');
+                if boundary_ok {
+                    out.push('~');
+                    i += nlen;
+                    continue;
+                }
+            }
         }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
 
-/// Formats a complete, paste-ready Markdown diagnostics & performance report from `diagnostics_snapshot`.
+/// Formats a complete, paste-ready Markdown diagnostics & performance report from `diagnostics_info`.
 pub fn format_markdown_report(snapshot: &Value) -> String {
     let mut out = String::from("## DigUp Diagnostics Report\n\n");
     let version = snapshot["version"].as_str().unwrap_or("unknown");
     let platform = snapshot.pointer("/doctor/platform").and_then(Value::as_str).unwrap_or("unknown");
-    let active = snapshot["activeDevice"].as_str().unwrap_or("auto");
-    let pref = snapshot["devicePreference"].as_str().unwrap_or("auto");
+    let active = snapshot["activeDevice"]
+        .as_str()
+        .or_else(|| snapshot.pointer("/doctor/active_device").and_then(Value::as_str))
+        .unwrap_or("auto");
+    let pref = snapshot["devicePreference"]
+        .as_str()
+        .or_else(|| snapshot["device_preference"].as_str())
+        .unwrap_or("auto");
     let line = snapshot.pointer("/status/line").and_then(Value::as_str).unwrap_or("");
     out.push_str(&format!("- **Version:** DigUp {version} ({platform})\n"));
     out.push_str(&format!("- **Device:** `{active}` (preference: `{pref}`)\n"));
     out.push_str(&format!("- **Status:** {line}\n"));
+    if let Some(err) = snapshot.pointer("/doctor/error").and_then(Value::as_str) {
+        out.push_str(&format!("- **Doctor Error:** `{}`\n", redact_paths(err)));
+    }
     if let Some(err) = snapshot.pointer("/status/lastError").and_then(Value::as_str) {
         out.push_str(&format!("- **Last Error:** `{}`\n", redact_paths(err)));
     }
@@ -431,8 +494,12 @@ pub fn format_markdown_report(snapshot: &Value) -> String {
         }
     }
 
-    if let Some(logs) = snapshot.pointer("/doctor/logs").and_then(Value::as_object) {
-        for name in ["worker.log", "index.log", "speed.log", "model.log"] {
+    let logs = snapshot
+        .pointer("/doctor/logs")
+        .and_then(Value::as_object)
+        .or_else(|| snapshot.pointer("/logs").and_then(Value::as_object));
+    if let Some(logs) = logs {
+        for name in ["worker.log", "index.log", "search.log", "speed.log", "model.log"] {
             if let Some(tail) = logs.get(name).and_then(|l| l.get("tail")).and_then(Value::as_array) {
                 if !tail.is_empty() {
                     out.push_str(&format!("\n### {name} (last {} lines)\n```text\n", tail.len().min(12)));
@@ -490,10 +557,72 @@ mod tests {
     }
 
     #[test]
-    fn markdown_report_includes_key_sections() {
+    fn rest_and_failed_files_do_not_inflate_session_indexed() {
+        let mut metrics = Metrics::default();
+        metrics.record_index_event(&json!({"event": "reading", "path": "/docs/big.pdf", "kind": "pdf"}));
+        metrics.record_index_event(&json!({"event": "rest", "done": 20, "total": 100, "files": 1, "kind": "pdf", "seconds": 1.2}));
+        let snap = metrics.snapshot();
+        assert!(snap["indexing"]["current"].is_null());
+        assert_eq!(snap["indexing"]["sessionFiles"], 0);
+        assert_eq!(snap["indexing"]["filesPerMinute"], 0.0);
+
+        metrics.record_index_event(&json!({"event": "file", "state": "failed", "kind": "pdf", "seconds": 0.5}));
+        metrics.record_index_event(&json!({"event": "file", "state": "skipped", "kind": "pdf", "seconds": 0.1}));
+        assert_eq!(metrics.snapshot()["indexing"]["sessionFiles"], 0);
+
+        metrics.record_index_event(&json!({"event": "file", "state": "done", "kind": "pdf", "seconds": 0.8}));
+        assert_eq!(metrics.snapshot()["indexing"]["sessionFiles"], 1);
+    }
+
+    #[test]
+    fn search_exit_clears_stale_encoder_error_and_metadata() {
+        let mut metrics = Metrics::default();
+        metrics.record_search_event(&json!({
+            "event": "encoder",
+            "state": "unavailable",
+            "seconds": 1.5,
+            "source": "llama-cpu",
+            "error": "missing model"
+        }));
+        let before = metrics.snapshot();
+        assert_eq!(before["search"]["encoder"]["error"], "missing model");
+        assert_eq!(before["search"]["encoder"]["source"], "llama-cpu");
+
+        metrics.record_search_event(&json!({"event": "exit"}));
+        let after = metrics.snapshot();
+        assert_eq!(after["search"]["encoder"]["state"], "stopped");
+        assert!(after["search"]["encoder"]["error"].is_null());
+        assert!(after["search"]["encoder"]["loadSeconds"].is_null());
+        assert!(after["search"]["encoder"]["source"].is_null());
+    }
+
+    #[test]
+    fn redact_home_case_insensitive_windows_and_boundary_safe() {
+        assert_eq!(
+            redact_home(r"failed to open c:\users\Alice\Docs\a.pdf", r"C:\Users\Alice", true),
+            r"failed to open ~\Docs\a.pdf"
+        );
+        assert_eq!(
+            redact_home("path c:/users/alice/Docs/a.pdf", r"C:\Users\Alice\", true),
+            "path ~/Docs/a.pdf"
+        );
+        // Does not partially redact a longer sibling username.
+        assert_eq!(
+            redact_home("/home/alice/Docs/a.pdf", "/home/al", false),
+            "/home/alice/Docs/a.pdf"
+        );
+        // UTF-8 safe around multi-byte characters.
+        assert_eq!(
+            redact_home("café /home/alice/résumé.pdf", "/home/alice", false),
+            "café ~/résumé.pdf"
+        );
+    }
+
+    #[test]
+    fn markdown_report_includes_key_sections_and_device_fallback() {
         let snap = json!({
             "version": "0.8.0",
-            "activeDevice": "npu",
+            "activeDevice": null,
             "devicePreference": "auto",
             "status": {"line": "3,855 files indexed", "lastError": null},
             "metrics": {
@@ -503,6 +632,7 @@ mod tests {
             },
             "doctor": {
                 "platform": "windows-x64",
+                "active_device": "npu",
                 "npu": {"detected": true, "name": "Intel NPU", "cached_stages": ["text_q32"], "expected_stages_count": 8, "cache_bytes": 12000000},
                 "index": {"searchable": 100, "files": 100, "pending": 0, "failed": 0, "vectors": 500, "bytes": 5000000},
                 "performance": {
@@ -515,6 +645,7 @@ mod tests {
         });
         let md = format_markdown_report(&snap);
         assert!(md.contains("DigUp Diagnostics Report"));
+        assert!(md.contains("Device:** `npu`"));
         assert!(md.contains("1/8 stages cached"));
         assert!(md.contains("text 31 ms"));
         assert!(md.contains("avg 32 ms"));

@@ -163,4 +163,57 @@ import Testing
         try store.insert(Candidate(path: "/D/Media/Courses/a.mp4", kind: .video, size: 1, mtime: 1, inode: 1, device: 1))
         #expect(try store.files(under: ["/D", "/D/Media/Courses"]).count == 1)
     }
+
+    @Test func filesNamedLikeSkippedFoldersAreStillSearched() throws {
+        let dir = folder.appendingPathComponent("named-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let podsFile = dir.appendingPathComponent("Pods")
+        let noindexFile = dir.appendingPathComponent("notes.noindex")
+        try Data("hello".utf8).write(to: podsFile)
+        try Data("hello".utf8).write(to: noindexFile)
+        let selection = FolderSelection(chosen: [dir.path])
+        #expect(selection.isSearched(podsFile.path))
+        #expect(selection.isSearched(noindexFile.path))
+    }
+
+    #if !os(Windows)
+    @Test func isSearchedMatchesRealPathsUnderSymlinkedRoot() throws {
+        let base = folder.appendingPathComponent("sym-\(UUID().uuidString)")
+        let target = base.appendingPathComponent("target")
+        let link = base.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: target.appendingPathComponent("Private"), withIntermediateDirectories: true)
+        let kept = target.appendingPathComponent("report.pdf")
+        let secret = target.appendingPathComponent("Private/secret.pdf")
+        try Data("ok".utf8).write(to: kept)
+        try Data("shh".utf8).write(to: secret)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let skipped = [link.appendingPathComponent("Private").path]
+        #expect(FolderSelection.isSearched(kept.path, folders: [link.path], skipped: skipped))
+        #expect(!FolderSelection.isSearched(secret.path, folders: [link.path], skipped: skipped))
+    }
+    #endif
+
+    #if os(macOS)
+    @Test func choosingHomeDoesNotDropICloudDriveInLibrary() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let icloud = home + "/Library/Mobile Documents/com~apple~CloudDocs"
+        let selection = FolderSelection(chosen: [home, icloud])
+        #expect(selection.folders.contains(home))
+        #expect(selection.folders.contains(icloud))
+        #expect(!FolderSelection.reaches(icloud + "/notes.md", from: home))
+        #expect(FolderSelection.reaches(icloud + "/notes.md", from: icloud))
+    }
+    #endif
+
+    @Test func estimatorHandlesRootSlashWithoutDoubleSlash() {
+        let candidates = [
+            Candidate(path: "/alpha/a.txt", kind: .doc, size: 2000, mtime: 1, inode: 1, device: 1),
+            Candidate(path: "/beta/sub/b.txt", kind: .doc, size: 2000, mtime: 1, inode: 2, device: 1),
+        ]
+        let bySub = Estimator.estimates(bySubfolder: candidates, of: "/", options: IndexOptions())
+        #expect(Set(bySub.keys) == ["/alpha", "/beta"])
+        #expect(bySub["/alpha"]?.files[.doc] == 1)
+        #expect(bySub["/beta"]?.files[.doc] == 1)
+    }
 }

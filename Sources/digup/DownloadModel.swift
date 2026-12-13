@@ -13,11 +13,22 @@ import Foundation
 ///   {"event":"verifying","name":…}                                          the SHA-256 check (about a second)
 ///   {"event":"retry","message":…,"seconds":n}                               a failure it will try again after
 ///   {"event":"done","folder":…} | {"event":"error","message":…}             the end (exit 0 | 1)
-func downloadModel(_ args: Arguments) throws -> Int32 {
-    let folder = args.values["--to"].map(Arguments.folderURL) ?? ModelFiles.installed
+func downloadModel(_ args: Arguments) -> Int32 {
+    do {
+        return try runDownloadModel(args)
+    } catch {
+        emit(["event": "error", "message": "\(error)"])
+        return 1
+    }
+}
+
+private func runDownloadModel(_ args: Arguments) throws -> Int32 {
+    let env = ProcessInfo.processInfo.environment
+    let folder = args.values["--to"].map(Arguments.folderURL)
+        ?? env["DIGUP_MODELS"].flatMap { $0.isEmpty ? nil : Arguments.folderURL($0) }
+        ?? ModelFiles.installed
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
-    let env = ProcessInfo.processInfo.environment
     let forcedDevice = env["DIGUP_DEVICE"]?.lowercased()
     let npuOnly = args.flags.contains("--npu-only")
     let explicitNPU = npuOnly || args.flags.contains("--npu") || forcedDevice == "npu"
@@ -36,7 +47,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                 required.append(contentsOf: ModelFiles.IntelNPU.all)
             } else {
                 let reason = probe.error ?? "Intel NPU is not ready"
-                FileHandle.standardError.write(Data("intel npu skipped: \(reason)\n".utf8))
+                try? FileHandle.standardError.write(contentsOf: Data("intel npu skipped: \(reason)\n".utf8))
                 emit(["event": "npu_unavailable", "reason": reason])
             }
         } catch {
@@ -44,7 +55,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                 emit(["event": "error", "message": "Intel NPU setup failed: \(error)"])
                 return 1
             }
-            FileHandle.standardError.write(Data("intel npu setup skipped: \(error)\n".utf8))
+            try? FileHandle.standardError.write(contentsOf: Data("intel npu setup skipped: \(error)\n".utf8))
             emit(["event": "npu_unavailable", "reason": "\(error)"])
         }
     }
@@ -66,9 +77,12 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
         }
         emit(["event": "file", "name": file.name, "bytes": file.bytes, "from": "download"])
         var failures = 0
+        var checksumFailures = 0
+        var totalAttempts = 0
         var urlSessionResets = 0
         let partialPath = folder.appendingPathComponent(file.name + ".partial")
         while true {
+            totalAttempts += 1
             let beforeBytes = FileFetcher.size(of: partialPath)
             let outcome: FileFetcher.Outcome
             if urlSessionResets >= 2, let curlPath = systemCurlExecutable() {
@@ -82,9 +96,12 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                 emit(["event": "verifying", "name": file.name])
                 guard try ModelFiles.sha256(of: partial) == file.sha256 else {
                     try? FileManager.default.removeItem(at: partial)
-                    failures += 1
-                    guard failures < 3 else {
-                        emit(["event": "error", "message": "\(file.name) arrived damaged, three times"])
+                    checksumFailures += 1
+                    guard checksumFailures < 3, totalAttempts < 100 else {
+                        let msg = checksumFailures >= 3
+                            ? "\(file.name) arrived damaged, three times"
+                            : "\(file.name) arrived damaged after \(totalAttempts) attempts"
+                        emit(["event": "error", "message": msg])
                         return 1
                     }
                     emit(["event": "retry", "message": "\(file.name) arrived damaged", "seconds": 0])
@@ -98,7 +115,7 @@ func downloadModel(_ args: Arguments) throws -> Int32 {
                 let progressed = afterBytes > beforeBytes
                 failures = progressed ? 1 : failures + 1
                 urlSessionResets += 1
-                guard retry, failures <= 20 else {
+                guard retry, failures <= 20, totalAttempts < 100 else {
                     emit(["event": "error", "message": message])
                     return 1
                 }
@@ -169,11 +186,28 @@ private func fetchWithCurlHTTP11(curl: URL, file: ModelFiles.File, folder: URL,
         "--http1.1", "-fL", "-sS", "-C", "-",
         "--connect-timeout", "30",
         "--speed-limit", "1024", "--speed-time", "60",
+        "-w", "%{http_code}",
         "-o", partial.path,
         file.url.absoluteString,
     ]
+    #if os(Linux)
+    var env = ProcessInfo.processInfo.environment
+    if let appDir = env["APPDIR"], !appDir.isEmpty, appDir != "/" {
+        let appPrefix = appDir.hasSuffix("/") ? appDir : appDir + "/"
+        for key in ["LD_LIBRARY_PATH", "PYTHONPATH"] {
+            if let value = env[key] {
+                let filtered = value.split(separator: ":").filter { entry in
+                    entry != appDir && !entry.hasPrefix(appPrefix)
+                }.joined(separator: ":")
+                if filtered.isEmpty { env.removeValue(forKey: key) } else { env[key] = filtered }
+            }
+        }
+        process.environment = env
+    }
+    #endif
+    let stdout = Pipe()
     let stderr = Pipe()
-    process.standardOutput = FileHandle.nullDevice
+    process.standardOutput = stdout
     process.standardError = stderr
     process.standardInput = FileHandle.nullDevice
 
@@ -184,7 +218,9 @@ private func fetchWithCurlHTTP11(curl: URL, file: ModelFiles.File, folder: URL,
     }
 
     let stopPoll = PollStop()
+    let pollDone = DispatchSemaphore(value: 0)
     Thread.detachNewThread {
+        defer { pollDone.signal() }
         var lastReported: Int64 = -1
         while !stopPoll.stopped {
             let written = FileFetcher.size(of: partial)
@@ -193,23 +229,37 @@ private func fetchWithCurlHTTP11(curl: URL, file: ModelFiles.File, folder: URL,
                 emit(["event": "progress", "name": file.name, "bytes": written, "total": file.bytes,
                       "all_bytes": done + written, "all_total": totalBytes])
             }
-            Thread.sleep(forTimeInterval: 0.2)
+            if stopPoll.wait(timeout: 0.2) { break }
         }
     }
 
-    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+    let errData = (try? stderr.fileHandleForReading.readToEnd()) ?? Data()
+    let outData = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
     process.waitUntilExit()
     stopPoll.stop()
+    pollDone.wait()
 
     let finalWritten = FileFetcher.size(of: partial)
     emit(["event": "progress", "name": file.name, "bytes": finalWritten, "total": file.bytes,
           "all_bytes": done + finalWritten, "all_total": totalBytes])
 
+    let httpCode = Int(String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     if process.terminationStatus == 0 && finalWritten == file.bytes {
         return .downloaded(partial)
     }
+    if process.terminationStatus == 0 && finalWritten > file.bytes {
+        try? FileManager.default.removeItem(at: partial)
+        return .failed("curl downloaded more bytes than expected", retry: true)
+    }
     let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    return .failed(msg.isEmpty ? "curl exited \(process.terminationStatus)" : msg, retry: true)
+    if process.terminationStatus == 33 || httpCode == 416 {
+        try? FileManager.default.removeItem(at: partial)
+        return .failed(msg.isEmpty ? "server rejected range request (HTTP \(httpCode == 0 ? 416 : httpCode))" : msg,
+                       retry: true)
+    }
+    let isPermanent4xx = (400..<500).contains(httpCode) && httpCode != 429 && httpCode != 416
+    let fallbackMsg = "curl exited \(process.terminationStatus)\(httpCode > 0 ? " (HTTP \(httpCode))" : "")"
+    return .failed(msg.isEmpty ? fallbackMsg : msg, retry: !isPermanent4xx)
 }
 
 private final class OutcomeBox: @unchecked Sendable {   // written once, before the semaphore is signalled
@@ -218,7 +268,19 @@ private final class OutcomeBox: @unchecked Sendable {   // written once, before 
 
 private final class PollStop: @unchecked Sendable {
     private let lock = NSLock()
+    private let wake = DispatchSemaphore(value: 0)
     private var flag = false
     var stopped: Bool { lock.withLock { flag } }
-    func stop() { lock.withLock { flag = true } }
+    func stop() {
+        let shouldSignal = lock.withLock { () -> Bool in
+            if flag { return false }
+            flag = true
+            return true
+        }
+        if shouldSignal { wake.signal() }
+    }
+    func wait(timeout: TimeInterval) -> Bool {
+        _ = wake.wait(timeout: .now() + timeout)
+        return stopped
+    }
 }

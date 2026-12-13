@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import DigUpKit
 
-/// Intel NPU detection, LiteRT-LM model selection, worker config, and cost tracking.
+/// Intel NPU detection, OpenVINO model selection, worker config, bootstrap helpers, and cost tracking.
 @Suite final class IntelNPUTests {
     let folder: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -39,10 +39,15 @@ import Testing
         #expect(ModelFiles.IntelNPU.textFiles.count == 7)
         #expect(ModelFiles.IntelNPU.visionFiles.count == 3)
         #expect(ModelFiles.IntelNPU.audioFiles.count == 2)
+        // Combined SHA-256 across text, vision, and audio revisions (matches digup_npu_worker.py MODEL_REVISION).
+        #expect(ModelFiles.IntelNPU.revision == "346875cca1891b4e27514ffbbb6d987d3225c12c65ba8cde9544d95e045387a1")
+        #expect(IntelNPU.modelInfo.revision == ModelFiles.IntelNPU.revision)
         for file in ModelFiles.IntelNPU.all {
             #expect(file.sha256.count == 64)
             #expect(file.name.hasPrefix("intel-npu/"))
+            #expect(!file.remotePath.hasPrefix("intel-npu/"))
             #expect(file.url.absoluteString.hasPrefix("https://huggingface.co/arankays/embeddinggemma-2-"))
+            #expect(file.url.absoluteString.hasSuffix("/\(file.remotePath)"))
         }
 
         let modelsDir = folder.appendingPathComponent("models")
@@ -62,6 +67,36 @@ import Testing
             try Data("stub".utf8).write(to: modelsDir.appendingPathComponent(file.name))
         }
         #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: false, environment: [:])?.path == npuDir.path)
+    }
+
+    @Test func cachedCopyResolvesRemotePathAndIgnoresEmptyHFEnv() throws {
+        let hfHome = folder.appendingPathComponent("hf-home")
+        let customFile = ModelFiles.File(
+            name: "intel-npu/model_text_q32.onnx",
+            bytes: 12,
+            sha256: String(repeating: "0", count: 64),
+            repository: "arankays/embeddinggemma-2-text-int8-cw-onnx",
+            revision: "1e53edbfc9581825c13a0e057e098418dbab5196",
+            remotePath: "onnx/model_text_q32.onnx"
+        )
+        // Empty HF_HUB_CACHE must fall through to HF_HOME/hub instead of resolving cwd.
+        let env = ["HF_HUB_CACHE": "   ", "HF_HOME": hfHome.path]
+        let snap = ModelFiles.huggingFaceSnapshot(
+            repository: customFile.repository,
+            revision: customFile.revision,
+            environment: env
+        )
+        let cachedTarget = snap.appendingPathComponent(customFile.remotePath)
+        try FileManager.default.createDirectory(at: cachedTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x42, count: 12).write(to: cachedTarget)
+
+        let found = ModelFiles.cachedCopy(of: customFile, environment: env)
+        #expect(found != nil)
+        #expect(found.map { IntelNPU.samePath($0, cachedTarget) } == true)
+
+        // Default File.remotePath matches name for backwards-compatible init.
+        let legacyFile = ModelFiles.File(name: "example.gguf", bytes: 4, sha256: String(repeating: "a", count: 64))
+        #expect(legacyFile.remotePath == "example.gguf")
     }
 
     @Test func buildsIntelNPUWorkerConfig() throws {
@@ -86,8 +121,49 @@ import Testing
 
         let config = try WorkerConfig.intelNPU(workerDir, model: model, cacheDir: cache)
         #expect(config.executable.path == python.path)
-        #expect(config.arguments == ["-I", script.path, "--model", model.path, "--cache-dir", cache.path])
+        #expect(config.arguments == ["-I", "-u", script.path, "--model", model.path, "--cache-dir", cache.path])
         #expect(IntelNPU.workerDirectory(environment: ["DIGUP_NPU_WORKER_DIR": workerDir.path])?.path == workerDir.path)
+    }
+
+    @Test func pythonExecutablePrefersVenvOverBundledPythonAndSkipsDirectories() throws {
+        let workerDir = folder.appendingPathComponent("python-precedence")
+        #if os(Windows)
+        let venvPy = workerDir.appendingPathComponent(".venv/Scripts/python.exe")
+        let basePy = workerDir.appendingPathComponent("python/python.exe")
+        #else
+        let venvPy = workerDir.appendingPathComponent(".venv/bin/python")
+        let basePy = workerDir.appendingPathComponent("python/bin/python3")
+        #endif
+        try FileManager.default.createDirectory(at: venvPy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: basePy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: venvPy)
+        try Data("#!/bin/sh\n".utf8).write(to: basePy)
+        #if !os(Windows)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: venvPy.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: basePy.path)
+        #endif
+
+        // `.venv` must win over `python/`.
+        #expect(IntelNPU.pythonExecutable(in: workerDir, environment: [:])?.path == venvPy.path)
+
+        // A directory at DIGUP_NPU_PYTHON must not be accepted as an executable.
+        let dirAsPython = folder.appendingPathComponent("not-a-file")
+        try FileManager.default.createDirectory(at: dirAsPython, withIntermediateDirectories: true)
+        #expect(IntelNPU.pythonExecutable(in: workerDir, environment: ["DIGUP_NPU_PYTHON": dirAsPython.path])?.path == venvPy.path)
+    }
+
+    @Test func bundledWorkerScriptExcludesTarget() throws {
+        let targetDir = folder.appendingPathComponent("stale-target")
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        try Data("# stale\n".utf8).write(to: targetDir.appendingPathComponent("digup_npu_worker.py"))
+
+        let found = IntelNPU.bundledWorkerScript(
+            environment: ["DIGUP_NPU_WORKER_DIR": targetDir.path],
+            excluding: targetDir
+        )
+        if let found {
+            #expect(!IntelNPU.samePath(found.deletingLastPathComponent(), targetDir))
+        }
     }
 
     @Test func measuredCostsPersistsNPUDeviceAndRuntime() {
@@ -145,7 +221,7 @@ import Testing
         }
     }
 
-    @Test func benchmarkRoundTripsAndCacheInspectionCountsBlobs() throws {
+    @Test func benchmarkRoundTripsAndCacheInspectionCountsExactDeviceBlobsOnly() throws {
         var speed = MeasuredCosts.Speed(embedding: 1, ocr: 1, kinds: ["docChunk": 1.1], device: "npu")
         speed.benchmark = MeasuredCosts.Benchmark(
             measuredAt: 1_750_000_000,
@@ -165,15 +241,151 @@ import Testing
         let rev = String(ModelFiles.IntelNPU.revision.prefix(12))
         let q32Dir = cacheDir.appendingPathComponent("\(rev)-NPU-text_q32")
         let visDir = cacheDir.appendingPathComponent("\(rev)-NPU-vision_140")
+        let cpuFallbackDir = cacheDir.appendingPathComponent("\(rev)-CPU-audio_10s")
+        let staleRevDir = cacheDir.appendingPathComponent("000000000000-NPU-text_d256")
+        let subDirInsideStage = q32Dir.appendingPathComponent("nested-dir")
         try FileManager.default.createDirectory(at: q32Dir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: visDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cpuFallbackDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: staleRevDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subDirInsideStage, withIntermediateDirectories: true)
         try Data(repeating: 0xAA, count: 1024).write(to: q32Dir.appendingPathComponent("graph.blob"))
         try Data(repeating: 0xBB, count: 2048).write(to: visDir.appendingPathComponent("graph.blob"))
+        try Data(repeating: 0xCC, count: 4096).write(to: cpuFallbackDir.appendingPathComponent("graph.blob"))
+        try Data(repeating: 0xDD, count: 8192).write(to: staleRevDir.appendingPathComponent("graph.blob"))
 
-        let cached = IntelNPU.cachedStages(in: folder)
-        #expect(cached.stages == ["text_q32", "vision_140"])
-        #expect(cached.bytes == 3072)
+        // Default device ("NPU") excludes CPU fallback blobs, stale revisions, and subdirectory metadata.
+        let cachedNPU = IntelNPU.cachedStages(in: folder)
+        #expect(cachedNPU.stages == ["text_q32", "vision_140"])
+        #expect(cachedNPU.bytes == 3072)
+
+        // Querying device: "CPU" explicitly sees only CPU-cached stages.
+        let cachedCPU = IntelNPU.cachedStages(in: folder, device: "CPU")
+        #expect(cachedCPU.stages == ["audio_10s"])
+        #expect(cachedCPU.bytes == 4096)
     }
+
+    @Test func stripsAppImageLibraryAndPythonPaths() {
+        let env = [
+            "APPDIR": "/tmp/.mount_DigUp123/",
+            "LD_LIBRARY_PATH": "/tmp/.mount_DigUp123/usr/lib:/usr/local/lib:/tmp/.mount_DigUp123x/lib",
+            "PYTHONPATH": "/tmp/.mount_DigUp123/usr/lib/python3",
+            "PATH": "/tmp/.mount_DigUp123/usr/bin:/usr/bin",
+        ]
+        let cleaned = IntelNPU.stripAppImageEntries(from: env)
+        #expect(cleaned["LD_LIBRARY_PATH"] == "/usr/local/lib:/tmp/.mount_DigUp123x/lib")
+        #expect(cleaned["PYTHONPATH"] == nil)
+        #expect(cleaned["PATH"] == env["PATH"])
+
+        // Root or empty APPDIR must never strip entries.
+        let rootEnv = ["APPDIR": "/", "LD_LIBRARY_PATH": "/usr/lib:/opt/lib"]
+        #expect(IntelNPU.stripAppImageEntries(from: rootEnv)["LD_LIBRARY_PATH"] == "/usr/lib:/opt/lib")
+    }
+
+    @Test func linuxDetectionRequiresIntelVPUDriverAndRWDeviceAccess() throws {
+        let sysRoot = folder.appendingPathComponent("sys-accel")
+        let devRoot = folder.appendingPathComponent("dev-accel")
+        try FileManager.default.createDirectory(at: devRoot, withIntermediateDirectories: true)
+
+        // Non-intel_vpu Intel accel device must be ignored.
+        let accel0Dev = sysRoot.appendingPathComponent("accel0/device")
+        try FileManager.default.createDirectory(at: accel0Dev, withIntermediateDirectories: true)
+        try Data("0x8086\n".utf8).write(to: accel0Dev.appendingPathComponent("vendor"))
+        try Data("0x643e\n".utf8).write(to: accel0Dev.appendingPathComponent("device"))
+        try Data("DRIVER=habanalabs\n".utf8).write(to: accel0Dev.appendingPathComponent("uevent"))
+        try Data().write(to: devRoot.appendingPathComponent("accel0"))
+
+        #expect(IntelNPU.detectLinux(sysAccelRoot: sysRoot, devAccelRoot: devRoot, hasReadWriteAccess: { _ in true }) == nil)
+
+        // Valid intel_vpu device without R/W permissions is rejected by detectLinux and surfaced by linuxAccessError.
+        let accel1Dev = sysRoot.appendingPathComponent("accel1/device")
+        try FileManager.default.createDirectory(at: accel1Dev, withIntermediateDirectories: true)
+        try Data("0x8086\n".utf8).write(to: accel1Dev.appendingPathComponent("vendor"))
+        try Data("0x643e\n".utf8).write(to: accel1Dev.appendingPathComponent("device"))
+        try Data("PCI_ID=8086:643E\nDRIVER=intel_vpu\n".utf8).write(to: accel1Dev.appendingPathComponent("uevent"))
+        try Data().write(to: devRoot.appendingPathComponent("accel1"))
+
+        #expect(IntelNPU.detectLinux(sysAccelRoot: sysRoot, devAccelRoot: devRoot, hasReadWriteAccess: { _ in false }) == nil)
+        let hint = IntelNPU.linuxAccessError(sysAccelRoot: sysRoot, devAccelRoot: devRoot, hasReadWriteAccess: { _ in false })
+        #expect(hint?.contains("accel1") == true)
+        #expect(hint?.contains("render") == true)
+
+        // With R/W access, detectLinux returns the Lunar Lake device.
+        let detected = IntelNPU.detectLinux(sysAccelRoot: sysRoot, devAccelRoot: devRoot, hasReadWriteAccess: { _ in true })
+        #expect(detected?.generation == .lunarLake)
+        #expect(detected?.pciDeviceID == "0x643e")
+    }
+
+    @Test func parsesWindowsPnPPCIInstanceIDs() {
+        let lnl = IntelNPU.parseWindowsPCIInstanceID("PCI\\VEN_8086&DEV_643E&SUBSYS_00008086&REV_04\\3&11583659&0&58")
+        #expect(lnl?.generation == .lunarLake)
+        #expect(lnl?.pciDeviceID == "0x643e")
+
+        let mtl = IntelNPU.parseWindowsPCIInstanceID("VEN_8086&DEV_7D1D&SUBSYS_1234")
+        #expect(mtl?.generation == .meteorLake)
+
+        #expect(IntelNPU.parseWindowsPCIInstanceID("PCI\\VEN_8086&DEV_1234\\1") == nil)
+        #expect(IntelNPU.parseWindowsPCIInstanceID("PCI\\VEN_10DE&DEV_643E\\1") == nil)
+    }
+
+    @Test func findOnPathHandlesCaseInsensitiveQuotedWindowsPathAndSkipsDirectories() throws {
+        let binDir = folder.appendingPathComponent("quoted bin")
+        let fakeDirTool = folder.appendingPathComponent("dir-collision/mytool")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeDirTool, withIntermediateDirectories: true)
+        let realTool = binDir.appendingPathComponent("mytool")
+        try Data("#!/bin/sh\n".utf8).write(to: realTool)
+        #if !os(Windows)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realTool.path)
+        #endif
+
+        // Case-insensitive Path lookup with empty PATH, quoted folder, and colliding directory earlier on Path.
+        let winEnv = [
+            "PATH": "",
+            "Path": "\"\(folder.appendingPathComponent("dir-collision").path)\";\"\(binDir.path)\"",
+        ]
+        let found = IntelNPUBootstrap.findOnPath("mytool", environment: winEnv, isWindows: true)
+        #expect(found?.path == realTool.path)
+    }
+
+    #if !os(Windows)
+    @Test func samePathResolvesSymlinks() throws {
+        let realDir = folder.appendingPathComponent("real-npu")
+        let linkDir = folder.appendingPathComponent("link-npu")
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+        #expect(IntelNPU.samePath(realDir, linkDir))
+    }
+
+    @Test func probeEnforcesTimeoutAndCapturesStderrTail() throws {
+        let probeDir = folder.appendingPathComponent("probe-timeout")
+        let binDir = probeDir.appendingPathComponent(".venv/bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let script = probeDir.appendingPathComponent("digup_npu_worker.py")
+        try Data("# stub\n".utf8).write(to: script)
+
+        // Stub executable that writes stderr and hangs past timeout.
+        let hangPython = binDir.appendingPathComponent("python")
+        try Data("#!/bin/sh\necho 'driver initializing' >&2\nexec sleep 10\n".utf8).write(to: hangPython)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangPython.path)
+
+        let started = Date()
+        let timedOut = IntelNPU.probe(workerDir: probeDir, environment: [:], timeout: 0.4)
+        let elapsed = Date().timeIntervalSince(started)
+        #expect(timedOut.available == false)
+        #expect(timedOut.error?.contains("timed out") == true)
+        #expect(timedOut.error?.contains("driver initializing") == true)
+        #expect(elapsed < 5.0)
+
+        // Stub executable that fails with stderr diagnostic and non-JSON stdout.
+        try Data("#!/bin/sh\necho 'missing libze_loader.so' >&2\nexit 2\n".utf8).write(to: hangPython)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangPython.path)
+        let failed = IntelNPU.probe(workerDir: probeDir, environment: [:], timeout: 5.0)
+        #expect(failed.available == false)
+        #expect(failed.error?.contains("exit 2") == true)
+        #expect(failed.error?.contains("missing libze_loader.so") == true)
+    }
+    #endif
 
     @Test func indexStoreReportsFailedFilesWithDetails() throws {
         let store = try IndexStore(directory: folder)

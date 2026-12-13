@@ -76,7 +76,7 @@ public enum Estimator {
             case .image: estimate.seconds += costs.image
             case .screenshot: estimate.seconds += costs.screenshot
             case .pdf:
-                let total = pages(of: file.path)
+                let total = max(0, pages(of: file.path))
                 let all = min(total, options.maxPages)
                 let first = total > options.bigPDFPages ? min(options.pdfStep, all) : all
                 estimate.pdfPagesTotal += total
@@ -87,7 +87,7 @@ public enum Estimator {
                     estimate.laterSeconds += Double(all - first) * costs.pdfPage
                 }
             case .doc:
-                let all = max(1, min(options.maxChunks, Int(file.size / 2000)))
+                let all = max(1, min(options.maxChunks, Int(max(0, file.size) / 2000)))
                 let first = min(all, options.docStep)
                 estimate.docChunks += first
                 estimate.seconds += Double(first) * costs.docChunk
@@ -96,16 +96,18 @@ public enum Estimator {
                     estimate.laterSeconds += Double(all - first) * costs.docChunk
                 }
             case .audio:
-                let seconds = duration(of: file.path)
+                let raw = duration(of: file.path)
+                let seconds = raw.isFinite ? max(0, raw) : 0
                 estimate.audioSeconds += seconds
                 estimate.seconds += seconds * costs.audioSecond
             case .video:
-                let seconds = duration(of: file.path)
+                let raw = duration(of: file.path)
+                let seconds = raw.isFinite ? max(0, raw) : 0
                 estimate.videoSeconds += seconds
                 estimate.seconds += seconds * costs.videoSecond
             case .code:
                 // A notebook's file is mostly its outputs, which aren't read: a guess at its cells' share.
-                let characters = file.path.lowercased().hasSuffix(".ipynb") ? file.size / 8 : file.size
+                let characters = file.path.lowercased().hasSuffix(".ipynb") ? max(0, file.size) / 8 : max(0, file.size)
                 let stretches = Int(max(1, (characters + CodeIndexSize.charactersPerStretch - 1)
                     / CodeIndexSize.charactersPerStretch))
                 estimate.codeStretches += stretches
@@ -122,13 +124,32 @@ public enum Estimator {
     /// Subfolders are named under `folder` as given, though the walk reports real paths (/private/var for /var).
     public static func estimates(bySubfolder candidates: [Candidate], of folder: String, options: IndexOptions,
                                  costs: Costs = Costs()) -> [String: Estimate] {
-        let prefix = folder.hasSuffix("/") ? folder : folder + "/"
-        let real = FolderSelection.realPath(folder) + "/"
+        let normFolder = FolderSelection.normalizedPath(folder)
+        let prefix = normFolder.hasSuffix("/") ? normFolder : normFolder + "/"
+        let realPath = FolderSelection.normalizedPath(FolderSelection.realPath(normFolder))
+        let real = realPath.hasSuffix("/") ? realPath : realPath + "/"
         var groups: [String: [Candidate]] = [:]
         for file in candidates {
-            let rest = file.path.hasPrefix(prefix) ? file.path.dropFirst(prefix.count)
-                : file.path.hasPrefix(real) ? file.path.dropFirst(real.count) : nil
-            let key = rest.flatMap { rest in rest.firstIndex(of: "/").map { prefix + rest[..<$0] } } ?? folder
+            let path = FolderSelection.normalizedPath(file.path)
+            let rest: Substring?
+            #if os(Windows)
+            if let range = path.range(of: prefix, options: [.anchored, .caseInsensitive]) {
+                rest = path[range.upperBound...]
+            } else if let range = path.range(of: real, options: [.anchored, .caseInsensitive]) {
+                rest = path[range.upperBound...]
+            } else {
+                rest = nil
+            }
+            #else
+            if path.hasPrefix(prefix) {
+                rest = path.dropFirst(prefix.count)
+            } else if path.hasPrefix(real) {
+                rest = path.dropFirst(real.count)
+            } else {
+                rest = nil
+            }
+            #endif
+            let key = rest.flatMap { rest in rest.firstIndex(of: "/").map { prefix + rest[..<$0] } } ?? normFolder
             groups[key, default: []].append(file)
         }
         return groups.mapValues { estimate($0, options: options, costs: costs) }
