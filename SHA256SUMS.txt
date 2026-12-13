@@ -1,0 +1,1 @@
+2558c287f7ba5ea8e90d234fa96b0de6d8941dbb24dcb51965c95699289cf392  DigUp_0.7.0-beta.3_x64-setup.exe
