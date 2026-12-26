@@ -1,0 +1,145 @@
+/* Shared DigUp design tokens across Panel, Search Window, Settings, and Setup.
+   Warm paper light surfaces and espresso-charcoal dark surfaces with moss and amber
+   brand accents, tuned for WCAG AA contrast and Windows High Contrast (forced-colors). */
+
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces & borders */
+  --surface: #faf9f7;
+  --surface-subtle: #f3f1ed;
+  --card: #ffffff;
+  --card-subtle: #f3f1ed;
+  --line: rgba(29, 29, 31, 0.10);
+  --line-strong: rgba(29, 29, 31, 0.18);
+  --hover: rgba(29, 29, 31, 0.05);
+
+  /* Typography colors (AA >= 4.5:1 on --surface and --card) */
+  --ink: #1d1d1f;
+  --muted: #57575d;
+  --subtle: #66666d;
+
+  /* Brand controls: moss (primary brand) & amber/ember (semantic search glow) */
+  --moss: #31604d;
+  --moss-hover: #264d3d;
+  --moss-soft: rgba(49, 96, 77, 0.11);
+  --moss-text: #265240;
+  --leaf: #4f8058;
+  --leaf-text: #31603c;
+  --sprout: #a2c78e;
+
+  --amber: #f2a22a;
+  --ember: #c96e10;          /* 3.55:1 on light surface (WCAG AA non-text >= 3:1) */
+  --ember-soft: rgba(201, 110, 16, 0.12);
+  --ember-text: #9c5106;     /* 6.1:1 on light surface */
+
+  /* Selection & interactive accent */
+  --accent: #0066d6;         /* 5.56:1 with #ffffff */
+  --accent-soft: rgba(0, 102, 214, 0.14);
+  --accent-icon: #0066d6;
+  --focus-ring: #0066d6;
+
+  /* Semantic alerts */
+  --danger: #b83b14;         /* 5.8:1 on light surface */
+  --danger-soft: rgba(184, 59, 20, 0.09);
+  --danger-solid: #b83b14;
+  --danger-solid-hover: #9b300f;
+  --warn: #8f5106;
+
+  /* Compatibility aliases shared across windows */
+  --text: var(--ink);
+  --secondary: var(--muted);
+  --tertiary: var(--subtle);
+  --hover-bg: var(--hover);
+  --ok-bg: var(--moss-soft);
+  --ok-border: rgba(49, 96, 77, 0.25);
+  --warn-bg: var(--ember-soft);
+  --warn-border: rgba(201, 110, 16, 0.28);
+  --danger-bg: var(--danger-soft);
+  --danger-border: rgba(184, 59, 20, 0.30);
+  --selection-bg: rgba(49, 96, 77, 0.20);
+
+  /* Typography & radii */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Ubuntu, Cantarell,
+    "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Surfaces & borders */
+    --surface: #1e1e20;
+    --surface-subtle: #242427;
+    --card: #27272a;
+    --card-subtle: #232326;
+    --line: rgba(255, 255, 255, 0.11);
+    --line-strong: rgba(255, 255, 255, 0.19);
+    --hover: rgba(255, 255, 255, 0.065);
+
+    /* Typography colors */
+    --ink: #f2f2f7;
+    --muted: #aeaeb5;
+    --subtle: #96969e;
+
+    /* Brand controls */
+    --moss: #356652;
+    --moss-hover: #3f7860;
+    --moss-soft: rgba(147, 207, 158, 0.14);
+    --moss-text: #93cf9e;
+    --leaf-text: #a2c78e;
+
+    --amber: #f5c352;
+    --ember: #e8832a;          /* Distinct from --amber in dark mode; ~7.0:1 on #1e1e20 */
+    --ember-soft: rgba(232, 131, 42, 0.16);
+    --ember-text: #f5ad42;
+
+    /* Selection & interactive accent */
+    --accent: #0b6fe0;
+    --accent-soft: rgba(94, 176, 255, 0.24);
+    --accent-icon: #5eb0ff;
+    --focus-ring: #5eb0ff;     /* 7.2:1 on dark surface */
+
+    /* Semantic alerts */
+    --danger: #ff7a59;
+    --danger-soft: rgba(255, 122, 89, 0.14);
+    --danger-solid: #c4441c;
+    --danger-solid-hover: #a83714;   /* >= 5.9:1 with #ffffff */
+    --warn: #f5b841;
+
+    /* Compatibility aliases */
+    --ok-border: rgba(147, 207, 158, 0.28);
+    --warn-border: rgba(245, 173, 66, 0.30);
+    --danger-border: rgba(255, 122, 89, 0.32);
+    --selection-bg: rgba(147, 207, 158, 0.26);
+  }
+}
+
+/* Windows High Contrast / forced-colors baseline helpers */
+@media (forced-colors: active) {
+  :root {
+    --line: CanvasText;
+    --line-strong: CanvasText;
+    --focus-ring: Highlight;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+
+  button,
+  select,
+  input {
+    border-color: ButtonText;
+  }
+
+  [aria-selected="true"],
+  [aria-pressed="true"],
+  .selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

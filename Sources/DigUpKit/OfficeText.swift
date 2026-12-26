@@ -17,16 +17,34 @@ enum OfficeText {
         switch ext {
         case "xlsx": try workbook(zip, into: &out)
         case "pptx": try presentation(zip, into: &out)
-        case "ods": spreadsheet(try zip.required("content.xml"), into: &out)
-        default: slides(try zip.required("content.xml"), into: &out)   // odp
+        case "ods":
+            if try isEncryptedOpenDocument(zip) { throw ExtractError.locked }
+            spreadsheet(try zip.required("content.xml"), into: &out)
+        default:   // odp
+            if try isEncryptedOpenDocument(zip) { throw ExtractError.locked }
+            slides(try zip.required("content.xml"), into: &out)
         }
         return out.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Shared with the Word reader: encrypted docx, xlsx and pptx use the same OLE container.
     static func isCompoundFile(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         return (try? handle.read(upToCount: 8)).map(Array.init) == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+    }
+
+    /// True when an OpenDocument archive's `META-INF/manifest.xml` marks its content as encrypted
+    /// (`<manifest:encryption-data>`). Unlike OOXML (OLE2), encrypted ODF is a valid zip holding ciphertext.
+    static func isEncryptedOpenDocument(_ zip: ZipArchive) throws -> Bool {
+        guard let manifest = try zip.data("META-INF/manifest.xml") else { return false }
+        var scan = XMLScanner(manifest)
+        while let event = scan.next() {
+            if case .open(let name, _, _) = event, scan.localEquals(name, "encryption-data") {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: Office Open XML (xlsx, pptx)
@@ -43,7 +61,7 @@ enum OfficeText {
         var scan = XMLScanner(try zip.required(book))
         var sheets: [(name: String, part: String)] = []
         while let event = scan.next() {
-            if case .open(let name, let attributes, _) = event, local(name) == "sheet",
+            if case .open(let name, let attributes, _) = event, scan.localEquals(name, "sheet"),
                let id = scan.attribute(":id", in: attributes), let link = links[id], link.type.hasSuffix("/worksheet") {
                 sheets.append((scan.attribute("name", in: attributes) ?? "", link.target))
             }
@@ -51,7 +69,7 @@ enum OfficeText {
         for sheet in sheets where !out.full {
             guard let xml = try zip.data(sheet.part) else { continue }
             out.paragraph()
-            out.line(sheet.name)
+            if !sheet.name.isEmpty { out.line(sheet.name) }
             worksheet(xml, shared: shared, into: &out)
         }
     }
@@ -64,19 +82,21 @@ enum OfficeText {
         while let event = scan.next() {
             switch event {
             case .open(let name, _, let empty):
-                switch local(name) {
-                case "si": current = ""
-                case "t": inText = !empty
-                case "rPh": if !empty { phonetic += 1 }
-                default: break
+                if scan.localEquals(name, "si") {
+                    current = ""
+                    if empty { strings.append("") }
+                } else if scan.localEquals(name, "t") {
+                    inText = !empty
+                } else if scan.localEquals(name, "rPh") {
+                    if !empty { phonetic += 1 }
                 }
-                if empty, local(name) == "si" { strings.append("") }
             case .close(let name):
-                switch local(name) {
-                case "si": strings.append(current)
-                case "t": inText = false
-                case "rPh": phonetic = max(0, phonetic - 1)
-                default: break
+                if scan.localEquals(name, "si") {
+                    strings.append(current)
+                } else if scan.localEquals(name, "t") {
+                    inText = false
+                } else if scan.localEquals(name, "rPh") {
+                    phonetic = max(0, phonetic - 1)
                 }
             case .text(let range, let raw):
                 if inText, phonetic == 0 { current += scan.string(range, raw: raw) }
@@ -85,29 +105,38 @@ enum OfficeText {
         return strings
     }
 
+    /// Per-row byte cap so a single malformed million-cell row cannot blow memory before `</row>`.
+    private static let maxRowBytes = 1 << 20
+
     private static func worksheet(_ xml: [UInt8], shared: [String], into out: inout Output) {
         var scan = XMLScanner(xml)
         var row: [String] = []
+        var rowBytes = 0
         var type = "n", value = ""
         var inValue = false, inline = false, inText = false, phonetic = 0
-        while !out.full, let event = scan.next() {
+        while !out.full, out.text.utf8.count + rowBytes < OfficeText.maxCharacters, let event = scan.next() {
             switch event {
             case .open(let name, let attributes, let empty):
-                switch local(name) {
-                case "row": row = []
-                case "c":
+                if scan.localEquals(name, "row") {
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "c") {
                     (type, value) = (scan.attribute("t", in: attributes) ?? "n", "")
-                case "v": inValue = !empty
-                case "is": inline = !empty
-                case "t": inText = !empty
-                case "rPh": if !empty { phonetic += 1 }
-                default: break
+                } else if scan.localEquals(name, "v") {
+                    inValue = !empty
+                } else if scan.localEquals(name, "is") {
+                    inline = !empty
+                } else if scan.localEquals(name, "t") {
+                    inText = !empty
+                } else if scan.localEquals(name, "rPh") {
+                    if !empty { phonetic += 1 }
                 }
             case .close(let name):
-                switch local(name) {
-                case "row":
+                if scan.localEquals(name, "row") {
                     if !row.isEmpty { out.line(row.joined(separator: "\t")) }
-                case "c":
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "c") {
                     let shown: String
                     switch type {
                     case "s": shown = Int(value.trimmingCharacters(in: .whitespaces)).flatMap {
@@ -117,17 +146,28 @@ enum OfficeText {
                     default: shown = value      // numbers, dates (as day counts), strings computed by formulas
                     }
                     let cell = shown.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cell.isEmpty { row.append(cell) }
-                case "v": inValue = false
-                case "is": inline = false
-                case "t": inText = false
-                case "rPh": phonetic = max(0, phonetic - 1)
-                default: break
+                    if !cell.isEmpty, rowBytes < Self.maxRowBytes {
+                        row.append(cell)
+                        rowBytes += cell.utf8.count + 1
+                    }
+                    value = ""
+                } else if scan.localEquals(name, "v") {
+                    inValue = false
+                } else if scan.localEquals(name, "is") {
+                    inline = false
+                } else if scan.localEquals(name, "t") {
+                    inText = false
+                } else if scan.localEquals(name, "rPh") {
+                    phonetic = max(0, phonetic - 1)
                 }
             case .text(let range, let raw):
-                if inValue || (inline && inText && phonetic == 0) { value += scan.string(range, raw: raw) }
+                if (inValue || (inline && inText && phonetic == 0)),
+                   rowBytes + value.utf8.count < Self.maxRowBytes {
+                    value += scan.string(range, raw: raw)
+                }
             }
         }
+        if !row.isEmpty, !out.full { out.line(row.joined(separator: "\t")) }
     }
 
     /// Slides in the presentation's order (not their file names'), each followed by its notes.
@@ -137,7 +177,7 @@ enum OfficeText {
         var scan = XMLScanner(try zip.required(deck))
         var slides: [String] = []
         while let event = scan.next() {
-            if case .open(let name, let attributes, _) = event, local(name) == "sldId",
+            if case .open(let name, let attributes, _) = event, scan.localEquals(name, "sldId"),
                let id = scan.attribute(":id", in: attributes), let link = links[id], link.type.hasSuffix("/slide") {
                 slides.append(link.target)
             }
@@ -155,43 +195,46 @@ enum OfficeText {
     }
 
     /// The text of a slide or notes page: `<a:t>` runs, a line per paragraph. Fields (the slide number on a notes
-    /// page, a date) are left out.
+    /// page, a date) and duplicate `mc:Fallback` shapes are left out.
     private static func drawingText(_ xml: [UInt8], into out: inout Output) {
         var scan = XMLScanner(xml)
         var paragraph = ""
-        var inText = false, field = 0
-        while !out.full, let event = scan.next() {
+        var inText = false, skipped = 0
+        while !out.full, out.text.utf8.count + paragraph.utf8.count < OfficeText.maxCharacters, let event = scan.next() {
             switch event {
             case .open(let name, _, let empty):
-                switch local(name) {
-                case "t": inText = !empty
-                case "br": paragraph += "\n"
-                case "fld": if !empty { field += 1 }
-                default: break
+                if scan.localEquals(name, "t") {
+                    inText = !empty
+                } else if scan.localEquals(name, "br") {
+                    if skipped == 0 { paragraph += "\n" }
+                } else if scan.localEquals(name, "fld") || scan.localEquals(name, "Fallback") {
+                    if !empty { skipped += 1 }
                 }
             case .close(let name):
-                switch local(name) {
-                case "t": inText = false
-                case "fld": field = max(0, field - 1)
-                case "p":
+                if scan.localEquals(name, "t") {
+                    inText = false
+                } else if scan.localEquals(name, "fld") || scan.localEquals(name, "Fallback") {
+                    skipped = max(0, skipped - 1)
+                } else if scan.localEquals(name, "p") {
                     let line = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !line.isEmpty { out.line(line) }
                     paragraph = ""
-                default: break
                 }
             case .text(let range, let raw):
-                if inText, field == 0 { paragraph += scan.string(range, raw: raw) }
+                if inText, skipped == 0 { paragraph += scan.string(range, raw: raw) }
             }
         }
+        let trailing = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trailing.isEmpty, !out.full { out.line(trailing) }
     }
 
-    /// The package's main part (`xl/workbook.xml`, `ppt/presentation.xml`) as `_rels/.rels` names it.
-    private static func mainPart(_ zip: ZipArchive, default name: String) throws -> String {
+    /// The package's main part (`xl/workbook.xml`, `ppt/presentation.xml`, `word/document.xml`) as `_rels/.rels` names it.
+    static func mainPart(_ zip: ZipArchive, default name: String) throws -> String {
         try relationships(of: "", in: zip).values.first { $0.type.hasSuffix("/officeDocument") }?.target ?? name
     }
 
     /// A part's links to other parts, by id, from the `_rels` file beside it, with their targets as zip entry names.
-    private static func relationships(of part: String, in zip: ZipArchive) throws
+    static func relationships(of part: String, in zip: ZipArchive) throws
         -> [String: (type: String, target: String)] {
         let folder = part.split(separator: "/").dropLast().joined(separator: "/")
         let file = part.split(separator: "/").last.map(String.init) ?? ""
@@ -200,7 +243,7 @@ enum OfficeText {
         var scan = XMLScanner(xml)
         var links: [String: (type: String, target: String)] = [:]
         while let event = scan.next() {
-            guard case .open(let name, let attributes, _) = event, local(name) == "Relationship",
+            guard case .open(let name, let attributes, _) = event, scan.localEquals(name, "Relationship"),
                   scan.attribute("TargetMode", in: attributes) != "External",
                   let id = scan.attribute("Id", in: attributes), let target = scan.attribute("Target", in: attributes)
             else { continue }
@@ -210,10 +253,13 @@ enum OfficeText {
     }
 
     /// A relationship's target as a zip entry name: absolute ones start at the package's root, others at the part's
-    /// folder ("../notesSlides/notesSlide1.xml" from ppt/slides).
+    /// folder ("../notesSlides/notesSlide1.xml" from ppt/slides), percent-decoded with `\` normalized to `/`.
     static func resolve(_ target: String, from folder: String) -> String {
-        var path: [Substring] = target.hasPrefix("/") ? [] : folder.split(separator: "/")
-        for piece in target.split(separator: "/") {
+        let decoded = target.removingPercentEncoding ?? target
+        let normalized = decoded.replacingOccurrences(of: "\\", with: "/")
+        let normFolder = folder.replacingOccurrences(of: "\\", with: "/")
+        var path: [Substring] = normalized.hasPrefix("/") ? [] : normFolder.split(separator: "/")
+        for piece in normalized.split(separator: "/") {
             switch piece {
             case ".": continue
             case "..": _ = path.popLast()
@@ -225,79 +271,149 @@ enum OfficeText {
 
     // MARK: OpenDocument (ods, odp)
 
-    /// Each sheet's name, then its rows, cells separated by tabs. Comments' authors and dates are left out.
+    /// Each sheet's name, then its rows, cells separated by tabs. Comments' authors, dates, and tracked deletions are left out.
     private static func spreadsheet(_ xml: [UInt8], into out: inout Output) {
         var scan = XMLScanner(xml)
-        var row: [String] = [], cell = "", paragraph = ""
-        var inCell = false, boolean = false, inParagraph = 0, skipped = 0
-        while !out.full, let event = scan.next() {
+        var row: [String] = [], cell = ""
+        var rowBytes = 0
+        var stack: [String] = []
+        var bufferedBytes = 0
+        var inCell = false, boolean = false, skipped = 0
+        while !out.full, out.text.utf8.count + rowBytes + bufferedBytes < OfficeText.maxCharacters,
+              let event = scan.next() {
             switch event {
             case .open(let name, let attributes, let empty):
-                switch local(name) {
-                case "table":
+                if scan.localEquals(name, "table") {
                     out.paragraph()
-                    out.line(scan.attribute("table:name", in: attributes) ?? "")
-                case "table-row": row = []
-                case "table-cell", "covered-table-cell":
+                    let tableName = scan.attribute(":name", in: attributes) ?? scan.attribute("name", in: attributes) ?? ""
+                    if !tableName.isEmpty { out.line(tableName) }
+                } else if scan.localEquals(name, "table-row") {
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "table-cell") || scan.localEquals(name, "covered-table-cell") {
                     // TRUE/FALSE say nothing to search for, as in xlsx.
-                    boolean = scan.attribute("office:value-type", in: attributes) == "boolean"
+                    let valueType = scan.attribute(":value-type", in: attributes)
+                        ?? scan.attribute("value-type", in: attributes)
+                    boolean = valueType == "boolean"
                     (inCell, cell) = (!empty, "")
-                case "p", "h": if !empty { (inParagraph, paragraph) = (inParagraph + 1, "") }
-                case "s", "tab", "line-break": if inParagraph > 0 { paragraph += " " }
-                case "creator", "date": if !empty { skipped += 1 }
-                default: break
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if !empty { stack.append("") }
+                } else if scan.localEquals(name, "s") || scan.localEquals(name, "tab")
+                            || scan.localEquals(name, "line-break") {
+                    if !stack.isEmpty, skipped == 0, rowBytes + bufferedBytes < Self.maxRowBytes {
+                        stack[stack.count - 1] += " "
+                        bufferedBytes += 1
+                    }
+                } else if scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    if !empty { skipped += 1 }
                 }
             case .close(let name):
-                switch local(name) {
-                case "table-row": if !row.isEmpty { out.line(row.joined(separator: "\t")) }
-                case "table-cell", "covered-table-cell":
+                if scan.localEquals(name, "table-row") {
+                    if !row.isEmpty { out.line(row.joined(separator: "\t")) }
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "table-cell") || scan.localEquals(name, "covered-table-cell") {
                     let text = cell.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty, !boolean { row.append(text) }
+                    if !text.isEmpty, !boolean, rowBytes < Self.maxRowBytes {
+                        row.append(text)
+                        rowBytes += text.utf8.count + 1
+                    }
+                    cell = ""
                     inCell = false
-                case "p", "h":
-                    inParagraph = max(0, inParagraph - 1)
-                    let text = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
-                    paragraph = ""
-                    if text.isEmpty { break }
-                    if inCell { cell += (cell.isEmpty ? "" : " ") + text } else { out.line(text) }
-                case "creator", "date": skipped = max(0, skipped - 1)
-                default: break
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if let finished = stack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
+                        let text = finished.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            if inCell {
+                                if cell.utf8.count < Self.maxRowBytes {
+                                    cell += (cell.isEmpty ? "" : " ") + text
+                                }
+                            } else {
+                                out.line(text)
+                            }
+                        }
+                    }
+                } else if scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    skipped = max(0, skipped - 1)
                 }
             case .text(let range, let raw):
-                if inParagraph > 0, skipped == 0 { paragraph += scan.string(range, raw: raw) }
+                if !stack.isEmpty, skipped == 0, rowBytes + bufferedBytes < Self.maxRowBytes {
+                    let chunk = scan.string(range, raw: raw)
+                    stack[stack.count - 1] += chunk
+                    bufferedBytes += chunk.utf8.count
+                }
             }
         }
+        while let remaining = stack.popLast() {
+            let text = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, !out.full {
+                if inCell { cell += (cell.isEmpty ? "" : " ") + text } else { out.line(text) }
+            }
+        }
+        if !cell.isEmpty, !boolean, rowBytes < Self.maxRowBytes {
+            row.append(cell.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if !row.isEmpty, !out.full { out.line(row.joined(separator: "\t")) }
     }
 
-    /// Each page's text, a line per paragraph, its notes at the end of it. Page numbers and dates are left out.
+    /// Each page's text, a line per paragraph, its notes at the end of it. Page numbers, dates, and deletions are left out.
     private static func slides(_ xml: [UInt8], into out: inout Output) {
         var scan = XMLScanner(xml)
-        var paragraph = ""
-        var inParagraph = 0, skipped = 0
-        while !out.full, let event = scan.next() {
+        var stack: [String] = []
+        var bufferedBytes = 0
+        var skipped = 0
+        while !out.full, out.text.utf8.count + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
             switch event {
             case .open(let name, _, let empty):
-                switch local(name) {
-                case "page": out.paragraph()
-                case "p", "h": if !empty { (inParagraph, paragraph) = (inParagraph + 1, "") }
-                case "s", "tab": if inParagraph > 0 { paragraph += " " }
-                case "line-break": if inParagraph > 0 { paragraph += "\n" }
-                case "page-number", "date-time", "creator", "date": if !empty { skipped += 1 }
-                default: break
+                if scan.localEquals(name, "page") {
+                    out.paragraph()
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if !empty { stack.append("") }
+                } else if scan.localEquals(name, "s") || scan.localEquals(name, "tab") {
+                    if !stack.isEmpty, skipped == 0 {
+                        stack[stack.count - 1] += " "
+                        bufferedBytes += 1
+                    }
+                } else if scan.localEquals(name, "line-break") {
+                    if !stack.isEmpty, skipped == 0 {
+                        stack[stack.count - 1] += "\n"
+                        bufferedBytes += 1
+                    }
+                } else if scan.localEquals(name, "page-number") || scan.localEquals(name, "date-time")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    if !empty { skipped += 1 }
                 }
             case .close(let name):
-                switch local(name) {
-                case "p", "h":
-                    inParagraph = max(0, inParagraph - 1)
-                    let text = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty { out.line(text) }
-                    paragraph = ""
-                case "page-number", "date-time", "creator", "date": skipped = max(0, skipped - 1)
-                default: break
+                if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if let finished = stack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
+                        let text = finished.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty { out.line(text) }
+                    }
+                } else if scan.localEquals(name, "page-number") || scan.localEquals(name, "date-time")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    skipped = max(0, skipped - 1)
                 }
             case .text(let range, let raw):
-                if inParagraph > 0, skipped == 0 { paragraph += scan.string(range, raw: raw) }
+                if !stack.isEmpty, skipped == 0 {
+                    let chunk = scan.string(range, raw: raw)
+                    stack[stack.count - 1] += chunk
+                    bufferedBytes += chunk.utf8.count
+                }
             }
+        }
+        while let remaining = stack.popLast() {
+            let text = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, !out.full { out.line(text) }
         }
     }
 
@@ -338,13 +454,13 @@ extension ZipArchive {
     }
 }
 
-/// A small XML reader for the parts of Office files, which programs write: tags with their attributes, and text with
-/// entities decoded. No DTDs; namespace prefixes stay in the names ("a:t").
+/// A small XML reader for the parts of Office and EPUB files: tags with their attributes, and text with entities
+/// decoded. Tag names are returned as byte ranges for zero-allocation scanning via `localEquals`.
 struct XMLScanner {
     enum Event {
-        /// A start tag, its attributes as a range to read with `attribute`, and whether it closes itself (`<a/>`).
-        case open(String, Range<Int>, empty: Bool)
-        case close(String)
+        /// A start tag (name byte range, attribute byte range) and whether it closes itself (`<a/>`).
+        case open(Range<Int>, Range<Int>, empty: Bool)
+        case close(Range<Int>)
         /// Text between tags, read with `string`; `raw` for CDATA, whose `&` is a plain `&`.
         case text(Range<Int>, raw: Bool)
     }
@@ -377,13 +493,22 @@ struct XMLScanner {
                     continue
                 }
             }
-            // The tag's end: the first `>` outside quotes.
-            var end = start + 1, quote: UInt8 = 0
+            // The tag's end: the first `>` outside quotes (and outside `[...]` internal DTD subsets in `<!DOCTYPE`).
+            let isDeclaration = start + 1 < bytes.count && bytes[start + 1] == UInt8(ascii: "!")
+            var end = start + 1, quote: UInt8 = 0, bracketDepth = 0
             while end < bytes.count {
                 let byte = bytes[end]
-                if quote != 0 { if byte == quote { quote = 0 } }
-                else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") { quote = byte }
-                else if byte == UInt8(ascii: ">") { break }
+                if quote != 0 {
+                    if byte == quote { quote = 0 }
+                } else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") {
+                    quote = byte
+                } else if isDeclaration, byte == UInt8(ascii: "[") {
+                    bracketDepth += 1
+                } else if isDeclaration, byte == UInt8(ascii: "]") {
+                    bracketDepth = max(0, bracketDepth - 1)
+                } else if byte == UInt8(ascii: ">"), bracketDepth == 0 {
+                    break
+                }
                 end += 1
             }
             position = min(bytes.count, end + 1)
@@ -394,12 +519,33 @@ struct XMLScanner {
             var nameEnd = start + (closing ? 2 : 1)
             let nameStart = nameEnd
             while nameEnd < end, !isSpace(bytes[nameEnd]), bytes[nameEnd] != UInt8(ascii: "/") { nameEnd += 1 }
-            let name = String(decoding: bytes[nameStart..<nameEnd], as: UTF8.self)
-            if closing { return .close(name) }
+            let nameRange = nameStart..<nameEnd
+            if closing { return .close(nameRange) }
             let empty = bytes[end - 1] == UInt8(ascii: "/")
-            return .open(name, nameEnd..<(empty ? end - 1 : end), empty: empty)
+            return .open(nameRange, nameEnd..<(empty ? end - 1 : end), empty: empty)
         }
         return nil
+    }
+
+    /// The local part of a tag name range (everything after the last `:`).
+    func localRange(of name: Range<Int>) -> Range<Int> {
+        var i = name.upperBound
+        while i > name.lowerBound {
+            i -= 1
+            if bytes[i] == UInt8(ascii: ":") { return (i + 1)..<name.upperBound }
+        }
+        return name
+    }
+
+    /// Zero-allocation comparison of a tag's local name against a compile-time ASCII literal.
+    func localEquals(_ name: Range<Int>, _ expected: StaticString) -> Bool {
+        let local = localRange(of: name)
+        let count = expected.utf8CodeUnitCount
+        guard local.count == count else { return false }
+        return expected.withUTF8Buffer { target in
+            for k in 0..<count where bytes[local.lowerBound + k] != target[k] { return false }
+            return true
+        }
     }
 
     /// The value of attribute `name` among a tag's `attributes`. A name starting with ":" matches any prefix
@@ -429,12 +575,13 @@ struct XMLScanner {
         return nil
     }
 
-    /// Text or an attribute's value, with `&amp;`, `&#233;` and the like decoded.
+    /// Text or an attribute's value, with `&amp;`, `&#233;` and the like decoded (rejecting illegal `&#0;`).
     func string(_ range: Range<Int>, raw: Bool) -> String {
         let slice = bytes[range]
         let text = String(decoding: slice, as: UTF8.self)
         guard !raw, slice.contains(UInt8(ascii: "&")) else { return text }
         var out = ""
+        out.reserveCapacity(text.utf8.count)
         var rest = text[...]
         while let amp = rest.firstIndex(of: "&") {
             out += rest[..<amp]
@@ -452,9 +599,13 @@ struct XMLScanner {
             case "apos": "'"
             default:
                 if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
-                    UInt32(entity.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+                    UInt32(entity.dropFirst(2), radix: 16)
+                        .flatMap { $0 == 0 ? nil : Unicode.Scalar($0) }
+                        .map { String(Character($0)) }
                 } else if entity.hasPrefix("#") {
-                    UInt32(entity.dropFirst()).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+                    UInt32(entity.dropFirst())
+                        .flatMap { $0 == 0 ? nil : Unicode.Scalar($0) }
+                        .map { String(Character($0)) }
                 } else {
                     nil
                 }

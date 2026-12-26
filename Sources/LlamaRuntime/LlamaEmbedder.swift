@@ -51,10 +51,11 @@ public final class LlamaEmbedder: Embedder {
     private var tokens = 0            // in `batch`
     private var position: llama_pos = 0
     private var closed = false
+    private var consecutiveEncoderFailures = 0
 
     /// `textOnly`: just the text model (queries). `log`: where llama.cpp's warnings and errors go (stderr when nil).
     public init(models: LlamaModels, textOnly: Bool, log: URL? = nil) throws {
-        let started = Date()
+        let started = ProcessInfo.processInfo.systemUptime
         // One input must fit one micro-batch: 2048 tokens (the reference's cut), which also holds a 1120-token image or
         // a 750-token 30 s clip. Queries are short, so the query encoder reserves less and cuts at 512.
         let maxTokens = textOnly ? 512 : 2048
@@ -62,6 +63,10 @@ public final class LlamaEmbedder: Embedder {
         let known = Self.modelInfo
         self.info = WorkerInfo(model: known.model, revision: known.revision, runtime: known.runtime, dtype: known.dtype,
                                dim: known.dim, textOnly: textOnly, loadSeconds: nil)
+
+        guard textOnly || models.media != nil else {
+            throw WorkerError.notFound("\(LlamaModels.mediaFile) (images and audio) isn't downloaded yet")
+        }
 
         LlamaLog.shared.send(to: log)
         LlamaLog.shared.retain()
@@ -72,10 +77,6 @@ public final class LlamaEmbedder: Embedder {
                 closed = true
                 LlamaLog.shared.release()
             }
-        }
-
-        guard textOnly || models.media != nil else {
-            throw WorkerError.notFound("\(LlamaModels.mediaFile) (images and audio) isn't downloaded yet")
         }
 
         let initialCPU = Self.cpuOnly
@@ -90,7 +91,10 @@ public final class LlamaEmbedder: Embedder {
             do {
                 try loadRuntime(models: models, textOnly: textOnly, useCPU: useCPU)
                 // The first calls build the Metal/Vulkan pipelines: pay that now (the panel is opening).
-                for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
+                // CPU has no GPU shaders to compile, so skip redundant warmup runs.
+                if !useCPU {
+                    for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
+                }
                 ranOnCPU = useCPU
                 lastError = nil
                 break
@@ -110,7 +114,8 @@ public final class LlamaEmbedder: Embedder {
         }
 
         keepLog = true
-        let seconds = (Date().timeIntervalSince(started) * 100).rounded() / 100
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+        let seconds = (elapsed * 100).rounded() / 100
         info = WorkerInfo(model: info.model, revision: info.revision, runtime: info.runtime, dtype: info.dtype,
                           dim: info.dim, textOnly: textOnly, loadSeconds: seconds)
         LlamaLog.shared.line("ready in \(seconds) s (\(textOnly ? "text-only" : "full"), "
@@ -144,7 +149,7 @@ public final class LlamaEmbedder: Embedder {
             var mediaParams = mtmd_context_params_default()
             mediaParams.use_gpu = !useCPU
             mediaParams.print_timings = false
-            mediaParams.warmup = true
+            mediaParams.warmup = !useCPU
             mediaParams.image_min_tokens = 1      // never rescale: images arrive at their final size (ImageSizing)
             mediaParams.image_max_tokens = 1120
             #if !os(macOS)
@@ -337,23 +342,63 @@ public final class LlamaEmbedder: Embedder {
         return results
     }
 
-    private func embedSingleMedia(_ path: String, image: Bool, budget: Int) throws -> [Float] {
-        let prepared = try prepareMedia(path, image: image, budget: budget)
-        guard prepared.totalTokens > 0, prepared.totalTokens <= maxTokens else {
-            throw LlamaError("media token count out of range (\(prepared.totalTokens)): \(path)")
+    private func recordEncoderFailure(path: String) throws -> Never {
+        consecutiveEncoderFailures += 1
+        if consecutiveEncoderFailures >= 3 {
+            throw WorkerError.failed("the media encoder failed \(consecutiveEncoderFailures) times in a row (last: \(path))")
         }
+        throw LlamaError("the encoder failed on \(path)")
+    }
+
+    private func embedSingleMedia(_ path: String, image: Bool, budget: Int) throws -> [Float] {
+        guard let media else { throw WorkerError.failed("this embedder was started text-only") }
+        let bitmap = try load(path, image: image, budget: budget)
+        defer { mtmd_bitmap_free(bitmap) }
+        guard let chunks = mtmd_input_chunks_init() else {
+            throw WorkerError.failed("can't allocate mtmd input chunks")
+        }
+        defer { mtmd_input_chunks_free(chunks) }
+        var bitmaps: [OpaquePointer?] = [bitmap]
+        let status = String(cString: mtmd_default_marker()).withCString { marker in
+            var text = mtmd_input_text(text: marker, text_len: strlen(marker), add_special: true, parse_special: true)
+            return mtmd_tokenize(media, chunks, &text, &bitmaps, 1)
+        }
+        guard status == 0 else { throw LlamaError("can't tokenize \(path) (\(status))") }
+
+        let chunkCount = mtmd_input_chunks_size(chunks)
+        var totalTokens = 0
+        for index in 0..<chunkCount {
+            let chunk = mtmd_input_chunks_get(chunks, index)
+            if mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT {
+                var count = 0
+                if mtmd_input_chunk_get_tokens_text(chunk, &count) != nil, count > 0 {
+                    totalTokens += count
+                }
+            } else {
+                totalTokens += mtmd_input_chunk_get_n_tokens(chunk)
+            }
+        }
+        guard totalTokens > 0, totalTokens <= maxTokens else {
+            throw LlamaError("media token count out of range (\(totalTokens)): \(path)")
+        }
+
         reset()
         defer { reset() }
         begin()
-        for piece in prepared.pieces {
-            switch piece {
-            case .tokens(let tokenList):
-                for token in tokenList { try add(token: token) }
-            case .embeddings(var rows, let count):
-                try rows.withUnsafeMutableBufferPointer { buffer in
-                    guard let base = buffer.baseAddress else { return }
-                    try add(rows: base, count: count)
+        for index in 0..<chunkCount {
+            let chunk = mtmd_input_chunks_get(chunks, index)
+            if mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT {
+                var count = 0
+                guard let tokens = mtmd_input_chunk_get_tokens_text(chunk, &count), count > 0 else { continue }
+                for i in 0..<count { try add(token: tokens[i]) }
+            } else {
+                guard mtmd_encode_chunk(media, chunk) == 0, let rows = mtmd_get_output_embd(media) else {
+                    try recordEncoderFailure(path: path)
                 }
+                consecutiveEncoderFailures = 0
+                let count = mtmd_input_chunk_get_n_tokens(chunk)
+                guard count > 0 else { continue }
+                try add(rows: rows, count: count)
             }
         }
         return try run()[0]
@@ -385,8 +430,9 @@ public final class LlamaEmbedder: Embedder {
                 totalTokens += count
             } else {
                 guard mtmd_encode_chunk(media, chunk) == 0, let rows = mtmd_get_output_embd(media) else {
-                    throw LlamaError("the encoder failed on \(path)")
+                    try recordEncoderFailure(path: path)
                 }
+                consecutiveEncoderFailures = 0
                 let count = mtmd_input_chunk_get_n_tokens(chunk)
                 guard count > 0 else { continue }
                 let copied = Array(UnsafeBufferPointer(start: rows, count: count * rowSize))
@@ -404,6 +450,7 @@ public final class LlamaEmbedder: Embedder {
         // mtmd opens a path with fopen, which on Windows reads it in the ANSI code page (a temp folder under a Bengali
         // user name wouldn't open), so the bytes go in instead: its file variant reads them into a buffer the same way.
         let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard !bytes.isEmpty else { throw LlamaError("empty file: \(path)") }
         let wrapper = bytes.withUnsafeBytes { buffer in
             mtmd_helper_bitmap_init_from_buf(media, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, false,
                                              mtmd_helper_init_opt_default())
@@ -437,7 +484,12 @@ public final class LlamaEmbedder: Embedder {
             return resized
         }
         let samples = mtmd_bitmap_get_n_bytes(bitmap) / MemoryLayout<Float>.size
-        let limit = 30 * Int(mtmd_get_audio_sample_rate(media))
+        let sampleRate = Int(mtmd_get_audio_sample_rate(media))
+        guard sampleRate > 0 else {
+            mtmd_bitmap_free(bitmap)
+            throw WorkerError.failed("invalid audio sample rate (\(sampleRate))")
+        }
+        let limit = 30 * sampleRate
         guard samples > limit else { return bitmap }
         defer { mtmd_bitmap_free(bitmap) }
         let prefix = mtmd_bitmap_get_data(bitmap).withMemoryRebound(to: Float.self, capacity: limit) {
@@ -452,20 +504,25 @@ public final class LlamaEmbedder: Embedder {
     /// `<bos> text <eos>`, cut to `maxTokens` the way transformers cuts (keeping both special tokens).
     private func tokenize(_ text: String) throws -> [llama_token] {
         guard let vocab else { throw WorkerError.failed("embedder is closed") }
-        let utf8 = Array(text.utf8CString)
-        let byteCount = utf8.count - 1
+        let byteCount = text.utf8.count
         guard byteCount <= Int(Int32.max) else {
             throw WorkerError.failed("input text too long to tokenize (\(byteCount) bytes)")
         }
-        var tokens = [llama_token](repeating: 0, count: min(utf8.count + 8, maxTokens + 8))
-        var count = llama_tokenize(vocab, utf8, Int32(byteCount), &tokens, Int32(tokens.count), true, true)
+        var tokens = [llama_token](repeating: 0, count: min(byteCount + 9, maxTokens + 8))
+        // `parse_special: false` prevents literal `<bos>`, `<eos>`, `<|image|>`, or `<|audio|>` in documents/code
+        // from injecting control/media tokens (`add_special: true` already frames `<bos> ... <eos>`).
+        var count = text.withCString { cstr in
+            llama_tokenize(vocab, cstr, Int32(byteCount), &tokens, Int32(tokens.count), true, false)
+        }
         if count == Int32.min {
             throw WorkerError.failed("input text exceeds llama_tokenize token limit")
         }
         if count < 0 {
             let needed = -Int(count)
             tokens = [llama_token](repeating: 0, count: needed)
-            count = llama_tokenize(vocab, utf8, Int32(byteCount), &tokens, Int32(tokens.count), true, true)
+            count = text.withCString { cstr in
+                llama_tokenize(vocab, cstr, Int32(byteCount), &tokens, Int32(tokens.count), true, false)
+            }
             if count == Int32.min || count < 0 {
                 throw WorkerError.failed("llama_tokenize failed (\(count))")
             }
@@ -528,12 +585,15 @@ public final class LlamaEmbedder: Embedder {
         defer { reset() }
         let status = llama_process(context, LLAMA_PROCESS_TYPE_ENCODE, batch)
         guard status == 0 else { throw WorkerError.failed("llama_process failed (\(status))") }
-        return try (0..<sequences).map { sequence in
+        let dim = embeddingSize
+        var output: [[Float]] = []
+        output.reserveCapacity(Int(sequences))
+        for sequence in 0..<sequences {
             guard let pooled = llama_get_embeddings_seq(context, sequence) else {
                 throw WorkerError.failed("no pooled embedding for input \(sequence)")
             }
             var sum = 0.0
-            for i in 0..<embeddingSize {
+            for i in 0..<dim {
                 let value = Double(pooled[i])
                 guard value.isFinite else {
                     throw WorkerError.failed("non-finite embedding from llama.cpp for input \(sequence)")
@@ -547,14 +607,25 @@ public final class LlamaEmbedder: Embedder {
             guard scale.isFinite else {
                 throw WorkerError.failed("non-finite normalization scale for input \(sequence)")
             }
-            return try (0..<embeddingSize).map { i in
-                let normalized = pooled[i] * scale
-                guard normalized.isFinite else {
-                    throw WorkerError.failed("non-finite normalized embedding for input \(sequence)")
+            var nonFinite = false
+            let vector = [Float](unsafeUninitializedCapacity: dim) { buffer, initializedCount in
+                for i in 0..<dim {
+                    let normalized = pooled[i] * scale
+                    if !normalized.isFinite {
+                        nonFinite = true
+                        initializedCount = i
+                        return
+                    }
+                    buffer[i] = normalized
                 }
-                return normalized
+                initializedCount = dim
             }
+            if nonFinite {
+                throw WorkerError.failed("non-finite normalized embedding for input \(sequence)")
+            }
+            output.append(vector)
         }
+        return output
     }
 
     private static var forcedDevice: String? {
@@ -666,7 +737,7 @@ public final class LlamaEmbedder: Embedder {
         return folders
     }
 
-    private static func probeCPUBackendScore(_ path: String) -> Int32 {
+    private static func probeCPUBackendScore(_ path: String) -> Int32? {
         typealias ScoreFn = @convention(c) () -> Int32
         #if os(Windows)
         var native = path.replacingOccurrences(of: "/", with: "\\")
@@ -674,18 +745,22 @@ public final class LlamaEmbedder: Embedder {
            native[native.index(native.startIndex, offsetBy: 2)] == ":" {
             native.removeFirst()
         }
-        guard let handle = native.withCString(encodedAs: UTF16.self, { LoadLibraryW($0) }) else { return 0 }
+        guard let handle = native.withCString(encodedAs: UTF16.self, { LoadLibraryW($0) }) else { return nil }
         defer { _ = FreeLibrary(handle) }
         guard let sym = GetProcAddress(handle, "ggml_backend_score") else { return 0 }
         return unsafeBitCast(sym, to: ScoreFn.self)()
         #elseif canImport(Glibc) || canImport(Musl)
-        guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else { return 0 }
+        guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else { return nil }
         defer { _ = dlclose(handle) }
         guard let sym = dlsym(handle, "ggml_backend_score") else { return 0 }
         return unsafeBitCast(sym, to: ScoreFn.self)()
         #else
-        return 0
+        return nil
         #endif
+    }
+
+    private static func isBaselineCPUVariant(_ loweredName: String) -> Bool {
+        loweredName.contains("-x64") || loweredName.contains("-sse42") || loweredName.contains("-arm")
     }
 
     /// Loads only the best CPU variant module (`[lib]ggml-cpu-*.[so|dll]`) without touching Vulkan/CUDA DLLs.
@@ -704,16 +779,24 @@ public final class LlamaEmbedder: Embedder {
             guard let entries = try? fm.contentsOfDirectory(atPath: folder) else { continue }
             var bestScore: Int32 = 0
             var bestPath: String?
+            var bestFallbackPath: String?
+            var fallbackIsBaseline = false
             for entry in entries.sorted() {
                 let lowered = entry.lowercased()
                 guard lowered.hasPrefix(prefix), lowered.hasSuffix(ext) else { continue }
                 let fullPath = URL(fileURLWithPath: folder).appendingPathComponent(entry).path
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), !isDir.boolValue else { continue }
-                let score = probeCPUBackendScore(fullPath)
+                guard let score = probeCPUBackendScore(fullPath) else { continue }
                 if score > bestScore {
                     bestScore = score
                     bestPath = fullPath
+                } else if score == 0 {
+                    let baseline = isBaselineCPUVariant(lowered)
+                    if bestFallbackPath == nil || (baseline && !fallbackIsBaseline) {
+                        bestFallbackPath = fullPath
+                        fallbackIsBaseline = baseline
+                    }
                 }
             }
             if let bestPath {
@@ -723,6 +806,10 @@ public final class LlamaEmbedder: Embedder {
             let basePath = URL(fileURLWithPath: folder).appendingPathComponent(baseName).path
             if fm.fileExists(atPath: basePath) {
                 _ = ggml_backend_load(basePath)
+                if ggml_backend_dev_count() > 0 { return }
+            }
+            if let bestFallbackPath {
+                _ = ggml_backend_load(bestFallbackPath)
                 if ggml_backend_dev_count() > 0 { return }
             }
         }
@@ -793,13 +880,22 @@ final class LlamaLog: @unchecked Sendable {
 
     private let lock = NSLock()
     private var file: FileHandle?             // nil: stderr
+    private var currentPath: String?
     private var activeUsers = 0
     private var level = GGML_LOG_LEVEL_INFO   // CONT continues the previous message, at its level
 
     func send(to url: URL?) {
         lock.withLock {
+            // Never close or hijack an active log handle while another embedder is still using it.
+            if activeUsers > 0 {
+                if file != nil || url == nil { return }
+            }
+            if let url, file != nil, currentPath == url.path {
+                return
+            }
             try? file?.close()
             file = nil
+            currentPath = nil
             guard let url else { return }
             let fm = FileManager.default
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -815,6 +911,7 @@ final class LlamaLog: @unchecked Sendable {
             if let handle = try? FileHandle(forWritingTo: url) {
                 _ = try? handle.seekToEnd()
                 file = handle
+                currentPath = url.path
             }
         }
     }
@@ -829,6 +926,7 @@ final class LlamaLog: @unchecked Sendable {
             if activeUsers == 0 {
                 try? file?.close()
                 file = nil
+                currentPath = nil
             }
         }
     }

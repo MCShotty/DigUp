@@ -123,6 +123,124 @@ import ImageIO
             try ImageExtractor.prepare(huge, maxPixel: 1024, minSide: 64, to: folder, png: true)
         }
     }
+
+    /// Minimal uncompressed-deflate RGBA PNG writer (no external tools required) for testing alpha compositing.
+    private static func makeRGBAPNG(width: Int, height: Int, rgba: [UInt8]) -> Data {
+        func be32(_ v: UInt32) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        func chunk(_ type: String, _ payload: [UInt8]) -> [UInt8] {
+            let tag = Array(type.utf8)
+            let crc = OfficeFiles.crc32(tag + payload)
+            return be32(UInt32(payload.count)) + tag + payload + be32(crc)
+        }
+        var raw: [UInt8] = []
+        raw.reserveCapacity(height * (1 + width * 4))
+        for y in 0..<height {
+            raw.append(0)   // filter type None
+            let start = y * width * 4
+            raw.append(contentsOf: rgba[start..<(start + width * 4)])
+        }
+        // Zlib header (0x78, 0x01) + single stored DEFLATE block (len <= 65535) + Adler-32.
+        var zlib: [UInt8] = [0x78, 0x01, 0x01]
+        let len = UInt16(raw.count)
+        let nlen = ~len
+        zlib += [UInt8(len & 0xFF), UInt8(len >> 8), UInt8(nlen & 0xFF), UInt8(nlen >> 8)]
+        zlib += raw
+        var s1: UInt32 = 1, s2: UInt32 = 0
+        for b in raw { s1 = (s1 + UInt32(b)) % 65521; s2 = (s2 + s1) % 65521 }
+        zlib += be32((s2 << 16) | s1)
+        let ihdr = be32(UInt32(width)) + be32(UInt32(height)) + [8, 6, 0, 0, 0]   // 8-bit RGBA
+        return Data([137, 80, 78, 71, 13, 10, 26, 10] + chunk("IHDR", ihdr) + chunk("IDAT", zlib) + chunk("IEND", []))
+    }
+
+    @Test func transparentPngCompositesOverWhite() throws {
+        // 4×4 RGBA: (0,0) fully transparent black -> white; (1,0) opaque red -> red; (2,0) 50% black -> mid-gray.
+        var rgba = [UInt8](repeating: 0, count: 4 * 4 * 4)
+        rgba[4] = 255; rgba[5] = 0; rgba[6] = 0; rgba[7] = 255
+        rgba[8] = 0; rgba[9] = 0; rgba[10] = 0; rgba[11] = 128
+        let pngURL = folder.appendingPathComponent("transparent.png")
+        try Self.makeRGBAPNG(width: 4, height: 4, rgba: rgba).write(to: pngURL)
+
+        let prepared = try ImageExtractor.prepare(pngURL, maxPixel: 1024, minSide: 0, to: folder, png: true)
+        let (w, h, rgb) = try Self.pixels(prepared.path)
+        #expect(w == 4 && h == 4)
+        #expect(Array(rgb[0..<3]) == [255, 255, 255])
+        #expect(Array(rgb[3..<6]) == [255, 0, 0])
+        #expect(Array(rgb[6..<9]) == [127, 127, 127])
+    }
+
+    @Test func webpAndTiffWithPercentFilenameAndFastDimensions() throws {
+        for name in ["pattern-o6.webp", "pattern-o6.tiff"] {
+            let src = Self.pictures.appendingPathComponent(name)
+            let dims = try #require(EXIF.dimensions(src))
+            #expect(dims.width == 400 && dims.height == 240)
+
+            let dst = folder.appendingPathComponent("shot%02d-\(name)")
+            try FileManager.default.copyItem(at: src, to: dst)
+            let prepared = try ImageExtractor.prepare(dst, maxPixel: 1024, minSide: 256, to: folder, png: true)
+            let shown = try Self.decode(prepared.path)
+            #expect(shown.width == 240 && shown.height == 400)
+            #expect(shown.quadrants == ["B", "R", "Y", "G"])
+        }
+    }
+
+    @Test func exifValidatesMagicType13DatesAndTruncatedInfe() throws {
+        // BigTIFF magic (0x002B) must be rejected.
+        let bigTiff = folder.appendingPathComponent("bigtiff.tif")
+        try Data([0x49, 0x49, 0x2B, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]).write(to: bigTiff)
+        #expect(EXIF.read(bigTiff) == nil)
+
+        // ExifIFD with TIFF type 13 (IFD) and valid date parses cleanly.
+        var tiffType13: [UInt8] = [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]
+        tiffType13 += [0x01, 0x00]
+        tiffType13 += [0x69, 0x87, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00]
+        tiffType13 += [0x00, 0x00, 0x00, 0x00]
+        // Exif IFD at offset 26
+        tiffType13 += [0x01, 0x00]
+        tiffType13 += [0x03, 0x90, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00]
+        tiffType13 += [0x00, 0x00, 0x00, 0x00]
+        tiffType13 += Array("2025:06:15 12:34:56\0".utf8)
+        let type13File = folder.appendingPathComponent("type13.tif")
+        try Data(tiffType13).write(to: type13File)
+        #expect(EXIF.read(type13File)?.dateTimeOriginal == "2025:06:15 12:34:56")
+
+        // Zeroed date ("0000:00:00 00:00:00") must be rejected as nil.
+        var zeroDate = tiffType13
+        let dateOffset = zeroDate.count - 20
+        zeroDate.replaceSubrange(dateOffset..<(dateOffset + 19), with: Array("0000:00:00 00:00:00".utf8))
+        let zeroDateFile = folder.appendingPathComponent("zero-date.tif")
+        try Data(zeroDate).write(to: zeroDateFile)
+        #expect(EXIF.read(zeroDateFile)?.dateTimeOriginal == nil)
+        #expect(!EXIF.isValidDate([UInt8](repeating: 0, count: 19)))
+
+        // Truncated infe box shorter than header + item_type must not read past box end into adjacent boxes.
+        func be4(_ v: Int) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        func box(_ type: String, _ body: [UInt8]) -> [UInt8] { be4(body.count + 8) + Array(type.utf8) + body }
+        let shortInfe = box("infe", [2, 0, 0, 0, 0, 1])   // only 6 bytes of body (too short for item_type)
+        let trailingExif = Array("Exif".utf8)
+        let iinf = box("iinf", [0, 0, 0, 0, 0, 1] + shortInfe + trailingExif)
+        let ftyp = box("ftyp", Array("heic".utf8) + [0, 0, 0, 0])
+        let truncInfeFile = folder.appendingPathComponent("trunc-infe.heic")
+        try Data(ftyp + box("meta", [0, 0, 0, 0] + iinf)).write(to: truncInfeFile)
+        #expect(EXIF.read(truncInfeFile) == nil)
+    }
+
+    @Test func rgbImageBoundsGuardsAndPreviewClamping() throws {
+        let empty = RGBImage(width: 0, height: 0, pixels: [])
+        #expect(empty.averageHash() == 0)
+        #expect(throws: ExtractError.self) { _ = try empty.resized(width: 10, height: 10) }
+        let badOut = folder.appendingPathComponent("bad-write.png")
+        #expect(throws: ExtractError.self) { try empty.write(to: badOut, png: true) }
+        #expect(!FileManager.default.fileExists(atPath: badOut.path))
+
+        // PreviewImages must clamp huge pixel requests cleanly.
+        let preview = try PreviewImages.make(.image, of: Self.pictures.appendingPathComponent("pattern-o6.jpg").path,
+                                             at: nil, pixels: 100_000, in: folder)
+        #expect(FileManager.default.fileExists(atPath: preview))
+    }
     #endif
 
     #if canImport(AppKit)

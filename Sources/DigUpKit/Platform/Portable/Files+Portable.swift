@@ -24,6 +24,8 @@ extension Rules {
 
     /// `classify` as on macOS, by extension (for files with one, macOS's types come from the extension too).
     static func classify(_ url: URL, values: URLResourceValues?, options: IndexOptions) -> Classification {
+        // Before type sniffing or any content reads, in every indexing mode.
+        if isSecret(url.lastPathComponent) { return .skip("key or password file") }
         let ext = url.pathExtension.lowercased()
         if options.excludedExtensions.contains(ext) { return .skip("excluded type") }
         if protectedExtensions.contains(ext) { return .skip("copy-protected") }
@@ -61,7 +63,7 @@ enum FileSystem {
         "photoslibrary", "musiclibrary", "tvlibrary", "imovielibrary", "fcpbundle", "logicx", "band", "pkg", "dmg",
     ]
     static func isPackage(_ url: URL, _ values: URLResourceValues?) -> Bool {
-        url.hasDirectoryPath && packageExtensions.contains(url.pathExtension.lowercased())
+        (values?.isDirectory ?? url.hasDirectoryPath) && packageExtensions.contains(url.pathExtension.lowercased())
     }
 
     /// Normalizes a Windows path for Win32 wide APIs (`\\?\` or `\\?\UNC\`), trimming non-root trailing backslashes.
@@ -81,17 +83,19 @@ enum FileSystem {
             return parts
         }
         func isDrivePrefix(_ text: Substring) -> Bool {
-            guard text.count >= 3 else { return false }
+            guard text.count >= 2 else { return false }
             let i0 = text.startIndex
             let i1 = text.index(after: i0)
-            let i2 = text.index(after: i1)
             let c0 = text[i0]
-            return ((c0 >= "A" && c0 <= "Z") || (c0 >= "a" && c0 <= "z")) && text[i1] == ":" && text[i2] == "\\"
+            guard ((c0 >= "A" && c0 <= "Z") || (c0 >= "a" && c0 <= "z")), text[i1] == ":" else { return false }
+            if text.count == 2 { return true }
+            let i2 = text.index(after: i1)
+            return text[i2] == "\\"
         }
         if native.first == "\\", isDrivePrefix(native.dropFirst()) {
             native.removeFirst()
         }
-        if native.hasPrefix("\\\\?\\UNC\\") {
+        if native.count >= 8, native.prefix(8).lowercased() == "\\\\?\\unc\\" {
             let rest = native.dropFirst(8)
             let parts = normalizeSegments(rest, preservePrefixCount: 2)
             return parts.count >= 2 ? "\\\\?\\UNC\\" + parts.joined(separator: "\\") : native
@@ -100,7 +104,8 @@ enum FileSystem {
             let rest = native.dropFirst(4)
             if isDrivePrefix(rest) {
                 let drive = rest.prefix(2)
-                let parts = normalizeSegments(rest.dropFirst(3), preservePrefixCount: 0)
+                let tail = rest.count > 3 ? rest.dropFirst(3) : Substring()
+                let parts = normalizeSegments(tail, preservePrefixCount: 0)
                 return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
             }
             var trimmed = native
@@ -121,7 +126,8 @@ enum FileSystem {
         }
         if isDrivePrefix(native[...]) {
             let drive = native.prefix(2)
-            let parts = normalizeSegments(native.dropFirst(3), preservePrefixCount: 0)
+            let tail = native.count > 3 ? native.dropFirst(3) : Substring()
+            let parts = normalizeSegments(tail, preservePrefixCount: 0)
             return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
         }
         var trimmed = native
@@ -159,7 +165,22 @@ enum FileSystem {
         let search = native.withCString(encodedAs: UTF16.self) {
             FindFirstFileExW($0, FindExInfoBasic, &found, FindExSearchNameMatch, nil, 0)
         }
-        guard let search, search != INVALID_HANDLE_VALUE else { return nil }
+        guard let search, search != INVALID_HANDLE_VALUE else {
+            // FindFirstFileExW always fails on volume roots (`\\?\C:\`) and UNC share roots; fall back to attributes.
+            var attrs = WIN32_FILE_ATTRIBUTE_DATA()
+            let ok = native.withCString(encodedAs: UTF16.self) {
+                GetFileAttributesExW($0, GetFileExInfoStandard, &attrs)
+            }
+            guard ok else { return nil }
+            let attributes = attrs.dwFileAttributes
+            let isRegular = attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            let dataless = attributes & (0x0040_0000 | 0x0004_0000 | DWORD(FILE_ATTRIBUTE_OFFLINE)) != 0
+            let ticks = Int64(bitPattern: UInt64(attrs.ftLastWriteTime.dwHighDateTime) << 32 | UInt64(attrs.ftLastWriteTime.dwLowDateTime))
+            return FileInfo(isRegular: isRegular,
+                            size: Int64(attrs.nFileSizeHigh) << 32 | Int64(attrs.nFileSizeLow),
+                            mtime: unixTime(fileTimeTicks: ticks),
+                            inode: 0, device: 0, dataless: dataless)
+        }
         FindClose(search)
         let attributes = found.dwFileAttributes
         let link = isReparseLink(attributes: UInt32(attributes), tag: UInt32(found.dwReserved0))
@@ -445,7 +466,23 @@ final class DirectoryWalk {
             let link = FileSystem.isReparseLink(attributes: UInt32(attributes), tag: UInt32(found.dwReserved0))
             let directory = attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY) != 0
             if directory && link { continue }
-            entries.append(Entry(url: folder.appendingPathComponent(name, isDirectory: directory), info: nil))
+            let info: FileInfo?
+            if directory {
+                info = nil
+            } else {
+                let isRegular = (attributes & DWORD(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0 && !link
+                let dataless = (attributes & (0x0040_0000 | 0x0004_0000 | DWORD(FILE_ATTRIBUTE_OFFLINE))) != 0
+                let ticks = Int64(bitPattern: UInt64(found.ftLastWriteTime.dwHighDateTime) << 32 | UInt64(found.ftLastWriteTime.dwLowDateTime))
+                info = FileInfo(
+                    isRegular: isRegular,
+                    size: Int64(found.nFileSizeHigh) << 32 | Int64(found.nFileSizeLow),
+                    mtime: FileSystem.unixTime(fileTimeTicks: ticks),
+                    inode: 0,
+                    device: 0,
+                    dataless: dataless
+                )
+            }
+            entries.append(Entry(url: folder.appendingPathComponent(name, isDirectory: directory), info: info))
         } while FindNextFileW(search, &found)
         return entries
     }

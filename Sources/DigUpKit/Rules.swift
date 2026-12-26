@@ -25,6 +25,7 @@ public enum Rules {
 
     static let docExtensions: Set<String> = [
         "txt", "text", "md", "markdown", "typ", "rtf", "docx", "doc", "odt", "html", "htm", "xlsx", "pptx", "ods", "odp",
+        "epub",
     ]
 
     /// FairPlay-protected music (Apple Music downloads, iTunes Store songs bought before 2009): only the Music app can
@@ -66,7 +67,7 @@ public enum Rules {
     /// Folders code search doesn't go into, besides what git ignores: other people's code kept in a repo (vendor/,
     /// third_party/), what builds and runs leave (build/, dist/, a wandb run's copy of the code), for repos whose
     /// .gitignore doesn't list them and folders that aren't in git at all.
-    static let codeSkippedFolderNames: Set<String> = [
+    public static let codeSkippedFolderNames: Set<String> = [
         "vendor", "Vendor", "vendored", "third_party", "third-party", "thirdparty", "3rdparty", "external", "extern",
         "deps", "build", "Build", "dist", "out", "target", "obj", "coverage", "htmlcov", "generated", "__generated__",
         "wandb", "mlruns", "lightning_logs",
@@ -75,6 +76,10 @@ public enum Rules {
     /// What code search reads in the code folders: source files, a repo's docs and settings, and notebooks. Never data
     /// (json, csv, lockfiles, logs), minified bundles, licenses, or anything that looks like a key or a password file.
     public static func classifyCode(_ url: URL, options: IndexOptions) -> Classification {
+        classifyCode(url, options: options, info: nil)
+    }
+
+    static func classifyCode(_ url: URL, options: IndexOptions, info preloadedInfo: FileInfo?) -> Classification {
         let name = url.lastPathComponent
         let ext = url.pathExtension.lowercased()
         if options.excludedExtensions.contains(ext) { return .skip("excluded type") }
@@ -85,8 +90,9 @@ public enum Rules {
         }
         if ["license", "licence", "copying", "notice"].contains(where: lower.hasPrefix) { return .skip("license") }
         if ext == "ts" || ext == "mts" {
-            if FileSystem.info(of: url.path)?.dataless == true { return .skip("in the cloud, not downloaded") }
-            if isMPEGTransportStream(url) { return .ignore }   // a video
+            let fileInfo = preloadedInfo ?? FileSystem.info(of: url.path)
+            if fileInfo?.dataless == true { return .skip("in the cloud, not downloaded") }
+            if isMPEGTransportStream(url, info: fileInfo) { return .ignore }   // a video
         }
         if sourceExtensions.contains(ext) || codeTextExtensions.contains(ext) || ext == "ipynb"
             || codeFileNames.contains(name) || name.hasPrefix("Dockerfile") {
@@ -103,23 +109,44 @@ public enum Rules {
                                         "crt", "cer", "der", "p8", "mobileprovision"]
         if secretTypes.contains((lower as NSString).pathExtension) { return true }
         return ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env", "secret", "credential", ".netrc", ".npmrc",
-                ".pypirc", "htpasswd", ".htpasswd"].contains(where: lower.hasPrefix)
+                ".pypirc", "htpasswd", ".htpasswd", "password", "passwd"].contains(where: lower.hasPrefix)
+    }
+
+    enum GitDirProbe {
+        case none, directory, file
+    }
+
+    /// Probes `<folder>/.git` once so `Crawler` can distinguish a git repo directory from a submodule/worktree file
+    /// without stating `.git` twice per folder.
+    static func probeGitEntry(in folderPath: String) -> GitDirProbe {
+        let norm = FolderSelection.normalizedPath(folderPath)
+        let dotGit = norm.hasSuffix("/") ? norm + ".git" : norm + "/.git"
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dotGit, isDirectory: &isFolder) else { return .none }
+        return isFolder.boolValue ? .directory : .file
     }
 
     /// Why code search doesn't go into a folder (`codeSkippedFolderNames`), or nil.
     static func codeSkipReason(forFolder url: URL) -> String? {
+        codeSkipReason(forFolder: url, gitEntry: nil)
+    }
+
+    static func codeSkipReason(forFolder url: URL, gitEntry: GitDirProbe?) -> String? {
         if codeSkippedFolderNames.contains(url.lastPathComponent) { return "vendored or built code" }
         // A submodule or a worktree (".git" is a file there): someone else's code, or a copy of a repo's own.
-        var isFolder: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path + "/.git", isDirectory: &isFolder), !isFolder.boolValue {
-            return "submodule or worktree"
-        }
+        let probe = gitEntry ?? probeGitEntry(in: url.path)
+        if probe == .file { return "submodule or worktree" }
         return nil
     }
 
     /// MPEG-TS packets start with 0x47 every 188 bytes (or every 192 with a 4-byte timecode, as in .m2ts / AVCHD .mts).
     static func isMPEGTransportStream(_ url: URL) -> Bool {
-        guard let info = FileSystem.info(of: url.path), info.isRegular, !info.dataless else { return false }
+        isMPEGTransportStream(url, info: nil)
+    }
+
+    static func isMPEGTransportStream(_ url: URL, info preloadedInfo: FileInfo?) -> Bool {
+        guard let info = preloadedInfo ?? FileSystem.info(of: url.path),
+              info.isRegular, !info.dataless, info.size >= 400 else { return false }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: 600), data.count >= 400 else { return false }
@@ -151,6 +178,17 @@ public enum Rules {
         }
         if isCacheDirectory(URL(fileURLWithPath: normRoot)) { return false }
         if FolderSelection.samePath(normPath, normRoot) { return true }
+        // A skip applies only inside chosen folders that strictly contain it, matching `Crawler` and `FolderSelection`:
+        // an explicitly chosen subfolder inside a skipped folder is walked whole.
+        let realRoot = FolderSelection.normalizedPath(FolderSelection.realPath(normRoot))
+        let activeExcluded = excluded.filter { ex in
+            let realEx = FolderSelection.normalizedPath(FolderSelection.realPath(ex))
+            return FolderSelection.isInside(ex, normRoot)
+                || FolderSelection.isInside(ex, realRoot)
+                || FolderSelection.isInside(realEx, normRoot)
+                || FolderSelection.isInside(realEx, realRoot)
+        }
+        let realHome = home.isEmpty ? "" : FolderSelection.normalizedPath(FolderSelection.realPath(home))
         let drop = normRoot.hasSuffix("/") ? normRoot.count : normRoot.count + 1
         let parts = normPath.dropFirst(drop).split(separator: "/")
         guard !parts.isEmpty else { return true }
@@ -158,33 +196,40 @@ public enum Rules {
         for part in parts.dropLast() {
             folder = folder == "/" ? "/" + part : (folder.hasSuffix("/") ? folder + part : folder + "/" + part)
             if part.hasPrefix(".")
-                || skipReason(forFolder: URL(fileURLWithPath: folder), home: home, excluded: excluded) != nil {
+                || skipReason(forFolder: URL(fileURLWithPath: folder), home: home, realHome: realHome,
+                              excluded: activeExcluded) != nil {
                 return false
             }
         }
         let last = parts.last!
         if last.hasPrefix(".") { return false }
-        if excluded.contains(where: { FolderSelection.samePath(normPath, $0) || FolderSelection.isInside(normPath, $0) }) {
+        if activeExcluded.contains(where: { FolderSelection.samePath(normPath, $0) || FolderSelection.isInside(normPath, $0) }) {
             return false
         }
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: normPath, isDirectory: &isDir), isDir.boolValue {
-            if skipReason(forFolder: URL(fileURLWithPath: normPath), home: home, excluded: excluded) != nil {
+            if skipReason(forFolder: URL(fileURLWithPath: normPath), home: home, realHome: realHome,
+                          excluded: activeExcluded) != nil {
                 return false
             }
         }
         return true
     }
 
-    static func skipReason(forFolder url: URL, home: String, excluded: [String]) -> String? {
+    static func skipReason(forFolder url: URL, home: String, realHome: String? = nil, excluded: [String]) -> String? {
         let name = url.lastPathComponent
         if skippedFolderNames.contains(name) { return "developer folder" }
         if name.hasSuffix(".noindex") { return ".noindex folder" }
         if isCacheDirectory(url) { return "cache folder" }
         let folderPath = FolderSelection.normalizedPath(url.path)
         #if os(macOS)
-        if !home.isEmpty, FolderSelection.samePath(folderPath, FolderSelection.normalizedPath(home) + "/Library") {
-            return "~/Library"
+        if !home.isEmpty {
+            let normHome = FolderSelection.normalizedPath(home)
+            let resolvedHome = realHome ?? FolderSelection.normalizedPath(FolderSelection.realPath(normHome))
+            if FolderSelection.samePath(folderPath, normHome + "/Library")
+                || (!resolvedHome.isEmpty && FolderSelection.samePath(folderPath, resolvedHome + "/Library")) {
+                return "~/Library"
+            }
         }
         #endif
         if excluded.contains(where: { FolderSelection.samePath(folderPath, $0) || FolderSelection.isInside(folderPath, $0) }) {
@@ -212,38 +257,156 @@ public enum Rules {
     }
 
     static let cameraPrefixes = ["img", "dsc", "pxl", "mvimg", "vid", "gopr", "dji", "photo", "whatsapp", "screenshot"]
+    private static let cameraPrefixBytes: [[UInt8]] = cameraPrefixes.map { Array($0.utf8) }
 
     /// Machine-made names like "clip_000123", "frame-0042" or "3f9a1c0e-…", but not camera names like "IMG_1234" or
     /// the date and time phones write ("20261021_143022", "2026-10-21 14.30.22").
     public static func looksMachineNamed(_ stem: String) -> Bool {
-        let name = stem.lowercased()
-        if cameraPrefixes.contains(where: { name.hasPrefix($0) }) || startsWithDate(name) { return false }
-        if name.range(of: #"^[0-9a-f]{8,}([-_][0-9a-f]{4,})*$"#, options: .regularExpression) != nil { return true }
-        return name.range(of: #"^[a-z]{0,16}[-_. ]?\d{3,}([-_.]\d+)*$"#, options: .regularExpression) != nil
+        var copy = stem
+        return copy.withUTF8 { bytes in
+            let count = bytes.count
+            guard count >= 3 else { return false }
+
+            @inline(__always) func lower(_ b: UInt8) -> UInt8 {
+                (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+            }
+            @inline(__always) func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
+            @inline(__always) func isHex(_ b: UInt8) -> Bool {
+                (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+            }
+            @inline(__always) func isLowerAlpha(_ b: UInt8) -> Bool { b >= 0x61 && b <= 0x7A }
+
+            // Non-ASCII names can never match the ASCII hex or prefix+digits patterns.
+            for i in 0..<count where bytes[i] >= 0x80 { return false }
+
+            // Reject camera prefixes (case-insensitive ASCII).
+            for prefix in cameraPrefixBytes where count >= prefix.count {
+                var matched = true
+                for j in 0..<prefix.count where lower(bytes[j]) != prefix[j] {
+                    matched = false
+                    break
+                }
+                if matched { return false }
+            }
+
+            if startsWithDateBytes(bytes) { return false }
+
+            // Pattern 1: ^[0-9a-f]{8,}([-_][0-9a-f]{4,})*$
+            do {
+                var i = 0
+                while i < count && isHex(lower(bytes[i])) { i += 1 }
+                if i >= 8 {
+                    var ok = true
+                    while i < count {
+                        let sep = bytes[i]
+                        guard sep == 0x2D || sep == 0x5F else { ok = false; break }   // '-' or '_'
+                        i += 1
+                        let start = i
+                        while i < count && isHex(lower(bytes[i])) { i += 1 }
+                        if i - start < 4 { ok = false; break }
+                    }
+                    if ok { return true }
+                }
+            }
+
+            // Pattern 2: ^[a-z]{0,16}[-_. ]?\d{3,}([-_.]\d+)*$
+            var i = 0
+            while i < count && isLowerAlpha(lower(bytes[i])) { i += 1 }
+            guard i <= 16 else { return false }
+            if i < count {
+                let c = bytes[i]
+                if c == 0x2D || c == 0x5F || c == 0x2E || c == 0x20 { i += 1 }   // '-', '_', '.', ' '
+            }
+            let digitsStart = i
+            while i < count && isDigit(bytes[i]) { i += 1 }
+            guard i - digitsStart >= 3 else { return false }
+            while i < count {
+                let sep = bytes[i]
+                guard sep == 0x2D || sep == 0x5F || sep == 0x2E else { return false }   // '-', '_', '.'
+                i += 1
+                let groupStart = i
+                while i < count && isDigit(bytes[i]) { i += 1 }
+                guard i > groupStart else { return false }
+            }
+            return true
+        }
     }
 
     /// A name that starts with a date (year, month and day, with or without separators), as phone cameras write them.
     static func startsWithDate(_ name: String) -> Bool {
-        name.range(of: #"^(19|20)\d{2}[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])([-_. (]|$)"#,
-                   options: .regularExpression) != nil
+        var copy = name
+        return copy.withUTF8 { startsWithDateBytes($0) }
+    }
+
+    private static func startsWithDateBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = bytes.count
+        guard count >= 8 else { return false }
+        @inline(__always) func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
+        @inline(__always) func isDateSep(_ b: UInt8) -> Bool { b == 0x2D || b == 0x5F || b == 0x2E }   // '-', '_', '.'
+
+        // (19|20)\d{2}
+        let b0 = bytes[0], b1 = bytes[1]
+        guard (b0 == 0x31 && b1 == 0x39) || (b0 == 0x32 && b1 == 0x30) else { return false }
+        guard isDigit(bytes[2]), isDigit(bytes[3]) else { return false }
+        var i = 4
+        if i < count && isDateSep(bytes[i]) { i += 1 }
+        // (0[1-9]|1[0-2])
+        guard i + 1 < count, isDigit(bytes[i]), isDigit(bytes[i + 1]) else { return false }
+        let month = Int(bytes[i] - 0x30) * 10 + Int(bytes[i + 1] - 0x30)
+        guard month >= 1 && month <= 12 else { return false }
+        i += 2
+        if i < count && isDateSep(bytes[i]) { i += 1 }
+        // (0[1-9]|[12]\d|3[01])
+        guard i + 1 < count, isDigit(bytes[i]), isDigit(bytes[i + 1]) else { return false }
+        let day = Int(bytes[i] - 0x30) * 10 + Int(bytes[i + 1] - 0x30)
+        guard day >= 1 && day <= 31 else { return false }
+        i += 2
+        // ([-_. (]|$)
+        if i == count { return true }
+        let next = bytes[i]
+        return isDateSep(next) || next == 0x20 || next == 0x28   // ' ' or '('
     }
 
     /// Folders with hundreds of same-kind, machine-named media files: training data, not your stuff.
     /// They're skipped (and reported) instead of being indexed silently. Roots you pick yourself are never datasets.
     static func datasetFolders(_ files: [(folder: String, stem: String, kind: FileKind)], roots: Set<String>,
                                minimum: Int = 300) -> [String: Int] {
-        var groups: [String: [String]] = [:]
-        for file in files where [.image, .audio, .video].contains(file.kind)
-            && !roots.contains(FolderSelection.normalizedPath(file.folder)) {
-            groups["\(file.folder)\u{0}\(file.kind.rawValue)", default: []].append(file.stem)
+        datasetFolderKinds(files, roots: roots, minimum: minimum).counts
+    }
+
+    /// Per-`(folder, kind)` dataset detection so a folder of machine-named audio clips does not drop unrelated personal
+    /// photos sitting in the same folder.
+    static func datasetFolderKinds(_ files: [(folder: String, stem: String, kind: FileKind)], roots: Set<String>,
+                                   minimum: Int = 300) -> (counts: [String: Int], folderKinds: [String: Set<FileKind>]) {
+        #if os(Windows)
+        let normalizedRoots = Set(roots.map { FolderSelection.normalizedPath($0).lowercased() })
+        #else
+        let normalizedRoots = Set(roots.map { FolderSelection.normalizedPath($0) })
+        #endif
+        struct GroupKey: Hashable {
+            let folder: String
+            let kind: FileKind
         }
-        var datasets: [String: Int] = [:]
+        var groups: [GroupKey: [String]] = [:]
+        for file in files where [.image, .audio, .video].contains(file.kind) {
+            let normFolder = FolderSelection.normalizedPath(file.folder)
+            #if os(Windows)
+            let rootKey = normFolder.lowercased()
+            #else
+            let rootKey = normFolder
+            #endif
+            guard !normalizedRoots.contains(rootKey) else { continue }
+            groups[GroupKey(folder: normFolder, kind: file.kind), default: []].append(file.stem)
+        }
+        var counts: [String: Int] = [:]
+        var folderKinds: [String: Set<FileKind>] = [:]
         for (key, stems) in groups where stems.count >= minimum {
             let machine = stems.filter(looksMachineNamed).count
             if Double(machine) / Double(stems.count) >= 0.7 {
-                datasets[String(key.split(separator: "\u{0}")[0]), default: 0] += stems.count
+                counts[key.folder, default: 0] += stems.count
+                folderKinds[key.folder, default: []].insert(key.kind)
             }
         }
-        return datasets
+        return (counts, folderKinds)
     }
 }

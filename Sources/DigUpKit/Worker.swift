@@ -55,8 +55,17 @@ public struct WorkerConfig: Sendable {
     /// The worker process's priority: user-initiated for the query encoder (App Nap and efficiency cores can slow
     /// a search from 125 to 650 ms), utility for background indexing.
     public var qos: QualityOfService = .default
-    /// Maximum time to wait for a single worker startup or RPC reply before declaring the worker wedged.
+    /// Maximum time to wait for a single RPC reply before declaring the worker wedged.
+    /// Also acts as the default for `startupTimeout` unless `startupTimeout` is explicitly set.
     public var readTimeout: TimeInterval = 300
+    /// Maximum time to wait for initial worker startup (`{"ready": true}`), e.g. cold NPU blob compilation.
+    /// Defaults to `nil` (uses `readTimeout`, which defaults to 300s).
+    public var startupTimeout: TimeInterval? = nil
+    /// Alias for `readTimeout` when configuring RPC timeout separately from `startupTimeout`.
+    public var rpcTimeout: TimeInterval {
+        get { readTimeout }
+        set { readTimeout = newValue }
+    }
 
     public init(executable: URL, arguments: [String]) {
         self.executable = executable
@@ -69,7 +78,8 @@ public struct WorkerConfig: Sendable {
     }
 
     /// The Python mlx-vlm worker in `folder` (the repo's `worker/`): the reference runtime for evals.
-    public static func python(_ folder: URL) throws -> WorkerConfig {
+    public static func python(_ folder: URL,
+                              environment: [String: String] = ProcessInfo.processInfo.environment) throws -> WorkerConfig {
         #if os(Windows)
         let python = folder.appendingPathComponent(".venv/Scripts/python.exe")
         #else
@@ -84,12 +94,18 @@ public struct WorkerConfig: Sendable {
         ])
         config.environment["TOKENIZERS_PARALLELISM"] = "false"
         // Once the model is on disk, nothing should touch the network.
-        if EmbeddingWorker.modelIsCached(model) { config.environment["HF_HUB_OFFLINE"] = "1" }
+        if EmbeddingWorker.modelIsCached(model, environment: environment) {
+            config.environment["HF_HUB_OFFLINE"] = "1"
+        }
         return config
     }
 
     /// The native OpenVINO Intel NPU Python worker in `folder` (`worker/intel-npu` or bundled `npu-worker`).
     public static func intelNPU(_ folder: URL, model: URL, cacheDir: URL? = nil) throws -> WorkerConfig {
+        if IntelNPU.samePath(folder, IntelNPU.installedWorkerDirectory),
+           IntelNPU.scriptSyncNeeded(in: folder) {
+            try? IntelNPUBootstrap.syncWorkerScriptLocked(into: folder)
+        }
         guard let python = IntelNPU.pythonExecutable(in: folder) else {
             throw WorkerError.notFound("Intel NPU worker Python environment missing in \(folder.path)")
         }
@@ -115,11 +131,12 @@ public struct WorkerConfig: Sendable {
     public static func fromEnvironment(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> WorkerConfig? {
-        guard let raw = environment["DIGUP_WORKER_DIR"],
-              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let raw = IntelNPUBootstrap.envValue("DIGUP_WORKER_DIR", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
             return nil
         }
-        return try python(URL(fileURLWithPath: raw))
+        return try python(URL(fileURLWithPath: raw), environment: environment)
     }
 }
 
@@ -159,7 +176,14 @@ public final class EmbeddingWorker: Embedder {
     private var buffer = Data()
     private var nextID = 1
     private let log: URL?
-    private let readTimeout: TimeInterval
+    private let startupTimeout: TimeInterval
+    private let rpcTimeout: TimeInterval
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
     private let closeLock = NSLock()
     private var closed = false
     private var started = false
@@ -206,19 +230,25 @@ public final class EmbeddingWorker: Embedder {
         process.standardInput = input
         process.standardOutput = output
         log = config.log
-        readTimeout = max(0.1, config.readTimeout)
+        rpcTimeout = max(0.1, config.readTimeout)
+        startupTimeout = max(0.1, config.startupTimeout ?? config.readTimeout)
 
         var stderrHandle: FileHandle?
         if let log = config.log {
-            try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-            Self.rotateLogIfNeeded(log)
-            if !FileManager.default.fileExists(atPath: log.path) {
-                _ = FileManager.default.createFile(atPath: log.path, contents: nil)
+            do {
+                try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+                Self.rotateLogIfNeeded(log)
+                if !FileManager.default.fileExists(atPath: log.path) {
+                    _ = FileManager.default.createFile(atPath: log.path, contents: nil)
+                }
+                let handle = try FileHandle(forWritingTo: log)
+                _ = try? handle.seekToEnd()
+                stderrHandle = handle
+                process.standardError = handle
+            } catch {
+                // Fall back to nullDevice if the log file is locked (e.g., Windows sharing violation) or unwritable.
+                process.standardError = FileHandle.nullDevice
             }
-            let handle = try FileHandle(forWritingTo: log)
-            _ = try? handle.seekToEnd()
-            stderrHandle = handle
-            process.standardError = handle
         } else {
             process.standardError = FileHandle.nullDevice
         }
@@ -238,8 +268,7 @@ public final class EmbeddingWorker: Embedder {
         stderrHandle = nil
         started = true
 
-        let tracked = ActiveProcess(process: process)
-        tracked.attachWindowsJob()
+        let tracked = ActiveProcess(pid: process.processIdentifier)
         activeProcess = tracked
         Self.register(tracked)
 
@@ -252,8 +281,7 @@ public final class EmbeddingWorker: Embedder {
             }
             #if os(Windows)
             while true {
-                let chunk = outReader.value.availableData
-                if chunk.isEmpty { break }
+                guard let chunk = try? outReader.value.read(upToCount: 65_536), !chunk.isEmpty else { break }
                 pipeChannel.append(chunk)
             }
             #else
@@ -278,53 +306,77 @@ public final class EmbeddingWorker: Embedder {
         }
 
         do {
-            let ready = try readReply()
+            let ready = try readReply(timeout: startupTimeout)
             guard ready.ready == true, let info = ready.info else {
                 throw WorkerError.failed(ready.error ?? "didn't start\(logTail())")
             }
             self.info = info
         } catch {
-            close()
+            close(force: true)
             throw error
         }
     }
 
-    deinit { close() }
+    deinit { close(force: false) }
 
-    /// Terminates all currently live `EmbeddingWorker` child processes cleanly (SIGTERM + brief wait + SIGKILL on
-    /// POSIX; Job Object / `TerminateProcess` on Windows). Safe to call from `Watchdog.stop()` or `ParentWatch`.
+    /// PIDs of all currently live tracked `EmbeddingWorker` child processes (e.g. for Watchdog memory accounting).
+    public static func activeProcessIDs() -> [Int32] {
+        let live = activeLock.withLock { Array(activeWorkers.values) }
+        return live.compactMap { $0.livePID }
+    }
+
+    /// Terminates all currently live `EmbeddingWorker` child processes cleanly without racing Foundation `Process`
+    /// methods across threads (Job Object / `TerminateProcess` on Windows; `pid` + descendants on POSIX).
+    /// Safe to call from `Watchdog.stop()` or `ParentWatch`.
     public static func terminateActive() {
         let live = activeLock.withLock { Array(activeWorkers.values) }
         guard !live.isEmpty else { return }
 
         #if os(Windows)
         for worker in live {
-            worker.terminateWindowsJob()
-            if worker.process.isRunning {
-                worker.process.terminate()
-            }
-        }
-        let deadline = Date().addingTimeInterval(0.5)
-        while Date() < deadline, live.contains(where: { $0.process.isRunning }) {
-            Thread.sleep(forTimeInterval: 0.02)
+            worker.terminateNow()
         }
         #else
-        for worker in live where worker.process.isRunning {
-            worker.process.terminate()
+        for worker in live {
+            worker.signalTerm()
         }
-        let termDeadline = Date().addingTimeInterval(0.5)
-        while Date() < termDeadline, live.contains(where: { $0.process.isRunning }) {
+        let termDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+        while ProcessInfo.processInfo.systemUptime < termDeadline, live.contains(where: { $0.isAlive }) {
             Thread.sleep(forTimeInterval: 0.02)
         }
-        for worker in live where worker.process.isRunning {
-            let pid = worker.process.processIdentifier
-            if pid > 0 { kill(pid, SIGKILL) }
+        for worker in live where worker.isAlive {
+            worker.signalKill()
         }
-        let killDeadline = Date().addingTimeInterval(0.5)
-        while Date() < killDeadline, live.contains(where: { $0.process.isRunning }) {
+        let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+        while ProcessInfo.processInfo.systemUptime < killDeadline, live.contains(where: { $0.isAlive }) {
             Thread.sleep(forTimeInterval: 0.02)
         }
         #endif
+    }
+
+    /// Sends a lightweight `{"op":"info"}` health-check RPC and returns the worker's reported `WorkerInfo`.
+    public func ping() throws -> WorkerInfo {
+        if closeLock.withLock({ closed }) {
+            throw WorkerError.died("worker is closed")
+        }
+        let id = nextID
+        nextID += 1
+        let line = try jsonEncoder.encode(Request(id: id, op: "info", inputs: nil, budget: nil))
+        do {
+            try input.fileHandleForWriting.write(contentsOf: line + [0x0A])
+        } catch {
+            close(force: true)
+            throw WorkerError.died("can't write to the worker\(logTail())")
+        }
+        let reply = try readReply(timeout: rpcTimeout)
+        guard reply.id == id else {
+            close(force: true)
+            throw WorkerError.failed("reply out of order")
+        }
+        guard reply.ok == true, let reported = reply.info else {
+            throw WorkerError.failed(reply.error ?? "worker health check failed")
+        }
+        return reported
     }
 
     public func embedTexts(_ texts: [String]) throws -> [[Float]] {
@@ -352,6 +404,10 @@ public final class EmbeddingWorker: Embedder {
     }
 
     public func close() {
+        close(force: false)
+    }
+
+    public func close(force: Bool) {
         let shouldClose = closeLock.withLock { () -> Bool in
             if closed { return false }
             closed = true
@@ -360,32 +416,37 @@ public final class EmbeddingWorker: Embedder {
         guard shouldClose else { return }
 
         if started {
-            if process.isRunning {
-                if let line = try? JSONEncoder().encode(Request(id: 0, op: "quit", inputs: nil, budget: nil)) {
+            if !force && process.isRunning {
+                if let line = try? jsonEncoder.encode(Request(id: 0, op: "quit", inputs: nil, budget: nil)) {
                     try? input.fileHandleForWriting.write(contentsOf: line + [0x0A])
                 }
             }
             try? input.fileHandleForWriting.close()
-            if process.isRunning {
-                let deadline = Date().addingTimeInterval(3)
-                while process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+
+            if !force && process.isRunning {
+                let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+                while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
             }
+
             if process.isRunning {
-                process.terminate()
-                let termDeadline = Date().addingTimeInterval(1)
-                while process.isRunning, Date() < termDeadline { Thread.sleep(forTimeInterval: 0.02) }
+                activeProcess?.terminateNow()
+                if process.isRunning {
+                    let waitLimit = force ? 0.2 : 1.0
+                    let termDeadline = ProcessInfo.processInfo.systemUptime + waitLimit
+                    while process.isRunning, ProcessInfo.processInfo.systemUptime < termDeadline {
+                        Thread.sleep(forTimeInterval: 0.02)
+                    }
+                }
+                #if !os(Windows)
+                if process.isRunning {
+                    activeProcess?.signalKill()
+                }
+                #endif
             }
-            #if os(Windows)
-            if process.isRunning {
-                activeProcess?.terminateWindowsJob()
-            }
-            #else
-            if process.isRunning {
-                let pid = process.processIdentifier
-                if pid > 0 { kill(pid, SIGKILL) }
-            }
-            #endif
             process.waitUntilExit()
+            activeProcess?.markExited()
             // Child is reaped so stdout EOF arrives promptly and the reader thread closes `output.fileHandleForReading`.
             channel.waitUntilFinished(timeout: 1.0)
         } else {
@@ -396,7 +457,8 @@ public final class EmbeddingWorker: Embedder {
         }
 
         if let tracked = activeProcess {
-            tracked.closeWindowsJob()
+            tracked.markExited()
+            tracked.closeJob()
             Self.unregister(tracked)
             activeProcess = nil
         }
@@ -404,17 +466,21 @@ public final class EmbeddingWorker: Embedder {
     }
 
     private func send(_ op: String, _ inputs: [String], budget: Int?) throws -> [Embedding] {
+        if closeLock.withLock({ closed }) {
+            throw WorkerError.died("worker is closed")
+        }
         let id = nextID
         nextID += 1
-        let line = try JSONEncoder().encode(Request(id: id, op: op, inputs: inputs, budget: budget))
+        let line = try jsonEncoder.encode(Request(id: id, op: op, inputs: inputs, budget: budget))
         do {
             try input.fileHandleForWriting.write(contentsOf: line + [0x0A])
         } catch {
+            close(force: true)
             throw WorkerError.died("can't write to the worker\(logTail())")
         }
-        let reply = try readReply()
+        let reply = try readReply(timeout: rpcTimeout)
         guard reply.id == id else {
-            close()
+            close(force: true)
             throw WorkerError.failed("reply out of order")
         }
         guard reply.ok == true, let encoded = reply.vectors, let data = Data(base64Encoded: encoded) else {
@@ -424,29 +490,55 @@ public final class EmbeddingWorker: Embedder {
         guard dim == Vectors.dimension else {
             throw WorkerError.failed("unexpected vector dimension \(dim) (expected \(Vectors.dimension))")
         }
+        if let errors = reply.errors, errors.count != inputs.count {
+            throw WorkerError.failed("worker returned \(errors.count) error entries for \(inputs.count) inputs")
+        }
         let expectedFloats = dim * inputs.count
         let expectedBytes = expectedFloats * MemoryLayout<Float>.size
         guard data.count == expectedBytes else {
             throw WorkerError.failed("got \(data.count) vector bytes (expected \(expectedBytes) for \(inputs.count) × \(dim))")
         }
-        var floats = [Float](repeating: 0, count: expectedFloats)
-        _ = floats.withUnsafeMutableBytes { data.copyBytes(to: $0) }
-        let errors = reply.errors ?? []
-        return try inputs.indices.map { index in
-            let error = index < errors.count ? errors[index] : nil
-            if let error {
-                return Embedding(vector: nil, error: error)
+        let errors = reply.errors
+        let strideBytes = dim * MemoryLayout<Float>.size
+        return try data.withUnsafeBytes { rawBytes -> [Embedding] in
+            var results: [Embedding] = []
+            results.reserveCapacity(inputs.count)
+            for index in inputs.indices {
+                if let err = errors?[index] {
+                    results.append(Embedding(vector: nil, error: err))
+                    continue
+                }
+                let baseOffset = index * strideBytes
+                var sumSq = 0.0
+                var invalidValue = false
+                let vector = [Float](unsafeUninitializedCapacity: dim) { buffer, initializedCount in
+                    for i in 0..<dim {
+                        let value = rawBytes.loadUnaligned(fromByteOffset: baseOffset + i * 4, as: Float.self)
+                        if !value.isFinite || !Float16(value).isFinite {
+                            invalidValue = true
+                            initializedCount = i
+                            return
+                        }
+                        let d = Double(value)
+                        sumSq += d * d
+                        buffer[i] = value
+                    }
+                    initializedCount = dim
+                }
+                if invalidValue {
+                    throw WorkerError.failed("worker returned non-finite embedding values")
+                }
+                guard sumSq.isFinite && sumSq > 1e-12 else {
+                    throw WorkerError.failed("worker returned zero-norm embedding vector")
+                }
+                results.append(Embedding(vector: vector, error: nil))
             }
-            let slice = Array(floats[(index * dim)..<((index + 1) * dim)])
-            guard slice.allSatisfy(\.isFinite) else {
-                throw WorkerError.failed("worker returned non-finite embedding values")
-            }
-            return Embedding(vector: slice, error: nil)
+            return results
         }
     }
 
-    private func readReply() throws -> Reply {
-        let deadline = Date().addingTimeInterval(readTimeout)
+    private func readReply(timeout: TimeInterval) throws -> Reply {
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + timeout
         var scanOffset = 0
         while true {
             let searchStart = buffer.index(buffer.startIndex, offsetBy: scanOffset)
@@ -461,25 +553,24 @@ public final class EmbeddingWorker: Embedder {
                 scanOffset = 0
                 while line.last == 0x0D { line = line.dropLast() }
                 guard !line.isEmpty else { continue }
-                let decoder = JSONDecoder()
-                decoder.keyDecodingStrategy = .convertFromSnakeCase
                 do {
-                    return try decoder.decode(Reply.self, from: line)
+                    return try jsonDecoder.decode(Reply.self, from: line)
                 } catch {
                     let preview = String(decoding: line.prefix(200), as: UTF8.self)
-                    close()
+                    close(force: true)
                     throw WorkerError.failed("invalid reply from worker (\(preview)): \(error.localizedDescription)\(logTail())")
                 }
             }
             scanOffset = buffer.count
-            switch channel.read(until: deadline) {
+            switch channel.read(untilUptime: deadlineUptime) {
             case .data(let chunk):
                 buffer.append(chunk)
             case .eof:
+                close(force: true)
                 throw WorkerError.died("exited\(logTail())")
             case .timedOut:
-                close()
-                throw WorkerError.failed("timed out after \(Int(readTimeout.rounded()))s waiting for worker reply\(logTail())")
+                close(force: true)
+                throw WorkerError.failed("timed out after \(Int(timeout.rounded()))s waiting for worker reply\(logTail())")
             }
         }
     }
@@ -538,71 +629,61 @@ public final class EmbeddingWorker: Embedder {
     }
 
     private final class ActiveProcess: @unchecked Sendable {
-        let process: Process
-        #if os(Windows)
-        private let jobLock = NSLock()
-        private var jobHandle: HANDLE?
+        let pid: Int32
+        private let job: IntelNPU.ProcessJob
+        private let stateLock = NSLock()
+        private var exited = false
+
+        init(pid: Int32) {
+            self.pid = pid
+            self.job = IntelNPU.ProcessJob(pid: pid)
+        }
+
+        var livePID: Int32? {
+            stateLock.withLock { (!exited && pid > 0) ? pid : nil }
+        }
+
+        var isAlive: Bool {
+            guard let pid = livePID else { return false }
+            #if os(Windows)
+            return true
+            #else
+            return kill(pid, 0) == 0
+            #endif
+        }
+
+        func markExited() {
+            stateLock.withLock { exited = true }
+        }
+
+        func terminateNow() {
+            let shouldSignal = stateLock.withLock { !exited && pid > 0 }
+            guard shouldSignal else { return }
+            job.terminate()
+        }
+
+        #if !os(Windows)
+        func signalTerm() {
+            let shouldSignal = stateLock.withLock { !exited && pid > 0 }
+            guard shouldSignal else { return }
+            let descendants = IntelNPU.descendantPIDs(of: pid)
+            for child in descendants { _ = kill(child, SIGTERM) }
+            let isOwnGroup = getpgid(pid) == pid
+            _ = kill(isOwnGroup ? -pid : pid, SIGTERM)
+        }
+
+        func signalKill() {
+            let shouldSignal = stateLock.withLock { !exited && pid > 0 }
+            guard shouldSignal else { return }
+            let descendants = IntelNPU.descendantPIDs(of: pid)
+            for child in descendants { _ = kill(child, SIGKILL) }
+            let isOwnGroup = getpgid(pid) == pid
+            _ = kill(isOwnGroup ? -pid : pid, SIGKILL)
+        }
         #endif
 
-        init(process: Process) {
-            self.process = process
-        }
-
-        func attachWindowsJob() {
-            #if os(Windows)
-            guard let job = CreateJobObjectW(nil, nil) else { return }
-            var info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            info.BasicLimitInformation.LimitFlags = DWORD(0x0000_2000) // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info,
-                DWORD(MemoryLayout<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>.size)
-            )
-            guard configured else {
-                _ = CloseHandle(job)
-                return
-            }
-            let access: DWORD = 0x0100 | 0x0001 // PROCESS_SET_QUOTA | PROCESS_TERMINATE
-            guard let procHandle = OpenProcess(access, false, DWORD(process.processIdentifier)) else {
-                _ = CloseHandle(job)
-                return
-            }
-            let assigned = AssignProcessToJobObject(job, procHandle)
-            _ = CloseHandle(procHandle)
-            guard assigned else {
-                _ = CloseHandle(job)
-                return
-            }
-            jobLock.withLock { jobHandle = job }
-            #endif
-        }
-
-        func terminateWindowsJob() {
-            #if os(Windows)
-            let handle = jobLock.withLock { () -> HANDLE? in
-                let h = jobHandle
-                jobHandle = nil
-                return h
-            }
-            if let handle {
-                _ = TerminateJobObject(handle, UINT(1))
-                _ = CloseHandle(handle)
-            }
-            #endif
-        }
-
-        func closeWindowsJob() {
-            #if os(Windows)
-            let handle = jobLock.withLock { () -> HANDLE? in
-                let h = jobHandle
-                jobHandle = nil
-                return h
-            }
-            if let handle {
-                _ = CloseHandle(handle)
-            }
-            #endif
+        func closeJob() {
+            job.close()
         }
     }
 
@@ -631,12 +712,13 @@ public final class EmbeddingWorker: Embedder {
             condition.unlock()
         }
 
-        func read(until deadline: Date) -> ReadResult {
+        func read(untilUptime deadlineUptime: TimeInterval) -> ReadResult {
             condition.lock()
             defer { condition.unlock() }
             while chunks.isEmpty && !finished {
-                if Date() >= deadline { return .timedOut }
-                _ = condition.wait(until: deadline)
+                let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 { return .timedOut }
+                _ = condition.wait(until: Date(timeIntervalSinceNow: min(remaining, 1.0)))
             }
             if !chunks.isEmpty {
                 if chunks.count == 1 {
@@ -652,11 +734,13 @@ public final class EmbeddingWorker: Embedder {
         }
 
         func waitUntilFinished(timeout: TimeInterval) {
-            let deadline = Date().addingTimeInterval(timeout)
+            let deadlineUptime = ProcessInfo.processInfo.systemUptime + timeout
             condition.lock()
             defer { condition.unlock() }
-            while !finished && Date() < deadline {
-                _ = condition.wait(until: deadline)
+            while !finished {
+                let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 { break }
+                _ = condition.wait(until: Date(timeIntervalSinceNow: min(remaining, 0.25)))
             }
         }
     }

@@ -1,43 +1,59 @@
 import DigUpKit
 import Foundation
 import LlamaRuntime
+#if os(Windows)
+import WinSDK
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// `digup doctor [--json] [--fast] [--index DIR] [--models DIR] [--logs DIR]`: one-shot diagnostic and performance
-/// snapshot covering hardware/NPU probe, models, OpenVINO NPU blob cache, ffmpeg, index & failed files, saved
-/// benchmarks, measured real-world indexing costs, and recent log tails.
+/// snapshot covering hardware/NPU probe, models, OpenVINO NPU blob cache, ffmpeg, main & code index health/breakdown,
+/// disk space, structured health checks, saved benchmarks, measured real-world indexing costs, and recent log tails.
 func doctor(_ args: Arguments) throws {
+    let jsonMode = args.flags.contains("--json")
+    if jsonMode { ProtocolOutput.isolate() }
+
     let env = ProcessInfo.processInfo.environment
     let indexFolder = args.indexFolder
     let modelsFolder = args.values["--models"].map(Arguments.folderURL)
-        ?? env["DIGUP_MODELS"].flatMap { $0.isEmpty ? nil : Arguments.folderURL($0) }
+        ?? IntelNPUBootstrap.envValue("DIGUP_MODELS", in: env)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : Arguments.folderURL($0) }
         ?? ModelFiles.installed
-    let logsFolder = args.values["--logs"].map(Arguments.folderURL) ?? defaultLogsFolder(indexFolder: indexFolder)
-    let jsonMode = args.flags.contains("--json")
+    let logsFolder = args.values["--logs"].map(Arguments.folderURL)
+        ?? defaultLogsFolder(indexFolder: indexFolder, environment: env)
     let fastMode = args.flags.contains("--fast")
     let fm = FileManager.default
 
     let costs = MeasuredCosts.load(from: indexFolder)
-    let forcedDevice: String? = env["DIGUP_DEVICE"].flatMap {
-        let value = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return value.isEmpty ? nil : value
-    }
+    let forcedDevice = validatedForcedDevice(environment: env)
     let llamaHasGPU: Bool? = fastMode ? nil : LlamaEmbedder.hasGPU
     let reportedHasGPU = llamaHasGPU ?? (costs.speed?.benchmark?.gpu != nil || costs.speed?.device == "gpu")
     let activeDevice = forcedDevice ?? costs.speed?.device
         ?? (useIntelNPU ? "npu" : ((!LlamaEmbedder.cpuOnly && reportedHasGPU) ? "gpu" : "cpu"))
 
-    // 1. Intel NPU hardware + OpenVINO probe + worker bootstrap status
+    // 1. Intel NPU hardware + permission diagnostic + OpenVINO probe + worker bootstrap status
     let detectedNPU = IntelNPU.detect(environment: env)
+    let npuAccessError = detectedNPU == nil ? IntelNPU.accessError(environment: env) : nil
     let workerDir = IntelNPU.workerDirectory(environment: env)
     let workerPython = workerDir.flatMap { IntelNPU.pythonExecutable(in: $0, environment: env) }
     let stampFile = IntelNPU.installedWorkerDirectory.appendingPathComponent(".ready")
     let installedStamp = (try? String(contentsOf: stampFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let scriptSyncNeeded = IntelNPU.scriptSyncNeeded(
+        in: workerDir ?? IntelNPU.installedWorkerDirectory,
+        environment: env
+    )
     let probe: IntelNPU.ProbeResult? = (!fastMode && detectedNPU != nil && workerPython != nil)
         ? IntelNPU.probe(workerDir: workerDir, environment: env)
         : nil
 
     // 2. Models & OpenVINO NPU blob cache
-    func modelGroup(_ files: [ModelFiles.File]) -> [String: Any] {
+    func modelGroup(_ files: [ModelFiles.File]) -> (dict: [String: Any], complete: Bool, missing: [String]) {
         var present = 0
         var missingNames: [String] = []
         var partialNames: [String] = []
@@ -45,8 +61,10 @@ func doctor(_ args: Arguments) throws {
         let expectedBytes = files.reduce(Int64(0)) { $0 + $1.bytes }
         for file in files {
             let final = modelsFolder.appendingPathComponent(file.name)
-            let size = FileFetcher.size(of: final)
-            if size == file.bytes {
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: final.path, isDirectory: &isDir) && !isDir.boolValue
+            let size = exists ? FileFetcher.size(of: final) : 0
+            if exists && size == file.bytes {
                 present += 1
                 bytesOnDisk += size
             } else {
@@ -59,7 +77,7 @@ func doctor(_ args: Arguments) throws {
                 }
             }
         }
-        return [
+        let dict: [String: Any] = [
             "present": present,
             "total": files.count,
             "complete": missingNames.isEmpty,
@@ -68,26 +86,52 @@ func doctor(_ args: Arguments) throws {
             "missing": missingNames,
             "partial": partialNames,
         ]
+        return (dict, missingNames.isEmpty, missingNames)
     }
-    let ggufModels = modelGroup(ModelFiles.all)
-    let npuModels = modelGroup(ModelFiles.IntelNPU.all)
+    let ggufModelsResult = modelGroup(ModelFiles.all)
+    let npuModelsResult = modelGroup(ModelFiles.IntelNPU.all)
+    let ggufModels = ggufModelsResult.dict
+    let npuModels = npuModelsResult.dict
     let npuCache = IntelNPU.cachedStages(in: indexFolder)
     let missingStages = IntelNPU.expectedCacheStages.filter { !npuCache.stages.contains($0) }
 
-    // 3. Index health & failed files
-    var indexInfo: [String: Any] = [
-        "folder": indexFolder.path,
-        "exists": false,
-    ]
-    let mainDB = indexFolder.appendingPathComponent(IndexStore.mainFile)
-    if fm.fileExists(atPath: mainDB.path) {
+    // 3. Main & code index health, breakdown, storage, & failed files (read-only open with RW fallback)
+    struct InspectedIndex {
+        var dict: [String: Any]
+        var exists: Bool
+        var error: String?
+        var files: Int
+        var searchable: Int
+        var failed: Int
+        var vectors: Int
+    }
+
+    func inspectIndex(fileName: String) -> InspectedIndex {
+        let dbURL = indexFolder.appendingPathComponent(fileName)
+        guard fm.fileExists(atPath: dbURL.path) else {
+            return InspectedIndex(
+                dict: [
+                    "folder": indexFolder.path,
+                    "file": dbURL.path,
+                    "exists": false,
+                ],
+                exists: false, error: nil, files: 0, searchable: 0, failed: 0, vectors: 0
+            )
+        }
         let dbBytes = ["", "-wal", "-shm"].reduce(Int64(0)) { sum, suffix in
-            sum + FileFetcher.size(of: URL(fileURLWithPath: mainDB.path + suffix))
+            sum + FileFetcher.size(of: URL(fileURLWithPath: dbURL.path + suffix))
         }
         do {
-            let store = try IndexStore(directory: indexFolder)
+            let store: IndexStore
+            if let ro = try? IndexStore(directory: indexFolder, file: fileName, readOnly: true) {
+                store = ro
+            } else {
+                store = try IndexStore(directory: indexFolder, file: fileName)
+            }
             let counts = try? store.counts()
             let failed = (try? store.failedFiles(limit: 15)) ?? []
+            let breakdown = (try? store.breakdown()) ?? []
+            let storage = try? store.storageStats()
             var totalFiles = 0, searchable = 0, pending = 0, failedCount = 0, skipped = 0
             var byKind: [String: [String: Int]] = [:]
             if let counts {
@@ -102,8 +146,9 @@ func doctor(_ args: Arguments) throws {
                     }
                 }
             }
-            indexInfo = [
+            var dict: [String: Any] = [
                 "folder": indexFolder.path,
+                "file": dbURL.path,
                 "exists": true,
                 "bytes": dbBytes,
                 "files": totalFiles,
@@ -117,6 +162,7 @@ func doctor(_ args: Arguments) throws {
                 "unfinished_units": counts?.left ?? 0,
                 "vector_source": (try? store.meta("vector_source")) ?? "",
                 "by_kind": byKind,
+                "breakdown": kindBreakdownJSON(breakdown),
                 "failed_files": failed.map { item -> [String: Any] in
                     [
                         "path": item.path,
@@ -126,20 +172,35 @@ func doctor(_ args: Arguments) throws {
                     ]
                 },
             ]
+            if let storage {
+                dict["storage"] = storageStatsJSON(storage)
+            }
+            return InspectedIndex(
+                dict: dict, exists: true, error: nil,
+                files: totalFiles, searchable: searchable, failed: failedCount, vectors: counts?.vectors ?? 0
+            )
         } catch {
-            indexInfo = [
-                "folder": indexFolder.path,
-                "exists": true,
-                "bytes": dbBytes,
-                "error": "\(error)",
-            ]
+            return InspectedIndex(
+                dict: [
+                    "folder": indexFolder.path,
+                    "file": dbURL.path,
+                    "exists": true,
+                    "bytes": dbBytes,
+                    "error": "\(error)",
+                ],
+                exists: true, error: "\(error)", files: 0, searchable: 0, failed: 0, vectors: 0
+            )
         }
     }
-    let stoppedURL = StoppedFile.location(in: indexFolder)
-    if let data = try? Data(contentsOf: stoppedURL),
-       let stopped = try? JSONDecoder().decode(StoppedFile.self, from: data) {
-        indexInfo["stopped_file"] = ["path": stopped.path ?? "", "why": stopped.why]
+
+    var mainInspected = inspectIndex(fileName: IndexStore.mainFile)
+    if let stopped = StoppedFile.peek(from: indexFolder) {
+        mainInspected.dict["stopped_file"] = ["path": stopped.path ?? "", "why": stopped.why]
     }
+    let codeInspected = inspectIndex(fileName: IndexStore.codeFile)
+    let indexInfo = mainInspected.dict
+    let codeIndexInfo = codeInspected.dict
+    let diskFreeBytes = freeDiskBytes(at: indexFolder)
 
     // 4. Performance: saved benchmark + real-world tallies
     var perfInfo: [String: Any] = [
@@ -183,7 +244,7 @@ func doctor(_ args: Arguments) throws {
     perfInfo["tallies"] = talliesInfo
     if let pace = costs.pace, pace.isFinite { perfInfo["pace"] = (pace * 100).rounded() / 100 }
 
-    // 5. Log tails
+    // 5. Log tails (bounded window, dropping truncated first line)
     #if os(macOS)
     let logSources: [(String, URL)] = [
         ("app.log", indexFolder.appendingPathComponent("app.log")),
@@ -217,11 +278,125 @@ func doctor(_ args: Arguments) throws {
         ]
     }
 
+    // 6. Structured health checks (`[{id, label, status, detail, fix, action}]`)
+    var checks: [[String: Any]] = []
+    func addCheck(id: String, label: String, status: String, detail: String, fix: String, action: String? = nil) {
+        var entry: [String: Any] = [
+            "id": id,
+            "label": label,
+            "status": status,
+            "detail": detail,
+            "fix": fix,
+        ]
+        if let action { entry["action"] = action }
+        checks.append(entry)
+    }
+
+    let needNPUModels = activeDevice == "npu" || (detectedNPU != nil && probe?.available == true)
+    let modelsOK = (ggufModelsResult.complete || (activeDevice == "npu" && npuModelsResult.complete))
+        && (!needNPUModels || npuModelsResult.complete)
+    if modelsOK {
+        addCheck(id: "models", label: "AI Models", status: "ok",
+                 detail: "All required model files are present and verified.", fix: "")
+    } else {
+        var missingCount = ggufModelsResult.missing.count
+        if needNPUModels { missingCount += npuModelsResult.missing.count }
+        addCheck(id: "models", label: "AI Models", status: "warn",
+                 detail: "\(missingCount) required model \(missingCount == 1 ? "file is" : "files are") missing.",
+                 fix: "Run: digup download-model", action: "retry_model")
+    }
+
+    if let npuAccessError {
+        addCheck(id: "npu", label: "Intel NPU", status: "warn",
+                 detail: npuAccessError,
+                 fix: "Add your user to the 'render' group and sign back in.", action: "open_logs")
+    } else if detectedNPU != nil || activeDevice == "npu" {
+        if let probe, !probe.available {
+            addCheck(id: "npu", label: "Intel NPU", status: "warn",
+                     detail: probe.error ?? "Intel NPU probe failed.",
+                     fix: "Verify Intel NPU drivers and OpenVINO worker setup.", action: "open_logs")
+        } else if scriptSyncNeeded {
+            addCheck(id: "npu", label: "Intel NPU", status: "warn",
+                     detail: "Bundled digup_npu_worker.py is newer than the installed copy.",
+                     fix: "Run digup download-model --npu or restart the NPU worker to auto-sync.")
+        } else {
+            let labelName = probe?.npuName ?? detectedNPU?.name ?? "Intel NPU"
+            addCheck(id: "npu", label: "Intel NPU", status: "ok",
+                     detail: "\(labelName) ready.", fix: "")
+        }
+    }
+
+    #if canImport(AVFoundation)
+    addCheck(id: "tools", label: "Media Tools", status: "ok",
+             detail: "AVFoundation and ImageIO are available.", fix: "")
+    #else
+    let hasFFmpeg = MediaExtractorControl.ffmpegPath != nil
+    let hasFFprobe = MediaExtractorControl.ffprobePath != nil
+    if hasFFmpeg && hasFFprobe {
+        addCheck(id: "tools", label: "Media Tools", status: "ok",
+                 detail: "ffmpeg and ffprobe are available.", fix: "")
+    } else {
+        let missing = [hasFFmpeg ? nil : "ffmpeg", hasFFprobe ? nil : "ffprobe"].compactMap { $0 }.joined(separator: ", ")
+        addCheck(id: "tools", label: "Media Tools", status: "warn",
+                 detail: "Missing \(missing); audio and video extraction will be skipped.",
+                 fix: "Install ffmpeg or bundle Vendor/ffmpeg.")
+    }
+    #endif
+
+    let totalFailed = mainInspected.failed + codeInspected.failed
+    if let err = mainInspected.error ?? codeInspected.error {
+        addCheck(id: "index", label: "Index Integrity", status: "error",
+                 detail: err, fix: "Run: digup check --deep", action: "open_logs")
+    } else if totalFailed > 0 {
+        addCheck(id: "index", label: "Index Integrity", status: "warn",
+                 detail: "\(totalFailed) \(totalFailed == 1 ? "file" : "files") couldn't be read.",
+                 fix: "Run: digup retry-failed", action: "retry_failed")
+    } else if mainInspected.exists || codeInspected.exists {
+        let totalSearchable = mainInspected.searchable + codeInspected.searchable
+        let totalFiles = mainInspected.files + codeInspected.files
+        let totalVectors = mainInspected.vectors + codeInspected.vectors
+        addCheck(id: "index", label: "Index Integrity", status: "ok",
+                 detail: "\(totalSearchable)/\(totalFiles) files searchable (\(totalVectors) vectors).", fix: "")
+    } else {
+        addCheck(id: "index", label: "Index Integrity", status: "ok",
+                 detail: "No index database created yet.", fix: "")
+    }
+
+    if costs.speed?.doubtful == true {
+        addCheck(id: "benchmark", label: "Hardware Benchmark", status: "warn",
+                 detail: "Saved benchmark looked inconsistent (machine was busy).",
+                 fix: "Run: digup speed --model", action: "rerun_speed")
+    } else if costs.speed?.benchmark == nil && costs.speed?.kinds == nil {
+        addCheck(id: "benchmark", label: "Hardware Benchmark", status: "warn",
+                 detail: "No hardware speed benchmark recorded yet.",
+                 fix: "Run: digup speed --model", action: "rerun_speed")
+    } else {
+        addCheck(id: "benchmark", label: "Hardware Benchmark", status: "ok",
+                 detail: "Active device: \(activeDevice).", fix: "")
+    }
+
+    if let free = diskFreeBytes {
+        if free < 1_000_000_000 {
+            addCheck(id: "disk", label: "Disk Space", status: "error",
+                     detail: "Only \(formatByteCount(free)) free on the index volume.",
+                     fix: "Free up disk space or run: digup compact")
+        } else if free < 5_000_000_000 {
+            addCheck(id: "disk", label: "Disk Space", status: "warn",
+                     detail: "\(formatByteCount(free)) free on the index volume.",
+                     fix: "Consider freeing disk space or running: digup compact")
+        } else {
+            addCheck(id: "disk", label: "Disk Space", status: "ok",
+                     detail: "\(formatByteCount(free)) free on the index volume.", fix: "")
+        }
+    }
+
     var npuDict: [String: Any] = [
         "detected": detectedNPU != nil,
         "name": detectedNPU?.name ?? "",
         "generation": detectedNPU?.generation.rawValue ?? "",
         "pci_id": detectedNPU?.pciDeviceID ?? "",
+        "access_error": npuAccessError ?? "",
+        "script_sync_needed": scriptSyncNeeded,
         "worker_dir": workerDir?.path ?? "",
         "python": workerPython?.path ?? "",
         "runtime_stamp": installedStamp ?? "",
@@ -243,7 +418,7 @@ func doctor(_ args: Arguments) throws {
         ]
     }
 
-    let report: [String: Any] = [
+    var report: [String: Any] = [
         "event": "doctor",
         "platform": platformLabel(),
         "memory_bytes": Int64(ProcessInfo.processInfo.physicalMemory),
@@ -263,25 +438,38 @@ func doctor(_ args: Arguments) throws {
             "intel_npu": npuModels,
         ],
         "index": indexInfo,
+        "code_index": codeIndexInfo,
+        "checks": checks,
         "performance": perfInfo,
         "logs_folder": logsFolder.path,
         "logs": logsInfo,
     ]
+    if let diskFreeBytes {
+        report["disk_free_bytes"] = diskFreeBytes
+    }
 
     if jsonMode {
-        emit(report)
+        ProtocolOutput.writeJSON(report)
         return
     }
 
     // Human-readable one-shot summary
     let gpuLabel = llamaHasGPU.map(String.init) ?? "skipped (--fast)"
     print("=== DigUp Doctor ===")
-    print("platform:      \(platformLabel()) · \(formatByteCount(Int64(ProcessInfo.processInfo.physicalMemory))) RAM")
+    print("platform:      \(platformLabel()) · \(formatByteCount(Int64(ProcessInfo.processInfo.physicalMemory))) RAM"
+          + (diskFreeBytes.map { " · \(formatByteCount($0)) disk free" } ?? ""))
     print("device:        \(activeDevice)\(forcedDevice.map { " (forced via DIGUP_DEVICE=\($0))" } ?? "")")
     print("runtimes:      llama.cpp \(LlamaEmbedder.buildTag) (gpu=\(gpuLabel)) · \(IntelNPU.modelInfo.runtime)")
+    #if canImport(AVFoundation)
+    print("tools:         AVFoundation and ImageIO (built-in)")
+    #else
     print("tools:         ffmpeg=\(MediaExtractorControl.ffmpegPath ?? "missing") · ffprobe=\(MediaExtractorControl.ffprobePath ?? "missing")")
+    #endif
     if let detectedNPU {
-        print("intel npu:     \(detectedNPU.name) (\(detectedNPU.generation.rawValue))")
+        print("intel npu:     \(detectedNPU.name) (\(detectedNPU.generation.rawValue))"
+              + (scriptSyncNeeded ? " · worker script update available" : ""))
+    } else if let npuAccessError {
+        print("intel npu:     permission error (\(npuAccessError))")
     } else {
         print("intel npu:     not detected")
     }
@@ -297,19 +485,34 @@ func doctor(_ args: Arguments) throws {
     print("  gguf:        \(ggufModels["present"] ?? 0)/\(ggufModels["total"] ?? 0) (\(formatByteCount(ggufModels["bytes"] as? Int64 ?? 0)))")
     print("  intel-npu:   \(npuModels["present"] ?? 0)/\(npuModels["total"] ?? 0) (\(formatByteCount(npuModels["bytes"] as? Int64 ?? 0)))")
 
-    print("index:         \(tilde(indexFolder.path))")
-    if let err = indexInfo["error"] as? String {
-        print("  error:       \(err)")
-    } else if (indexInfo["exists"] as? Bool) == true {
-        print("  stats:       \(indexInfo["searchable"] ?? 0)/\(indexInfo["files"] ?? 0) searchable · \(indexInfo["pending"] ?? 0) pending · \(indexInfo["failed"] ?? 0) failed · \(indexInfo["vectors"] ?? 0) vectors (\(formatByteCount(indexInfo["bytes"] as? Int64 ?? 0)))")
-        if let failedList = indexInfo["failed_files"] as? [[String: Any]], !failedList.isEmpty {
-            print("  failed files:")
-            for item in failedList.prefix(5) {
-                print("    - [\(item["kind"] ?? "?")] \(item["name"] ?? "?"): \(item["detail"] ?? "no detail")")
+    func printIndexSummary(_ title: String, _ info: [String: Any]) {
+        print("\(title)\(tilde(info["file"] as? String ?? indexFolder.path))")
+        if let err = info["error"] as? String {
+            print("  error:       \(err)")
+        } else if (info["exists"] as? Bool) == true {
+            print("  stats:       \(info["searchable"] ?? 0)/\(info["files"] ?? 0) searchable · \(info["pending"] ?? 0) pending · \(info["failed"] ?? 0) failed · \(info["vectors"] ?? 0) vectors (\(formatByteCount(info["bytes"] as? Int64 ?? 0)))")
+            if let failedList = info["failed_files"] as? [[String: Any]], !failedList.isEmpty {
+                print("  failed files:")
+                for item in failedList.prefix(5) {
+                    print("    - [\(item["kind"] ?? "?")] \(item["name"] ?? "?"): \(item["detail"] ?? "no detail")")
+                }
             }
+        } else {
+            print("  stats:       no index database yet")
         }
-    } else {
-        print("  stats:       no index database yet")
+    }
+    printIndexSummary("index:         ", indexInfo)
+    if (codeIndexInfo["exists"] as? Bool) == true {
+        printIndexSummary("code index:    ", codeIndexInfo)
+    }
+
+    print("checks:")
+    for check in checks {
+        let status = (check["status"] as? String ?? "ok").uppercased().padding(toLength: 5, withPad: " ", startingAt: 0)
+        let label = check["label"] as? String ?? ""
+        let detail = check["detail"] as? String ?? ""
+        let fix = check["fix"] as? String ?? ""
+        print("  [\(status)] \(label): \(detail)\(fix.isEmpty ? "" : " → \(fix)")")
     }
 
     if let bench = costs.speed?.benchmark {
@@ -348,13 +551,60 @@ func doctor(_ args: Arguments) throws {
     }
 }
 
-private func defaultLogsFolder(indexFolder: URL) -> URL {
+private func freeDiskBytes(at url: URL) -> Int64? {
+    let fm = FileManager.default
+    var probe = url
+    while !fm.fileExists(atPath: probe.path) {
+        let parent = probe.deletingLastPathComponent()
+        if parent.path == probe.path { break }
+        probe = parent
+    }
+    #if os(macOS)
+    if let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+        if let important = values.volumeAvailableCapacityForImportantUsage { return important }
+        if let avail = values.volumeAvailableCapacity { return Int64(avail) }
+    }
+    #elseif os(Linux)
+    var st = statvfs()
+    if statvfs(probe.path, &st) == 0 {
+        let blockSize = UInt64(st.f_frsize > 0 ? st.f_frsize : st.f_bsize)
+        let bytes = UInt64(st.f_bavail).multipliedReportingOverflow(by: blockSize)
+        if !bytes.overflow && bytes.partialValue <= UInt64(Int64.max) {
+            return Int64(bytes.partialValue)
+        }
+    }
+    #elseif os(Windows)
+    var native = probe.path.replacingOccurrences(of: "/", with: "\\")
+    if native.count >= 3, native.first == "\\",
+       native[native.index(native.startIndex, offsetBy: 2)] == ":" {
+        native.removeFirst()
+    }
+    var freeAvail = ULARGE_INTEGER()
+    let ok = native.withCString(encodedAs: UTF16.self) { path in
+        GetDiskFreeSpaceExW(path, &freeAvail, nil, nil)
+    }
+    if ok && freeAvail.QuadPart <= UInt64(Int64.max) {
+        return Int64(freeAvail.QuadPart)
+    }
+    #endif
+    if let attrs = try? fm.attributesOfFileSystem(forPath: probe.path),
+       let num = attrs[.systemFreeSize] as? NSNumber {
+        return num.int64Value
+    }
+    return nil
+}
+
+private func defaultLogsFolder(indexFolder: URL, environment: [String: String]) -> URL {
     #if os(Windows)
-    let local = ProcessInfo.processInfo.environment["LOCALAPPDATA"]
-        .map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AppData/Local")
+    let local = IntelNPUBootstrap.envValue("LOCALAPPDATA", in: environment)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AppData/Local")
     return local.appendingPathComponent("com.abdurrahim.DigUp/logs")
     #elseif os(Linux)
-    let data = ProcessInfo.processInfo.environment["XDG_DATA_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+    let data = IntelNPUBootstrap.envValue("XDG_DATA_HOME", in: environment)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share")
     return data.appendingPathComponent("com.abdurrahim.DigUp/logs")
     #else
@@ -382,14 +632,28 @@ private func platformLabel() -> String {
     return "\(os)-\(arch)"
 }
 
+/// Reads at most a bounded 32 KiB tail from `url`, dropping any truncated leading partial line when seeking past offset 0.
 private func tailLines(of url: URL, maxLines: Int) -> [String] {
     guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
     defer { try? handle.close() }
     let size = (try? handle.seekToEnd()) ?? 0
     guard size > 0 else { return [] }
-    let window: UInt64 = 32 * 1024
-    if size > window { try? handle.seek(toOffset: size - window) } else { try? handle.seek(toOffset: 0) }
-    let data = (try? handle.readToEnd()) ?? Data()
+    let window = 32 * 1024
+    let sought = size > UInt64(window)
+    if sought {
+        try? handle.seek(toOffset: size - UInt64(window))
+    } else {
+        try? handle.seek(toOffset: 0)
+    }
+    var data = (try? handle.read(upToCount: window)) ?? Data()
+    if sought, let firstNewline = data.firstIndex(of: 0x0A) {
+        let nextIndex = data.index(after: firstNewline)
+        if nextIndex < data.endIndex {
+            data = data[nextIndex...]
+        } else {
+            return []
+        }
+    }
     let text = String(decoding: data, as: UTF8.self)
     return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         .map(String.init)

@@ -35,16 +35,23 @@ enum PDFium {
         }
     }
 
+    /// Cap extracted text per PDF page to prevent OOM on maliciously crafted pages.
+    static let maxPageCharacters: Int32 = 500_000
+    /// Cap PDF metadata strings at 64 KB.
+    static let maxMetaBytes: CUnsignedLong = 65_536
+
     /// The page's text in reading order, lines ending in "\n".
     static func text(of page: FPDF_PAGE) -> String {
         guard let textPage = FPDFText_LoadPage(page) else { return "" }
         defer { FPDFText_ClosePage(textPage) }
-        let count = FPDFText_CountChars(textPage)
-        guard count > 0 else { return "" }
+        let rawCount = FPDFText_CountChars(textPage)
+        guard rawCount > 0 else { return "" }
+        let count = min(rawCount, maxPageCharacters)
         var buffer = [UInt16](repeating: 0, count: Int(count) + 1)
         let written = FPDFText_GetText(textPage, 0, count, &buffer)
         guard written > 1 else { return "" }
-        return String(decoding: buffer[0..<Int(written - 1)], as: UTF16.self)
+        let length = min(Int(written) - 1, buffer.count)
+        return String(decoding: buffer[0..<length], as: UTF16.self)
             .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
@@ -103,10 +110,13 @@ enum PDFium {
     /// A metadata string ("Title", "Author"…), or nil when there's none.
     static func meta(_ document: FPDF_DOCUMENT, _ tag: String) -> String? {
         let size = FPDF_GetMetaText(document, tag, nil, 0)
-        guard size > 2 else { return nil }
-        var buffer = [UInt16](repeating: 0, count: Int(size) / 2)
-        _ = FPDF_GetMetaText(document, tag, &buffer, size)
-        let text = String(decoding: buffer.prefix { $0 != 0 }, as: UTF16.self)
+        guard size > 2, size <= maxMetaBytes else { return nil }
+        var buffer = [UInt16](repeating: 0, count: (Int(size) + 1) / 2)
+        let written = FPDF_GetMetaText(document, tag, &buffer, CUnsignedLong(buffer.count * 2))
+        guard written > 2 else { return nil }
+        let units = min(buffer.count, Int(written) / 2)
+        let text = String(decoding: buffer[0..<units].prefix { $0 != 0 }, as: UTF16.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
 }
@@ -162,7 +172,8 @@ extension PDFExtractor {
             throw ExtractError.unreadable("no page \(number)")
         }
         let image = try PDFium.withDocument(url) { document -> RGBImage in
-            guard let page = FPDF_LoadPage(document, Int32(number - 1)) else {
+            let total = Int(FPDF_GetPageCount(document))
+            guard number <= total, let page = FPDF_LoadPage(document, Int32(number - 1)) else {
                 throw ExtractError.unreadable("no page \(number)")
             }
             defer { FPDF_ClosePage(page) }

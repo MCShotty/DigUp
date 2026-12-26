@@ -4,7 +4,9 @@
       "deb": {
         "depends": [
           "libcurl4t64 | libcurl4",
-          "libgomp1"
+          "libgomp1",
+          "xdg-utils",
+          "zlib1g"
         ],
         "recommends": [
           "libvulkan1"

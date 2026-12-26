@@ -56,6 +56,20 @@ import Musl
         #expect(Rules.classify(file, values: nil, options: options) == .index(.doc))
     }
 
+    @Test func secretsAreExcludedInEveryMode() {
+        for name in ["passwords.txt", "Password.docx", "secrets.md", "credentials.yaml", "prod.pem",
+                     "id_rsa", ".env.local", "passwords.ts", "secret-photo.jpg"] {
+            let url = folder.appendingPathComponent(name)
+            for includeCode in [false, true] {
+                var options = IndexOptions()
+                options.includeCode = includeCode
+                #expect(Rules.classify(url, values: nil, options: options) == .skip("key or password file"))
+                options.code = true
+                #expect(Rules.classifyCode(url, options: options) == .skip("key or password file"))
+            }
+        }
+    }
+
     @Test func machineNames() {
         #expect(Rules.looksMachineNamed("clip_000123"))
         #expect(Rules.looksMachineNamed("frame-0042"))
@@ -256,4 +270,34 @@ import Musl
         #expect(Rules.classifyCode(fifo, options: IndexOptions()) == .index(.code))
     }
     #endif
+
+    @Test func isWalkedAllowsReIncludedSubfoldersInsideExcludedParent() {
+        let home = "/Users/me"
+        let excluded = ["/Users/me/Downloads/Media", "/Users/me/Downloads/Media/Courses/Old"]
+        let courses = "/Users/me/Downloads/Media/Courses"
+        // From Downloads, Media is excluded.
+        #expect(!Rules.isWalked("/Users/me/Downloads/Media/film.mp4", root: "/Users/me/Downloads", home: home, excluded: excluded))
+        // From explicitly chosen Courses inside Media, parent Media exclusion does NOT apply, while child Old exclusion still applies.
+        #expect(Rules.isWalked("/Users/me/Downloads/Media/Courses/week1.pdf", root: courses, home: home, excluded: excluded))
+        #expect(!Rules.isWalked("/Users/me/Downloads/Media/Courses/Old/old.pdf", root: courses, home: home, excluded: excluded))
+    }
+
+    @Test func datasetFoldersFiltersPerKindWithoutDroppingPersonalPhotos() {
+        let clips = (0..<310).map { (folder: "/x/mixed", stem: String(format: "clip_%06d", $0), kind: FileKind.audio) }
+        let photos = [
+            (folder: "/x/mixed", stem: "family_dinner", kind: FileKind.image),
+            (folder: "/x/mixed", stem: "vacation_kyoto", kind: FileKind.image),
+        ]
+        let result = Rules.datasetFolderKinds(clips + photos, roots: [])
+        #expect(result.counts == ["/x/mixed": 310])
+        #expect(result.folderKinds == ["/x/mixed": [.audio]])
+        #expect(result.folderKinds["/x/mixed"]?.contains(.image) == false)
+    }
+
+    @Test func epubIsDocumentAndCodeSkippedFolderNamesIsPublic() {
+        let book = folder.appendingPathComponent("novel.epub")
+        #expect(Rules.classify(book, values: nil, options: IndexOptions()) == .index(.doc))
+        #expect(Rules.codeSkippedFolderNames.contains("vendor"))
+        #expect(Rules.codeSkippedFolderNames.contains("target"))
+    }
 }

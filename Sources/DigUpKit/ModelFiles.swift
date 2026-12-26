@@ -84,7 +84,7 @@ public enum ModelFiles {
             )
         }
 
-        /// Text backbone (INT8 symmetric per-channel, rotary fixed for OpenVINO) + fusion graphs + tokenizer.
+        /// Text backbone (INT8 symmetric per-channel, rotary fixed for OpenVINO) + tokenizer (text-only queries/docs).
         public static let textFiles: [File] = [
             pinned(
                 localName: "tokenizer.json",
@@ -118,6 +118,10 @@ public enum ModelFiles {
                 repository: textRepository,
                 revision: textRevision
             ),
+        ]
+
+        /// Multimodal fusion graphs pairing vision/audio encoder outputs with the text backbone.
+        public static let fusionFiles: [File] = [
             pinned(
                 localName: "model_image_70.onnx",
                 remotePath: "onnx/model_image_70.onnx",
@@ -193,20 +197,33 @@ public enum ModelFiles {
         ]
 
         /// All 12 pinned OpenVINO ONNX files for full multimodal Intel NPU embedding.
-        public static let all: [File] = textFiles + visionFiles + audioFiles
+        public static let all: [File] = textFiles + fusionFiles + visionFiles + audioFiles
 
         /// Returns the `intel-npu` model directory once all required OpenVINO ONNX files are present on disk.
         public static func locate(in folders: [URL],
                                   textOnly: Bool = false,
                                   environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
             let required = textOnly ? textFiles : all
-            if let explicit = environment["DIGUP_NPU_MODEL"],
-               !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return locate(in: folders, required: required, environment: environment)
+        }
+
+        static func locate(in folders: [URL],
+                           required: [File],
+                           environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+            if let explicit = IntelNPUBootstrap.envValue("DIGUP_NPU_MODEL", in: environment)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
                 let dir = URL(fileURLWithPath: explicit)
-                let names = required.map { URL(fileURLWithPath: $0.name).lastPathComponent }
-                if names.allSatisfy({ FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
-                    return dir
+                let fm = FileManager.default
+                let ok = required.allSatisfy { file in
+                    let candidate = dir.appendingPathComponent(URL(fileURLWithPath: file.name).lastPathComponent)
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else {
+                        return false
+                    }
+                    return FileFetcher.size(of: candidate) > 0
                 }
+                if ok { return dir }
             }
             for folder in folders {
                 if ModelFiles.missing(in: folder, files: required).isEmpty {
@@ -223,12 +240,14 @@ public enum ModelFiles {
     /// The Hugging Face hub cache root (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`),
     /// ignoring empty environment variables.
     public static func huggingFaceHub(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
-        if let cache = environment["HF_HUB_CACHE"],
-           !cache.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let cache = IntelNPUBootstrap.envValue("HF_HUB_CACHE", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !cache.isEmpty {
             return URL(fileURLWithPath: cache)
         }
-        if let home = environment["HF_HOME"],
-           !home.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let home = IntelNPUBootstrap.envValue("HF_HOME", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !home.isEmpty {
             return URL(fileURLWithPath: home).appendingPathComponent("hub")
         }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/hub")
@@ -257,9 +276,15 @@ public enum ModelFiles {
         return size == file.bytes ? url : nil
     }
 
-    /// The files that aren't in `folder` yet. Only verified files get their final name, so being there is enough.
+    /// The files that aren't in `folder` yet at their exact expected byte size (rejecting directories and truncated files).
     public static func missing(in folder: URL, files: [File] = all) -> [File] {
-        files.filter { !FileManager.default.fileExists(atPath: folder.appendingPathComponent($0.name).path) }
+        let fm = FileManager.default
+        return files.filter { file in
+            let url = folder.appendingPathComponent(file.name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return true }
+            return FileFetcher.size(of: url) != file.bytes
+        }
     }
 
     /// The SHA-256 of a file as lowercase hex, read in 8 MB pieces (a 555 MB file takes about half a second).

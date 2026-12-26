@@ -10,27 +10,40 @@ function recordShortcut(say, done, onCancel) {
   const superKey = /Win/i.test(navigator.platform || "") ? "the Windows key"
     : /Mac/i.test(navigator.platform || "") ? "Command" : "Super";
   let finished = false;
+  let holdSettled = false;
   say("Press the new shortcut. Esc keeps the one you have.");
-  call("hold_hotkey", { held: true }).catch(() => {});
+  const holdPromise = (async () => {
+    try { await call("hold_hotkey", { held: true }); } catch {}
+    holdSettled = true;
+  })();
+
+  const releaseHold = (immediate = false) => {
+    if (holdSettled || immediate) {
+      call("hold_hotkey", { held: false }).catch(() => {});
+      return;
+    }
+    holdPromise.then(() => call("hold_hotkey", { held: false }).catch(() => {}));
+  };
 
   const detach = () => {
     document.removeEventListener("keydown", pressed, true);
     window.removeEventListener("blur", left);
-    window.removeEventListener("pagehide", left);
-    window.removeEventListener("beforeunload", left);
+    window.removeEventListener("pagehide", unloaded);
+    window.removeEventListener("beforeunload", unloaded);
   };
 
-  const finish = (accelerator) => {
+  const finish = (accelerator, { immediateRelease = false } = {}) => {
     if (finished) return;
     finished = true;
     detach();
     if (!accelerator) {
-      call("hold_hotkey", { held: false }).catch(() => {});   // the one there was, if it's still the one
+      releaseHold(immediateRelease);   // the one there was, if it's still the one
       done?.(null, null);
       onCancel?.();
       return;
     }
     (async () => {
+      if (!holdSettled) await holdPromise;
       let shown = null, problem = null;
       try {
         shown = await call("set_hotkey", { hotkey: accelerator });
@@ -47,9 +60,23 @@ function recordShortcut(say, done, onCancel) {
     event.preventDefault();
     event.stopPropagation();   // the page's own keys (setup's Enter) wait
     if (event.repeat) return;
-    if (event.key === "Escape") return finish(null);
+    // AltGr on European keyboards synthesizes Ctrl+Alt on Windows; never capture it as a shortcut modifier.
+    if (event.key === "AltGraph") return;
+    if (event.getModifierState?.("AltGraph")) {
+      say(`AltGr can't be used in a shortcut. Use Ctrl, Alt or ${superKey}.`);
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) return finish(null);
+      say("Escape can't be used with modifiers. Press Esc alone to keep the current shortcut.");
+      return;
+    }
+    if (isModifierCode(event.code)) return;   // a modifier alone, so far
     const key = shortcutKeyName(event.code);
-    if (!key) return;   // a modifier alone, so far
+    if (!key) {
+      say(`That key can't be used in a shortcut. Try a letter, number, or Space with Ctrl, Alt or ${superKey}.`);
+      return;
+    }
     if (!event.ctrlKey && !event.altKey && !event.metaKey) {
       say(`Add Ctrl, Alt or ${superKey}, so that typing doesn't open the panel.`);
       return;
@@ -59,18 +86,29 @@ function recordShortcut(say, done, onCancel) {
   };
 
   const left = () => finish(null);
+  const unloaded = () => finish(null, { immediateRelease: true });
   document.addEventListener("keydown", pressed, true);
   window.addEventListener("blur", left);
-  window.addEventListener("pagehide", left);
-  window.addEventListener("beforeunload", left);
+  window.addEventListener("pagehide", unloaded);
+  window.addEventListener("beforeunload", unloaded);
   return left;
 }
 
-/// A key's name as shortcuts spell it ("D", "5", "Space", "F5", "Up"), from where it is on the keyboard; none for a
-/// modifier.
+const MODIFIER_CODES = new Set([
+  "ControlLeft", "ControlRight", "AltLeft", "AltRight", "ShiftLeft", "ShiftRight",
+  "MetaLeft", "MetaRight", "OSLeft", "OSRight", "AltGraph", "CapsLock", "NumLock", "ScrollLock",
+]);
+
+function isModifierCode(code) {
+  return !code || MODIFIER_CODES.has(code);
+}
+
+/// A key's name as shortcuts spell it ("D", "5", "Space", "F5", "Up", "Numpad1"), from where it is on the keyboard;
+/// none for an unsupported or modifier key.
 function shortcutKeyName(code) {
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit\d$/.test(code)) return code.slice(5);
+  if (/^Numpad\d$/.test(code)) return code;
   if (/^F\d{1,2}$/.test(code)) return code;
   const names = { Space: "Space", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
                   Enter: "Enter", Tab: "Tab", Backspace: "Backspace", Delete: "Delete", Home: "Home", End: "End",

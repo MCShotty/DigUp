@@ -9,14 +9,19 @@ import WinSDK
 /// PC for thirty times slower than it was.
 enum SystemLoad {
     /// The processors' busy and total time since the machine started (any unit, the same for both), and this process's
-    /// own processor seconds, at `time`.
+    /// own processor seconds, at monotonic `time`.
     struct Sample {
-        let busy, total, own: Double
-        let time: Date
+        #if os(Windows) || os(Linux)
+        let busy, total: Double
+        #else
+        let userTicks, systemTicks, idleTicks, niceTicks: UInt32
+        #endif
+        let own: Double
+        let time: TimeInterval
     }
 
     static func sample() -> Sample? {
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         #if os(Windows)
         var idle = FILETIME(), kernel = FILETIME(), user = FILETIME()
         var created = FILETIME(), exited = FILETIME(), ownKernel = FILETIME(), ownUser = FILETIME()
@@ -44,8 +49,9 @@ enum SystemLoad {
         }
         guard result == KERN_SUCCESS else { return nil }
         let ticks = info.cpu_ticks
-        let busy = Double(ticks.0) + Double(ticks.1) + Double(ticks.3), idle = Double(ticks.2)   // user, system, nice
-        return Sample(busy: busy, total: busy + idle, own: ownSeconds(), time: now)
+        // Store raw UInt32 ticks so wrapping deltas (`&-`) stay accurate after ~31 days of uptime on 16-core Macs.
+        return Sample(userTicks: ticks.0, systemTicks: ticks.1, idleTicks: ticks.2, niceTicks: ticks.3,
+                      own: ownSeconds(), time: now)
         #endif
     }
 
@@ -64,9 +70,19 @@ enum SystemLoad {
 
     /// Processors' worth of work other programs did between two samples (1 is one processor kept busy throughout).
     static func others(from start: Sample, to end: Sample) -> Double {
-        let wall = end.time.timeIntervalSince(start.time), total = end.total - start.total
+        let wall = end.time - start.time
+        #if os(Windows) || os(Linux)
+        let deltaBusy = end.busy - start.busy
+        let total = end.total - start.total
+        #else
+        let deltaBusy = Double(end.userTicks &- start.userTicks)
+            + Double(end.systemTicks &- start.systemTicks)
+            + Double(end.niceTicks &- start.niceTicks)
+        let deltaIdle = Double(end.idleTicks &- start.idleTicks)
+        let total = deltaBusy + deltaIdle
+        #endif
         guard wall > 0, total > 0 else { return 0 }
-        let busy = (end.busy - start.busy) / total * Double(ProcessInfo.processInfo.activeProcessorCount)
+        let busy = deltaBusy / total * Double(ProcessInfo.processInfo.activeProcessorCount)
         return max(0, busy - (end.own - start.own) / wall)
     }
 
@@ -76,10 +92,10 @@ enum SystemLoad {
     /// Waits until other programs have kept under `quiet` for the last three seconds, at most `limit` seconds. Says how
     /// long it waited, whether the machine settled, and the least work other programs did over three seconds meanwhile.
     static func waitForQuiet(limit: Double) -> (waited: Double, settled: Bool, calmest: Double?) {
-        let started = Date()
+        let started = ProcessInfo.processInfo.systemUptime
         guard var last = sample() else { return (0, true, nil) }
         var recent: [Double] = [], calmest: Double?
-        while Date().timeIntervalSince(started) < limit {
+        while ProcessInfo.processInfo.systemUptime - started < limit {
             Thread.sleep(forTimeInterval: 1)
             guard let next = sample() else { break }
             recent = (recent + [others(from: last, to: next)]).suffix(3)
@@ -87,8 +103,8 @@ enum SystemLoad {
             guard recent.count == 3 else { continue }
             let average = recent.reduce(0, +) / 3
             calmest = min(calmest ?? average, average)
-            if average < quiet { return (Date().timeIntervalSince(started), true, calmest) }
+            if average < quiet { return (ProcessInfo.processInfo.systemUptime - started, true, calmest) }
         }
-        return (Date().timeIntervalSince(started), false, calmest)
+        return (ProcessInfo.processInfo.systemUptime - started, false, calmest)
     }
 }

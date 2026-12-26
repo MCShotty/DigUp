@@ -195,7 +195,8 @@ public final class Indexer {
         let queue = try store.pending(limit: limit, only: ids)
         var states: [String: Int] = [:]
         var done = 0
-        try process(Self.batches(queue).map { Job(files: $0) }, shouldStop: shouldStop, onStart: onStart) { _, job, results, seconds in
+        let jobs = Self.batches(queue, firstSingle: worker == nil).map { Job(files: $0) }
+        try process(jobs, shouldStop: shouldStop, onStart: onStart) { _, job, results, seconds in
             for (offset, file) in job.files.enumerated() {
                 let (state, note) = results[offset]
                 states[state, default: 0] += 1
@@ -237,7 +238,20 @@ public final class Indexer {
         let unfinished = try store.unfinished()
         guard !unfinished.isEmpty else { return [:] }
 
-        defer { flushMeasuredCosts() }
+        var ahead: (fileID: Int64, step: Range<Int>, batch: PendingBatch)?
+        func dropAhead() {
+            guard let pending = ahead else { return }
+            ahead = nil
+            pending.batch.cancel()
+            let discarded = pending.batch.wait()
+            if discarded.createdFolder {
+                try? FileManager.default.removeItem(at: discarded.folder)
+            }
+        }
+        defer {
+            dropAhead()
+            flushMeasuredCosts()
+        }
 
         // Compute initial unit estimate across all unfinished files; grows smoothly if a file's `read_end` was
         // underestimated (e.g. schema-4 char heuristic).
@@ -260,8 +274,8 @@ public final class Indexer {
         // Cache extracted document chunks across consecutive steps of the same `.doc` file (O(N) instead of O(N²)).
         var cachedDoc: CachedDoc?
 
-        for plan in filePlans {
-            cachedDoc = nil
+        for (planIndex, plan) in filePlans.enumerated() {
+            if cachedDoc?.id != plan.file.id { cachedDoc = nil }
             var start = plan.start
             var plannedEnd = plan.end
             let file = plan.file
@@ -272,15 +286,47 @@ public final class Indexer {
                 let started = Date()
                 onStart(file)
 
-                jobsPrepared += 1
-                let folder = scratch.appendingPathComponent("batch-\(jobsPrepared)")
-                defer { try? FileManager.default.removeItem(at: folder) }
-
                 let prepared: Prepared
-                if file.kind == .doc {
-                    prepared = prepareLongDocStep(file, step: step, into: folder, cache: &cachedDoc)
+                if let pending = ahead, pending.fileID == file.id, pending.step == step {
+                    ahead = nil
+                    prepared = pending.batch.wait()
                 } else {
-                    prepared = Self.prepare(Job(files: [file], step: step), options: options, into: folder)
+                    dropAhead()
+                    if file.kind == .doc {
+                        jobsPrepared += 1
+                        let folder = scratch.appendingPathComponent("batch-\(jobsPrepared)")
+                        prepared = Self.prepareLongDocStep(file, step: step, options: options, into: folder,
+                                                           cache: cachedDoc, cancel: nil)
+                    } else {
+                        prepared = prepare(Job(files: [file], step: step)).wait()
+                    }
+                }
+                if let extracted = prepared.cachedDoc { cachedDoc = extracted }
+                defer {
+                    if prepared.createdFolder {
+                        try? FileManager.default.removeItem(at: prepared.folder)
+                    }
+                }
+
+                // Overlap preparing the next PDF step (or the next unfinished file's first step) with embedding this
+                // step on the worker. Subsequent steps of an already-cached `.doc` are O(1) memory slices, so skip
+                // background dispatch for them.
+                if !shouldStop() {
+                    let nextStepStart = start + size
+                    if nextStepStart < plannedEnd {
+                        if file.kind == .pdf {
+                            let nextStep = nextStepStart..<(nextStepStart + size)
+                            ahead = (file.id, nextStep, prepare(Job(files: [file], step: nextStep)))
+                        }
+                    } else if planIndex + 1 < filePlans.count {
+                        let nextPlan = filePlans[planIndex + 1]
+                        let nextStep = nextPlan.start..<(nextPlan.start + nextPlan.size)
+                        if nextPlan.file.kind == .doc {
+                            ahead = (nextPlan.file.id, nextStep, prepareLongDoc(nextPlan.file, step: nextStep))
+                        } else {
+                            ahead = (nextPlan.file.id, nextStep, prepare(Job(files: [nextPlan.file], step: nextStep)))
+                        }
+                    }
                 }
 
                 let modelWasRunning = worker != nil
@@ -332,33 +378,44 @@ public final class Indexer {
         return states
     }
 
-    private struct CachedDoc {
+    struct CachedDoc: Sendable {
         let id: Int64
         let chunks: [String]
         let characters: Int
     }
 
+    private func prepareLongDoc(_ file: FileRecord, step: Range<Int>) -> PendingBatch {
+        let pending = PendingBatch()
+        jobsPrepared += 1
+        let (options, folder, cancel) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"),
+                                         pending.cancelToken)
+        preparing.async {
+            pending.fulfill(Self.prepareLongDocStep(file, step: step, options: options, into: folder,
+                                                    cache: nil, cancel: cancel))
+        }
+        return pending
+    }
+
     /// Prepares one chunk step of a long `.doc`, extracting and chunking the file at most once per `finishLongFiles` pass.
-    private func prepareLongDocStep(_ file: FileRecord, step: Range<Int>, into folder: URL,
-                                    cache: inout CachedDoc?) -> Prepared {
+    private static func prepareLongDocStep(_ file: FileRecord, step: Range<Int>, options: IndexOptions, into folder: URL,
+                                           cache: CachedDoc?, cancel: CancelToken?) -> Prepared {
         var prepared = Prepared(batch: [file], step: step, folder: folder)
+        if cancel?.isCancelled == true { return prepared }
         Self.startReading(file.path)
         defer { Self.clearReading() }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let extracted: CachedDoc
             if let existing = cache, existing.id == file.id {
                 extracted = existing
             } else {
                 let text = try DocExtractor.text(of: URL(fileURLWithPath: file.path))
                 let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
-                let fresh = CachedDoc(id: file.id, chunks: chunks, characters: text.count)
-                cache = fresh
-                extracted = fresh
+                extracted = CachedDoc(id: file.id, chunks: chunks, characters: text.count)
             }
+            prepared.cachedDoc = extracted
             let read = step.clamped(to: 0..<min(extracted.chunks.count, options.maxChunks))
-            prepared.payload = .doc(chunks: Array(extracted.chunks[read]), read: read,
-                                    total: extracted.chunks.count, characters: extracted.characters)
+            prepared.payload = .docs([ReadyDoc(slot: 0, chunks: Array(extracted.chunks[read]), read: read,
+                                               total: extracted.chunks.count, characters: extracted.characters)])
         } catch let error as ExtractError {
             if case .leftOut = error {
                 prepared.outcomes[0] = Outcome(state: "skipped", detail: "\(error)")
@@ -391,11 +448,16 @@ public final class Indexer {
                          committed: (Int, Job, [(String, String?)], Double) -> Void,
                          skip: (Job) -> Bool = { _ in false }) throws {
         var ahead: (index: Int, batch: PendingBatch)?
+        func cleanup(_ prepared: Prepared) {
+            if prepared.createdFolder {
+                try? FileManager.default.removeItem(at: prepared.folder)
+            }
+        }
         defer {
             // A job prepared for a run that stopped early: cancel it so pending work aborts fast, then clean its folder.
             if let ahead {
                 ahead.batch.cancel()
-                try? FileManager.default.removeItem(at: ahead.batch.wait().folder)
+                cleanup(ahead.batch.wait())
             }
             flushMeasuredCosts()
         }
@@ -404,7 +466,7 @@ public final class Indexer {
             if skip(job) {
                 if let pending = ahead, pending.index == index {
                     pending.batch.cancel()
-                    try? FileManager.default.removeItem(at: pending.batch.wait().folder)
+                    cleanup(pending.batch.wait())
                     ahead = nil
                 }
                 continue
@@ -418,13 +480,13 @@ public final class Indexer {
             } else {
                 if let pending = ahead {
                     pending.batch.cancel()
-                    try? FileManager.default.removeItem(at: pending.batch.wait().folder)
+                    cleanup(pending.batch.wait())
                     ahead = nil
                 }
                 currentBatch = prepare(job)
             }
             let prepared = currentBatch.wait()
-            defer { try? FileManager.default.removeItem(at: prepared.folder) }
+            defer { cleanup(prepared) }
             // Prefetch the next non-skipped job while this one commits.
             if let nextIndex = ((index + 1)..<jobs.count).first(where: { !skip(jobs[$0]) }) {
                 ahead = (nextIndex, prepare(jobs[nextIndex]))
@@ -458,11 +520,16 @@ public final class Indexer {
             guard let state = results.first?.0, state == "done" || state == "partial", !pages.isEmpty else { return }
             let embedded = pages.filter { $0.imagePath != nil || $0.garbled != nil || SearchText.hasProse($0.text) }.count
             if embedded > 0 { measured.add("pdfPage", units: Double(pages.count), seconds: seconds) }
-        case .doc(let chunks, _, _, _):
-            guard let state = results.first?.0, state == "done" || state == "partial" else { return }
+        case .docs(let ready):
             // Chunks with a vector: a data dump's go to keyword search only and take next to nothing, which isn't
             // what a chunk of prose costs (the estimate can't tell them apart from a file's size).
-            let worded = chunks.filter(SearchText.hasProse).count
+            var worded = 0
+            for entry in ready where entry.slot < results.count {
+                let state = results[entry.slot].0
+                if state == "done" || state == "partial" {
+                    worded += entry.chunks.filter(SearchText.hasProse).count
+                }
+            }
             if worded > 0 { measured.add("docChunk", units: Double(worded), seconds: seconds) }
         case .audio(let pieces, let duration):
             guard results.first?.0 == "done", !pieces.isEmpty, duration > 0 else { return }
@@ -470,31 +537,52 @@ public final class Indexer {
         case .video(let frames, let sound, let duration):
             guard results.first?.0 == "done", (!frames.isEmpty || !sound.isEmpty), duration > 0 else { return }
             measured.add("videoSecond", units: duration, seconds: seconds)
-        case .code(let file):
-            guard results.first?.0 == "done" else { return }
-            let worded = file.pieces.filter { SearchText.hasWords($0.text) }.count
+        case .codes(let ready):
+            var worded = 0
+            for entry in ready where entry.slot < results.count && results[entry.slot].0 == "done" {
+                worded += entry.file.pieces.filter { SearchText.hasWords($0.text) }.count
+            }
             if worded > 0 { measured.add("codeStretch", units: Double(worded), seconds: seconds) }
         case .nothing: break
         }
     }
 
-    /// Files read and embedded together (images 8 at a time, other files one by one), or one step of a long file
-    /// (`step`: the pages of a PDF or the chunks of a document to read, from 0). The first step comes with the file.
+    /// Files read and embedded together (images 8 at a time, small docs/code up to 16 at a time, larger files one by
+    /// one), or one step of a long file (`step`: the pages of a PDF or the chunks of a document to read, from 0).
     struct Job: Sendable {
         let files: [FileRecord]
         var step: Range<Int>?
     }
 
-    /// Images and screenshots go to the model 8 at a time; other files one by one.
-    static func batches(_ queue: [FileRecord]) -> [[FileRecord]] {
+    private static let smallTextBatchMaxFiles = 16
+    private static let smallTextBatchMaxFileBytes: Int64 = 16 * 1024
+    private static let smallTextBatchMaxTotalBytes: Int64 = 48 * 1024
+
+    /// Images and screenshots go to the model 8 at a time; consecutive small `.doc`/`.code` files batch up to 16
+    /// files (~48 KB) per RPC & transaction once the model is warm; other files run one by one.
+    static func batches(_ queue: [FileRecord], firstSingle: Bool = false) -> [[FileRecord]] {
         var batches: [[FileRecord]] = []
         var index = 0
         while index < queue.count {
-            var batch = [queue[index]]
-            if batch[0].kind == .image || batch[0].kind == .screenshot {
+            let first = queue[index]
+            var batch = [first]
+            if first.kind == .image || first.kind == .screenshot {
                 while index + batch.count < queue.count, batch.count < 8,
-                      queue[index + batch.count].kind == batch[0].kind {
+                      queue[index + batch.count].kind == first.kind {
                     batch.append(queue[index + batch.count])
+                }
+            } else if (first.kind == .doc || first.kind == .code),
+                      !(firstSingle && index == 0),
+                      first.size >= 0, first.size <= smallTextBatchMaxFileBytes {
+                var totalBytes = first.size
+                while index + batch.count < queue.count, batch.count < smallTextBatchMaxFiles {
+                    let candidate = queue[index + batch.count]
+                    guard candidate.kind == first.kind,
+                          candidate.size >= 0,
+                          candidate.size <= smallTextBatchMaxFileBytes,
+                          totalBytes + candidate.size <= smallTextBatchMaxTotalBytes else { break }
+                    batch.append(candidate)
+                    totalBytes += candidate.size
                 }
             }
             batches.append(batch)
@@ -544,13 +632,15 @@ public final class Indexer {
 
     // MARK: Prepare (any thread: files only, no database, no model)
 
-    /// A job read from disk and decoded, ready for the model. Its scratch files live in `folder`.
+    /// A job read from disk and decoded, ready for the model. Its scratch files live in `folder` when `createdFolder`.
     struct Prepared: Sendable {
         let batch: [FileRecord]
         let step: Range<Int>?                // a long file's later step (`Job.step`)
         let folder: URL
+        var createdFolder = false
         var outcomes: [Int: Outcome] = [:]   // files already settled (skipped or failed while reading)
         var payload = Payload.nothing
+        var cachedDoc: CachedDoc?
     }
 
     struct Outcome: Sendable {
@@ -558,16 +648,30 @@ public final class Indexer {
         let detail: String?
     }
 
+    struct ReadyDoc: Sendable {
+        let slot: Int
+        let chunks: [String]
+        let read: Range<Int>
+        let total: Int
+        let characters: Int
+    }
+
+    struct ReadyCode: Sendable {
+        let slot: Int
+        let file: CodeExtractor.File
+    }
+
     enum Payload: Sendable {
         case nothing
         case images(screenshot: Bool, ready: [ReadyImage])
         /// `read`: the pages read (from 0) of the PDF's `total`.
         case pdf(pages: [PDFExtractor.Page], read: Range<Int>, total: Int, title: String?)
-        /// `chunks`: the ones in `read` (from 0) of the document's `total` (counted up to `IndexOptions.maxChunks` + 1).
-        case doc(chunks: [String], read: Range<Int>, total: Int, characters: Int)
+        /// One or more extracted documents ready to embed together.
+        case docs([ReadyDoc])
         case audio(pieces: [MediaPiece], duration: Double)
         case video(frames: [MediaPiece], sound: [MediaPiece], duration: Double)
-        case code(CodeExtractor.File)
+        /// One or more extracted code files ready to embed together.
+        case codes([ReadyCode])
     }
 
     struct ReadyImage: Sendable {
@@ -607,22 +711,49 @@ public final class Indexer {
     private let preparing = DispatchQueue(label: "DigUp.prepare", qos: .utility)
     private var jobsPrepared = 0   // names the scratch folders
 
+    private struct ActivePhase: Sendable {
+        let path: String
+        let since: Date
+        let baselineFootprint: UInt64?
+    }
+
     /// The file being read (extracted) right now, and since when: for a watchdog. Apple's frameworks have run away on
     /// some files (PDF text extraction growing by gigabytes a minute, never returning), and nothing stops them from
     /// outside but ending the process, so it has to know which file that was. One value for the whole process, since
     /// files are read one at a time.
-    public static var nowReading: (path: String, since: Date)? { readingLock.withLock { reading } }
+    public static var nowReading: (path: String, since: Date)? {
+        readingLock.withLock { reading.map { ($0.path, $0.since) } }
+    }
     /// The file currently being embedded and committed to SQLite, and since when.
-    public static var nowCommitting: (path: String, since: Date)? { readingLock.withLock { committing } }
-    /// The file currently active for Watchdog attribution: the committing file when embedding/writing is underway
-    /// (preventing prefetched `ahead` extraction from taking the blame), else the file being extracted.
-    public static var activeFile: (path: String, since: Date)? { readingLock.withLock { committing ?? reading } }
-    nonisolated(unsafe) private static var reading: (path: String, since: Date)?
-    nonisolated(unsafe) private static var committing: (path: String, since: Date)?
+    public static var nowCommitting: (path: String, since: Date)? {
+        readingLock.withLock { committing.map { ($0.path, $0.since) } }
+    }
+    /// The file currently active for Watchdog attribution: when both prefetch extraction (`reading`) and `committing`
+    /// overlap, attributes OOM growth (> 256 MB above extraction's start baseline) to `reading` so a runaway prefetched
+    /// PDF never blames an innocent committing JPEG; otherwise prefers `committing`, then `reading`.
+    public static var activeFile: (path: String, since: Date)? {
+        let (c, r) = readingLock.withLock { (committing, reading) }
+        switch (c, r) {
+        case (nil, nil): return nil
+        case (let c?, nil): return (c.path, c.since)
+        case (nil, let r?): return (r.path, r.since)
+        case (let c?, let r?):
+            if let current = Self.processFootprint(),
+               let rBase = r.baselineFootprint,
+               current > rBase,
+               current - rBase > (256 << 20) {
+                return (r.path, r.since)
+            }
+            return (c.path, c.since)
+        }
+    }
+    nonisolated(unsafe) private static var reading: ActivePhase?
+    nonisolated(unsafe) private static var committing: ActivePhase?
     private static let readingLock = NSLock()
 
     private static func startReading(_ path: String) {
-        readingLock.withLock { reading = (path, Date()) }
+        let footprint = processFootprint()
+        readingLock.withLock { reading = ActivePhase(path: path, since: Date(), baselineFootprint: footprint) }
     }
 
     private static func clearReading() {
@@ -630,11 +761,41 @@ public final class Indexer {
     }
 
     private static func startCommitting(_ path: String) {
-        readingLock.withLock { committing = (path, Date()) }
+        readingLock.withLock { committing = ActivePhase(path: path, since: Date(), baselineFootprint: nil) }
     }
 
     private static func clearCommitting() {
         readingLock.withLock { committing = nil }
+    }
+
+    private static func processFootprint() -> UInt64? {
+        #if canImport(Darwin)
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : nil
+        #elseif os(Linux)
+        guard let statm = try? String(contentsOfFile: "/proc/self/statm", encoding: .utf8),
+              let pages = statm.split(separator: " ").dropFirst().first.flatMap({ UInt64($0) }) else { return nil }
+        return pages * UInt64(getpagesize())
+        #elseif os(Windows)
+        var counters = PROCESS_MEMORY_COUNTERS_EX()
+        let size = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS_EX>.size)
+        counters.cb = size
+        let ok = withUnsafeMutablePointer(to: &counters) { ptr in
+            ptr.withMemoryRebound(to: PROCESS_MEMORY_COUNTERS.self, capacity: 1) {
+                K32GetProcessMemoryInfo(GetCurrentProcess(), $0, size)
+            }
+        }
+        guard ok else { return nil }
+        return max(UInt64(counters.WorkingSetSize), UInt64(counters.PrivateUsage))
+        #else
+        return nil
+        #endif
     }
 
     private func prepare(_ job: Job) -> PendingBatch {
@@ -656,7 +817,14 @@ public final class Indexer {
         startReading(batch[0].path)
         defer { clearReading() }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            // Only create the per-batch scratch folder for kinds that actually write temporary media files.
+            switch batch[0].kind {
+            case .image, .screenshot, .pdf, .audio, .video:
+                prepared.createdFolder = true
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            case .doc, .code:
+                break
+            }
             switch batch[0].kind {
             case .image, .screenshot:
                 let screenshot = batch[0].kind == .screenshot
@@ -677,6 +845,9 @@ public final class Indexer {
                         } else {
                             prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
                         }
+                    } catch {
+                        // Catch Foundation/I/O errors per slot so one unreadable image never fails 7 innocent siblings.
+                        prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
                     }
                 }
                 prepared.payload = .images(screenshot: screenshot, ready: ready)
@@ -691,11 +862,27 @@ public final class Indexer {
                 prepared.payload = .pdf(pages: read.pages, read: wanted, total: read.total, title: read.title)
             case .doc:
                 // The chunks are cut the same way every time, so a later step goes on where the last one stopped.
-                let text = try DocExtractor.text(of: url)
-                let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
-                let read = (job.step ?? 0..<options.docStep).clamped(to: 0..<min(chunks.count, options.maxChunks))
-                prepared.payload = .doc(chunks: Array(chunks[read]), read: read, total: chunks.count,
-                                        characters: text.count)
+                var ready: [ReadyDoc] = []
+                for (slot, file) in batch.enumerated() {
+                    if cancel?.isCancelled == true { break }
+                    startReading(file.path)
+                    do {
+                        let text = try DocExtractor.text(of: URL(fileURLWithPath: file.path))
+                        let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
+                        let read = (job.step ?? 0..<options.docStep).clamped(to: 0..<min(chunks.count, options.maxChunks))
+                        ready.append(ReadyDoc(slot: slot, chunks: Array(chunks[read]), read: read, total: chunks.count,
+                                              characters: text.count))
+                    } catch let error as ExtractError {
+                        if case .leftOut = error {
+                            prepared.outcomes[slot] = Outcome(state: "skipped", detail: "\(error)")
+                        } else {
+                            prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
+                        }
+                    } catch {
+                        prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
+                    }
+                }
+                prepared.payload = .docs(ready)
             case .audio:
                 let (window, hop) = (options.audioWindow, options.audioHop)
                 let (pieces, duration) = try runBlocking {
@@ -714,7 +901,24 @@ public final class Indexer {
                     : []
                 prepared.payload = .video(frames: frames, sound: sound, duration: duration)
             case .code:
-                prepared.payload = .code(try CodeExtractor.read(url, options: options))
+                var ready: [ReadyCode] = []
+                for (slot, file) in batch.enumerated() {
+                    if cancel?.isCancelled == true { break }
+                    startReading(file.path)
+                    do {
+                        let extracted = try CodeExtractor.read(URL(fileURLWithPath: file.path), options: options)
+                        ready.append(ReadyCode(slot: slot, file: extracted))
+                    } catch let error as ExtractError {
+                        if case .leftOut = error {
+                            prepared.outcomes[slot] = Outcome(state: "skipped", detail: "\(error)")
+                        } else {
+                            prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
+                        }
+                    } catch {
+                        prepared.outcomes[slot] = Outcome(state: "failed", detail: "\(error)")
+                    }
+                }
+                prepared.payload = .codes(ready)
             }
         } catch let error as ExtractError {
             if case .leftOut = error {
@@ -736,6 +940,15 @@ public final class Indexer {
 
     // MARK: Commit (the indexing thread: the model and the database)
 
+    private static func payloadHasWork(_ payload: Payload) -> Bool {
+        switch payload {
+        case .images(_, let ready): return !ready.isEmpty
+        case .docs(let ready): return ready.contains { $0.total > 0 && $0.chunks.contains(where: SearchText.hasProse) }
+        case .codes(let ready): return ready.contains { $0.file.pieces.contains { SearchText.hasWords($0.text) } }
+        default: return false
+        }
+    }
+
     private func commit(_ prepared: Prepared, shouldStop: () -> Bool = { false },
                         abortOnReset: Bool = false) throws -> [(String, String?)] {
         let batch = prepared.batch
@@ -745,35 +958,40 @@ public final class Indexer {
         if let step = prepared.step, let outcome = prepared.outcomes[0] {
             return [try stopReading(batch[0], at: step.lowerBound, because: outcome.detail ?? outcome.state)]
         }
-        // In a mixed image batch where some files failed during `prepare` and others need the worker, run model adoption
+        // In a mixed batch where some files failed during `prepare` and others need the worker, run model adoption
         // BEFORE writing `prepared.outcomes` so `store.resetAll()` doesn't immediately revert those outcomes to pending.
-        if !later, !prepared.outcomes.isEmpty, case .images(_, let ready) = prepared.payload, !ready.isEmpty {
+        if !later, !prepared.outcomes.isEmpty, Self.payloadHasWork(prepared.payload) {
             _ = try fullWorker()
         }
         var results = [(String, String?)](repeating: ("failed", nil), count: batch.count)
-        for (slot, outcome) in prepared.outcomes {
-            try store.finish(batch[slot].id, state: outcome.state, detail: outcome.detail)
-            results[slot] = (outcome.state, outcome.detail)
+        if !prepared.outcomes.isEmpty {
+            try store.db.transaction {
+                for (slot, outcome) in prepared.outcomes {
+                    try store.finish(batch[slot].id, state: outcome.state, detail: outcome.detail)
+                    results[slot] = (outcome.state, outcome.detail)
+                }
+            }
         }
         do {
             switch prepared.payload {
             case .nothing:
                 break
             case .images(let screenshot, let ready):
-                try images(batch, screenshot: screenshot, ready: ready, results: &results)
+                try images(batch, screenshot: screenshot, ready: ready, shouldStop: shouldStop, results: &results)
             case .pdf(let pages, let read, let total, let title):
                 results[0] = try pdf(batch[0], pages: pages, read: read, total: total, title: title, later: later,
-                                     shouldStop: shouldStop, abortOnReset: abortOnReset)
-            case .doc(let chunks, let read, let total, let characters):
-                results[0] = try doc(batch[0], chunks: chunks, read: read, total: total, characters: characters,
-                                     later: later, abortOnReset: abortOnReset)
+                                     stepStart: prepared.step?.lowerBound, shouldStop: shouldStop,
+                                     abortOnReset: abortOnReset)
+            case .docs(let ready):
+                try docs(batch, ready: ready, later: later, stepStart: prepared.step?.lowerBound,
+                         shouldStop: shouldStop, abortOnReset: abortOnReset, results: &results)
             case .audio(let pieces, let duration):
                 results[0] = try audio(batch[0], pieces: pieces, duration: duration, shouldStop: shouldStop)
             case .video(let frames, let sound, let duration):
                 results[0] = try video(batch[0], frames: frames, sound: sound, duration: duration,
                                        shouldStop: shouldStop)
-            case .code(let code):
-                results[0] = try self.code(batch[0], code)
+            case .codes(let ready):
+                try codes(batch, ready: ready, shouldStop: shouldStop, results: &results)
             }
         } catch let error as WorkerError {
             throw error
@@ -787,9 +1005,11 @@ public final class Indexer {
             throw error
         } catch {
             if let step = prepared.step { return [try stopReading(batch[0], at: step.lowerBound, because: "\(error)")] }
-            for (slot, file) in batch.enumerated() where prepared.outcomes[slot] == nil {
-                try store.finish(file.id, state: "failed", detail: "\(error)")
-                results[slot] = ("failed", "\(error)")
+            try store.db.transaction {
+                for (slot, file) in batch.enumerated() where prepared.outcomes[slot] == nil {
+                    try store.finish(file.id, state: "failed", detail: "\(error)")
+                    results[slot] = ("failed", "\(error)")
+                }
             }
         }
         return results
@@ -804,6 +1024,22 @@ public final class Indexer {
         let unit = file.kind == .pdf ? "page" : "chunk"
         try store.finish(file.id, state: "done", detail: "read to \(unit) \(place), not after: \(problem)", info: info)
         return ("done", "stopped before \(unit) \(place + 1): \(problem)")
+    }
+
+    private func embedTextsChunked(_ worker: any Embedder, texts: [String],
+                                   chunkSize: Int = 32, shouldStop: () -> Bool) throws -> [[Float]] {
+        guard !texts.isEmpty else { return [] }
+        if texts.count <= chunkSize { return try worker.embedTexts(texts) }
+        var out: [[Float]] = []
+        out.reserveCapacity(texts.count)
+        var start = 0
+        while start < texts.count {
+            if start > 0, shouldStop() { throw StopRequested() }
+            let end = min(start + chunkSize, texts.count)
+            out.append(contentsOf: try worker.embedTexts(Array(texts[start..<end])))
+            start = end
+        }
+        return out
     }
 
     private func embedImagesChunked(_ worker: any Embedder, paths: [String], budget: Int,
@@ -847,14 +1083,42 @@ public final class Indexer {
     }
 
     private func images(_ batch: [FileRecord], screenshot: Bool, ready: [ReadyImage],
-                        results: inout [(String, String?)]) throws {
+                        shouldStop: () -> Bool, results: inout [(String, String?)]) throws {
         guard !ready.isEmpty else { return }
+        let budget = screenshot ? options.screenshotBudget : options.photoBudget
+        Self.startCommitting(batch[ready[0].slot].path)
         let worker = try fullWorker()
-        let vectors = try worker.embedImages(ready.map(\.image.path),
-                                             budget: screenshot ? options.screenshotBudget : options.photoBudget)
+        let vectors: [Embedding]
+        do {
+            vectors = try worker.embedImages(ready.map(\.image.path), budget: budget)
+        } catch let error as WorkerError where ready.count > 1 {
+            // Isolate which image in a multi-image batch tripped the worker by restarting once and embedding singly
+            // with per-image Watchdog attribution rather than blaming `batch[0]` or failing innocent siblings.
+            closeWorker()
+            var retryWorker = try fullWorker()
+            var singleVectors: [Embedding] = []
+            singleVectors.reserveCapacity(ready.count)
+            for (position, item) in ready.enumerated() {
+                if position > 0, shouldStop() { throw StopRequested() }
+                Self.startCommitting(batch[item.slot].path)
+                do {
+                    let reply = try retryWorker.embedImages([item.image.path], budget: budget)
+                    singleVectors.append(reply.first ?? Embedding(vector: nil, error: "embedding missing"))
+                } catch let itemError as WorkerError {
+                    singleVectors.append(Embedding(vector: nil, error: "\(itemError)"))
+                    closeWorker()
+                    if position + 1 < ready.count {
+                        retryWorker = try fullWorker()
+                    }
+                }
+            }
+            _ = error
+            vectors = singleVectors
+        }
         try store.db.transaction {
             for (position, item) in ready.enumerated() {
                 let file = batch[item.slot]
+                Self.startCommitting(file.path)
                 let checked = validEmbeddingVector(position < vectors.count ? vectors[position] : nil)
                 guard let vector = checked.vector else {
                     try store.finish(file.id, state: "failed", detail: checked.error)
@@ -880,7 +1144,7 @@ public final class Indexer {
     /// Pages `read` of a PDF (all of a short one, a step of a long one). A long one stays `partial` with `read_to` and
     /// `read_end` (pages, from 0) in its info until its last step.
     private func pdf(_ file: FileRecord, pages: [PDFExtractor.Page], read: Range<Int>, total: Int, title: String?,
-                     later: Bool, shouldStop: () -> Bool, abortOnReset: Bool) throws -> (String, String?) {
+                     later: Bool, stepStart: Int?, shouldStop: () -> Bool, abortOnReset: Bool) throws -> (String, String?) {
         let end = min(total, options.maxPages)
         let unread = read.upperBound < end
         guard !pages.isEmpty || later || unread else {
@@ -899,21 +1163,23 @@ public final class Indexer {
         if !wordPages.isEmpty || !imagePages.isEmpty || !garbledPages.isEmpty {
             let worker = try fullWorker(abortOnReset: abortOnReset)
             if !wordPages.isEmpty {
-                let vectors = try worker.embedTexts(wordPages.map {
+                let vectors = try embedTextsChunked(worker, texts: wordPages.map {
                     Prompts.document(title: title, text: String($0.text.prefix(4000)))
-                })
+                }, shouldStop: shouldStop)
                 for (page, vector) in zip(wordPages, vectors) where Vectors.isValid(vector) {
                     textVectors[page.number] = vector
                 }
             }
             if !imagePages.isEmpty {
+                if !wordPages.isEmpty, shouldStop() { throw StopRequested() }
                 imageVectors = try embedImagesChunked(worker, paths: imagePages.compactMap(\.imagePath),
                                                       budget: options.pageBudget, shouldStop: shouldStop)
             }
             if !garbledPages.isEmpty {
-                garbledVectors = try worker.embedTexts(garbledPages.map {
+                if (!wordPages.isEmpty || !imagePages.isEmpty), shouldStop() { throw StopRequested() }
+                garbledVectors = try embedTextsChunked(worker, texts: garbledPages.map {
                     Prompts.document(title: title, text: String($0.garbled!.prefix(4000)))
-                })
+                }, shouldStop: shouldStop)
             }
         }
 
@@ -934,11 +1200,11 @@ public final class Indexer {
             }
         }
         let validGarbledCount = garbledVectors.filter(Vectors.isValid).count
-        let anySearchableOutput = !textPages.isEmpty || validGarbledCount > 0 || !validImagePages.isEmpty
-        if !imagePages.isEmpty, imageSucceeded == 0, !anySearchableOutput {
-            let reason = firstImageError ?? "image embedding failed"
+        let needsEmbedding = !wordPages.isEmpty || !garbledPages.isEmpty || !imagePages.isEmpty
+        if needsEmbedding, textVectors.isEmpty, imageSucceeded == 0, validGarbledCount == 0 {
+            let reason = firstImageError ?? "text embedding returned invalid vectors"
             if later {
-                return try stopReading(file, at: read.lowerBound, because: reason)
+                return try stopReading(file, at: stepStart ?? read.lowerBound, because: reason)
             }
             try store.finish(file.id, state: "failed", detail: reason)
             return ("failed", reason)
@@ -972,83 +1238,142 @@ public final class Indexer {
         return (unread ? "partial" : "done", "\(span), \(imageSucceeded) as images" + (ocr > 0 ? ", \(ocr) read by OCR" : ""))
     }
 
-    /// Chunks `read` of a document (all of a short one, a step of a long one), the way `pdf` reads pages.
-    private func doc(_ file: FileRecord, chunks: [String], read: Range<Int>, total: Int, characters: Int, later: Bool,
-                     abortOnReset: Bool) throws -> (String, String?) {
-        guard total > 0 else {
-            try store.finish(file.id, state: "skipped", detail: "no text")
-            return ("skipped", "no text")
-        }
-        let title = URL(fileURLWithPath: file.path).deletingPathExtension().lastPathComponent
-        // Text that's mostly digits (a data dump saved as .txt) gets keyword search only.
-        let worded = chunks.indices.filter { SearchText.hasProse(chunks[$0]) }
-        let vectors = worded.isEmpty ? [] : try fullWorker(abortOnReset: abortOnReset).embedTexts(worded.map {
-            Prompts.document(title: title, text: chunks[$0])
-        })
-        var vector: [Int: [Float]] = [:]
-        for (idx, vec) in zip(worded, vectors) where Vectors.isValid(vec) {
-            vector[idx] = vec
-        }
-        if !worded.isEmpty, vector.isEmpty {
-            let reason = "text embedding returned invalid vectors"
-            if later { return try stopReading(file, at: read.lowerBound, because: reason) }
-            try store.finish(file.id, state: "failed", detail: reason)
-            return ("failed", reason)
-        }
-        let end = min(total, options.maxChunks)
-        let unread = read.upperBound < end
-        try store.db.transaction {
-            for (offset, chunk) in chunks.enumerated() {
-                try store.addSegment(file: file.id, kind: .chunk, modality: .text,
-                                     loc: Double(read.lowerBound + offset + 1), excerpt: excerpt(chunk), text: chunk,
-                                     vector: vector[offset])
+    /// Chunks `read` of one or more documents (all of short ones batched together, or a step of a long one).
+    private func docs(_ batch: [FileRecord], ready: [ReadyDoc], later: Bool, stepStart: Int?,
+                      shouldStop: () -> Bool, abortOnReset: Bool, results: inout [(String, String?)]) throws {
+        guard !ready.isEmpty else { return }
+        var prompts: [String] = []
+        var promptRefs: [(entryIndex: Int, chunkIndex: Int)] = []
+        var wordedCounts = [Int](repeating: 0, count: ready.count)
+        for (entryIndex, entry) in ready.enumerated() where entry.total > 0 {
+            let file = batch[entry.slot]
+            let title = URL(fileURLWithPath: file.path).deletingPathExtension().lastPathComponent
+            // Text that's mostly digits (a data dump saved as .txt) gets keyword search only.
+            for (chunkIndex, chunk) in entry.chunks.enumerated() where SearchText.hasProse(chunk) {
+                wordedCounts[entryIndex] += 1
+                promptRefs.append((entryIndex, chunkIndex))
+                prompts.append(Prompts.document(title: title, text: chunk))
             }
-            var info = ["chunks": "\(end)", "chars": "\(characters)"]
-            info["read_to"] = unread ? "\(read.upperBound)" : nil
-            info["read_end"] = unread ? "\(end)" : nil
-            let detail = unread ? "read to chunk \(read.upperBound) of \(end)" : end < total ? "the first \(end) chunks" : nil
-            try store.finish(file.id, state: unread ? "partial" : "done", detail: detail, info: info)
         }
-        let span = later ? "chunks \(read.lowerBound + 1)–\(read.upperBound) of \(end)"
-            : unread ? "\(chunks.count) of \(end) chunks" : "\(chunks.count) chunks"
-        return (unread ? "partial" : "done",
-                span + (worded.count < chunks.count ? ", \(chunks.count - worded.count) for keywords only" : ""))
+        var vectorsByEntry: [[Int: [Float]]] = Array(repeating: [:], count: ready.count)
+        if !prompts.isEmpty {
+            Self.startCommitting(batch[ready[0].slot].path)
+            let worker = try fullWorker(abortOnReset: abortOnReset)
+            let vectors = try embedTextsChunked(worker, texts: prompts, shouldStop: shouldStop)
+            for (ref, vec) in zip(promptRefs, vectors) where Vectors.isValid(vec) {
+                vectorsByEntry[ref.entryIndex][ref.chunkIndex] = vec
+            }
+        }
+        try store.db.transaction {
+            for (entryIndex, entry) in ready.enumerated() {
+                let file = batch[entry.slot]
+                Self.startCommitting(file.path)
+                guard entry.total > 0 else {
+                    if later {
+                        results[entry.slot] = try stopReading(file, at: stepStart ?? entry.read.lowerBound,
+                                                              because: "no text")
+                    } else {
+                        try store.finish(file.id, state: "skipped", detail: "no text")
+                        results[entry.slot] = ("skipped", "no text")
+                    }
+                    continue
+                }
+                let wordedCount = wordedCounts[entryIndex]
+                let vector = vectorsByEntry[entryIndex]
+                if wordedCount > 0, vector.isEmpty {
+                    let reason = "text embedding returned invalid vectors"
+                    if later {
+                        results[entry.slot] = try stopReading(file, at: stepStart ?? entry.read.lowerBound,
+                                                              because: reason)
+                    } else {
+                        try store.finish(file.id, state: "failed", detail: reason)
+                        results[entry.slot] = ("failed", reason)
+                    }
+                    continue
+                }
+                let end = min(entry.total, options.maxChunks)
+                let unread = entry.read.upperBound < end
+                for (offset, chunk) in entry.chunks.enumerated() {
+                    try store.addSegment(file: file.id, kind: .chunk, modality: .text,
+                                         loc: Double(entry.read.lowerBound + offset + 1), excerpt: excerpt(chunk),
+                                         text: chunk, vector: vector[offset])
+                }
+                var info = ["chunks": "\(end)", "chars": "\(entry.characters)"]
+                info["read_to"] = unread ? "\(entry.read.upperBound)" : nil
+                info["read_end"] = unread ? "\(end)" : nil
+                let detail = unread ? "read to chunk \(entry.read.upperBound) of \(end)"
+                    : end < entry.total ? "the first \(end) chunks" : nil
+                try store.finish(file.id, state: unread ? "partial" : "done", detail: detail, info: info)
+                let span = later ? "chunks \(entry.read.lowerBound + 1)–\(entry.read.upperBound) of \(end)"
+                    : unread ? "\(entry.chunks.count) of \(end) chunks" : "\(entry.chunks.count) chunks"
+                results[entry.slot] = (
+                    unread ? "partial" : "done",
+                    span + (wordedCount < entry.chunks.count ? ", \(entry.chunks.count - wordedCount) for keywords only" : "")
+                )
+            }
+        }
     }
 
-    /// A code file's stretches of lines (a notebook's of cells), each embedded with the file's path in its repo as its
-    /// title, and kept with its lines for keyword search and for opening at the place.
-    private func code(_ file: FileRecord, _ code: CodeExtractor.File) throws -> (String, String?) {
-        guard !code.pieces.isEmpty else {
-            try store.finish(file.id, state: "skipped", detail: "no code")
-            return ("skipped", "no code")
+    /// One or more code files' stretches of lines (or notebook cells), embedded together in chunked `embedTexts` RPCs
+    /// and committed in a single SQLite transaction.
+    private func codes(_ batch: [FileRecord], ready: [ReadyCode], shouldStop: () -> Bool,
+                       results: inout [(String, String?)]) throws {
+        guard !ready.isEmpty else { return }
+        var prompts: [String] = []
+        var promptRefs: [(entryIndex: Int, pieceIndex: Int)] = []
+        var wordedCounts = [Int](repeating: 0, count: ready.count)
+        for (entryIndex, entry) in ready.enumerated() where !entry.file.pieces.isEmpty {
+            // Lines that are mostly numbers and symbols (a table of constants) get keyword search only.
+            for (pieceIndex, piece) in entry.file.pieces.enumerated() where SearchText.hasWords(piece.text) {
+                wordedCounts[entryIndex] += 1
+                promptRefs.append((entryIndex, pieceIndex))
+                prompts.append(Prompts.document(title: entry.file.title, text: piece.text))
+            }
         }
-        // Lines that are mostly numbers and symbols (a table of constants) get keyword search only.
-        let worded = code.pieces.indices.filter { SearchText.hasWords(code.pieces[$0].text) }
-        let vectors = worded.isEmpty ? [] : try fullWorker().embedTexts(worded.map {
-            Prompts.document(title: code.title, text: code.pieces[$0].text)
-        })
-        var vector: [Int: [Float]] = [:]
-        for (idx, vec) in zip(worded, vectors) where Vectors.isValid(vec) {
-            vector[idx] = vec
-        }
-        if !worded.isEmpty, vector.isEmpty {
-            let reason = "code embedding returned invalid vectors"
-            try store.finish(file.id, state: "failed", detail: reason)
-            return ("failed", reason)
+        var vectorsByEntry: [[Int: [Float]]] = Array(repeating: [:], count: ready.count)
+        if !prompts.isEmpty {
+            Self.startCommitting(batch[ready[0].slot].path)
+            let worker = try fullWorker()
+            let vectors = try embedTextsChunked(worker, texts: prompts, shouldStop: shouldStop)
+            for (ref, vec) in zip(promptRefs, vectors) where Vectors.isValid(vec) {
+                vectorsByEntry[ref.entryIndex][ref.pieceIndex] = vec
+            }
         }
         try store.db.transaction {
-            for (offset, piece) in code.pieces.enumerated() {
-                try store.addSegment(file: file.id, kind: code.cells == nil ? .lines : .cells, modality: .text,
-                                     loc: Double(piece.first), locEnd: Double(piece.last),
-                                     excerpt: CodeExtractor.summary(piece.text), text: piece.text, vector: vector[offset])
+            for (entryIndex, entry) in ready.enumerated() {
+                let file = batch[entry.slot]
+                let code = entry.file
+                Self.startCommitting(file.path)
+                guard !code.pieces.isEmpty else {
+                    try store.finish(file.id, state: "skipped", detail: "no code")
+                    results[entry.slot] = ("skipped", "no code")
+                    continue
+                }
+                let wordedCount = wordedCounts[entryIndex]
+                let vector = vectorsByEntry[entryIndex]
+                if wordedCount > 0, vector.isEmpty {
+                    let reason = "code embedding returned invalid vectors"
+                    try store.finish(file.id, state: "failed", detail: reason)
+                    results[entry.slot] = ("failed", reason)
+                    continue
+                }
+                for (offset, piece) in code.pieces.enumerated() {
+                    try store.addSegment(file: file.id, kind: code.cells == nil ? .lines : .cells, modality: .text,
+                                         loc: Double(piece.first), locEnd: Double(piece.last),
+                                         excerpt: CodeExtractor.summary(piece.text), text: piece.text,
+                                         vector: vector[offset])
+                }
+                var info = ["lines": "\(code.lines)"]
+                info["cells"] = code.cells.map(String.init)
+                info["repo"] = code.repo
+                try store.finish(file.id, state: "done", info: info)
+                results[entry.slot] = (
+                    "done",
+                    "\(code.pieces.count) stretches, \(code.cells.map { "\($0) cells" } ?? "\(code.lines) lines")"
+                        + (wordedCount < code.pieces.count ? ", \(code.pieces.count - wordedCount) for keywords only" : "")
+                )
             }
-            var info = ["lines": "\(code.lines)"]
-            info["cells"] = code.cells.map(String.init)
-            info["repo"] = code.repo
-            try store.finish(file.id, state: "done", info: info)
         }
-        return ("done", "\(code.pieces.count) stretches, \(code.cells.map { "\($0) cells" } ?? "\(code.lines) lines")"
-                + (worded.count < code.pieces.count ? ", \(code.pieces.count - worded.count) for keywords only" : ""))
     }
 
     private func audio(_ file: FileRecord, pieces: [MediaPiece], duration: Double,

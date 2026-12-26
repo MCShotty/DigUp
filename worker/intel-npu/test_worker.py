@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import json
 import math
-import os
 import signal
 import struct
 import subprocess
@@ -16,6 +16,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -421,11 +422,13 @@ class IntelNPUWorkerTests(unittest.TestCase):
             real_16 = pv_16[0][(pos_16[0] >= 0).all(axis=-1)]
             self.assertAlmostEqual(float(real_16.mean()), 0.5, delta=0.02)
 
-            # 5. JPEG draft() is invoked and failing ImageOps.exif_transpose falls back gracefully.
+            # 5. JPEG draft() is invoked and failing ImageOps.exif_transpose (orient=6) falls back gracefully.
             from PIL import JpegImagePlugin
 
             jpg_path = root / "photo.jpg"
-            Image.new("RGB", (1600, 1200), color=(30, 120, 210)).save(jpg_path, format="JPEG")
+            jpg_exif = Image.Exif()
+            jpg_exif[274] = 6
+            Image.new("RGB", (1600, 1200), color=(30, 120, 210)).save(jpg_path, format="JPEG", exif=jpg_exif)
             draft_calls: list[tuple] = []
             orig_draft = JpegImagePlugin.JpegImageFile.draft
 
@@ -435,11 +438,12 @@ class IntelNPUWorkerTests(unittest.TestCase):
 
             with (
                 mock.patch.object(JpegImagePlugin.JpegImageFile, "draft", _spy_draft),
-                mock.patch("PIL.ImageOps.exif_transpose", side_effect=RuntimeError("bad exif")),
+                mock.patch("PIL.ImageOps.exif_transpose", side_effect=RuntimeError("bad exif")) as mock_transpose,
             ):
                 pv_jpg, pos_jpg, toks = worker.preprocess_image(str(jpg_path), 70)
             self.assertGreater(toks, 0)
             self.assertEqual(len(draft_calls), 1)
+            self.assertEqual(mock_transpose.call_count, 1)
             self.assertEqual(pv_jpg.shape, (1, 70 * 9, 768))
             self.assertTrue(np.all(np.isfinite(pv_jpg)))
 
@@ -473,7 +477,7 @@ class IntelNPUWorkerTests(unittest.TestCase):
             self.assertEqual(tokens, 250)
             self.assertTrue(np.all(np.isfinite(feats)))
 
-            # Verify exact numerical parity between zero-copy sliding_window_view and legacy fancy indexing.
+            # Verify tight numerical parity between float32 sliding_window_view/rfft and float64 reference.
             arr = samples[: worker.AUDIO_WINDOW_SAMPLES]
             window, filters = worker._audio_tables()
             half = worker.AUDIO_FRAME_LEN // 2
@@ -483,8 +487,10 @@ class IntelNPUWorkerTests(unittest.TestCase):
             )[None, :]
             ref_frames = padded[indices] * window[None, :]
             ref_spec = np.fft.rfft(ref_frames.astype(np.float64), n=worker.AUDIO_FFT_LEN, axis=-1)
-            ref_log_mel = np.log(np.abs(ref_spec) @ filters + worker.AUDIO_MEL_FLOOR).astype(np.float32)
-            np.testing.assert_array_equal(feats[0], ref_log_mel)
+            ref_log_mel = np.log(np.abs(ref_spec) @ filters.astype(np.float64) + worker.AUDIO_MEL_FLOOR).astype(
+                np.float32
+            )
+            np.testing.assert_allclose(feats[0], ref_log_mel, atol=1e-5)
 
             # Short clip (0.5 s) produces padded frames with False mask and fewer tokens.
             short_feats, short_mask, short_tokens = worker.compute_log_mel(samples[:8011])
@@ -1195,6 +1201,1109 @@ class IntelNPUWorkerTests(unittest.TestCase):
                 self.assertNotIn(("model_text_d256.onnx", "CPU"), seen_devices)
                 emb.close()
 
+    def test_json_nan_infinity_rejected_and_req_id_sanitized(self) -> None:
+        embedder = _FakeEmbedder()
+        raw_lines = [
+            '{"id": NaN, "op": "info"}',
+            '{"id": Infinity, "op": "info"}',
+            '{"id": -Infinity, "op": "info"}',
+            '{"id": true, "op": "info"}',
+            '{"id": [1, 2], "op": "info"}',
+            '{"id": "ok_id", "op": "unknown_op"}',
+            '{"id": 9, "op": "quit"}',
+        ]
+        stdin = io.StringIO("\n".join(raw_lines) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(worker.sys, "stdin", stdin),
+            mock.patch.object(worker.sys, "stdout", stdout),
+            mock.patch.object(worker.sys, "stderr", stderr),
+        ):
+            rc = worker.serve(embedder)
+        self.assertEqual(rc, 0)
+        raw_replies = [line for line in stdout.getvalue().splitlines() if line.strip()]
+        # 1 ready + 7 requests = 8 replies, all strict JSON with no NaN/Infinity.
+        self.assertEqual(len(raw_replies), 8)
+        parsed = [json.loads(line, parse_constant=worker._reject_json_constant) for line in raw_replies]
+        for idx in (1, 2, 3):
+            self.assertFalse(parsed[idx]["ok"])
+            self.assertIsNone(parsed[idx]["id"])
+            self.assertIn("invalid JSON constant", parsed[idx]["error"])
+        # Non-int/str ids (bool, list) sanitize to None.
+        self.assertTrue(parsed[4]["ok"])
+        self.assertIsNone(parsed[4]["id"])
+        self.assertTrue(parsed[5]["ok"])
+        self.assertIsNone(parsed[5]["id"])
+        self.assertFalse(parsed[6]["ok"])
+        self.assertEqual(parsed[6]["id"], "ok_id")
+        self.assertTrue(parsed[7]["ok"])
+        self.assertEqual(parsed[7]["id"], 9)
+
+    def test_reply_recursively_sanitizes_surrogates_and_truncates_errors(self) -> None:
+        buf = io.StringIO()
+        with mock.patch.object(worker.sys, "stdout", buf):
+            worker.reply(
+                {
+                    "id": "bad\ud800id",
+                    "ok": False,
+                    "error": "path /tmp/a\ud800b\udfff.png failed",
+                    "nested": {"k\ud800": ["v\udc00", ("t\ud83d", 1)]},
+                }
+            )
+        raw = buf.getvalue()
+        self.assertNotIn("\\ud800", raw.lower())
+        self.assertNotIn("\\udfff", raw.lower())
+        self.assertNotIn("\\udc00", raw.lower())
+        decoded = json.loads(raw)
+        self.assertEqual(decoded["id"], "bad\ufffdid")
+        self.assertEqual(decoded["error"], "path /tmp/a\ufffdb\ufffd.png failed")
+        self.assertEqual(decoded["nested"]["k\ufffd"], ["v\ufffd", ["t\ufffd", 1]])
+
+        # Very long error messages from embedder/serve are truncated to <= 500 chars and sanitized.
+        class _HugeErrEmbedder(_FakeEmbedder):
+            def embed_texts(self, texts: list[str]):
+                raise RuntimeError("X" * 1000 + "\ud800")
+
+        stdin = io.StringIO(json.dumps({"id": 1, "op": "text", "inputs": ["hi"]}) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(worker.sys, "stdin", stdin),
+            mock.patch.object(worker.sys, "stdout", stdout),
+            mock.patch.object(worker.sys, "stderr", stderr),
+        ):
+            worker.serve(_HugeErrEmbedder())
+        err_reply = json.loads(stdout.getvalue().splitlines()[1])
+        self.assertFalse(err_reply["ok"])
+        self.assertLessEqual(len(err_reply["error"]), 500)
+        self.assertNotIn("\\ud800", stdout.getvalue().lower())
+
+        # Empty-message KeyError() in embed_images / embed_audio still emits exception type & logs.
+        fake_ov = mock.MagicMock()
+        fake_core = mock.MagicMock()
+        fake_core.available_devices = ["NPU"]
+        good_vec = np.zeros((1, worker.DIM), dtype=np.float32)
+        good_vec[0, 0] = 1.0
+        fake_req = mock.MagicMock()
+        fake_req.get_tensor.return_value = mock.MagicMock(data=good_vec)
+        fake_compiled = mock.MagicMock()
+        fake_compiled.create_infer_request.return_value = fake_req
+        fake_core.compile_model.return_value = fake_compiled
+        fake_ov.Core.return_value = fake_core
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+            with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False)
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(worker, "preprocess_image", side_effect=KeyError()),
+                    mock.patch.object(worker, "read_wav_mono_16k", side_effect=KeyError("bad\ud800" + "Z" * 400)),
+                    mock.patch.object(worker.sys, "stderr", err_buf),
+                ):
+                    img_vecs, img_errs = emb.embed_images(["a.png"], budget=70)
+                    aud_vecs, aud_errs = emb.embed_audio(["a.wav"])
+                self.assertEqual(img_vecs, [None])
+                self.assertTrue((img_errs[0] or "").startswith("KeyError:"))
+                self.assertEqual(aud_vecs, [None])
+                self.assertTrue((aud_errs[0] or "").startswith("KeyError:"))
+                self.assertLessEqual(len(aud_errs[0] or ""), 300)
+                self.assertNotIn("\ud800", aud_errs[0] or "")
+                self.assertIn("image item 0", err_buf.getvalue())
+                self.assertIn("audio item 0", err_buf.getvalue())
+                emb.close()
+
+    def test_signal_handler_async_signal_safe_no_stderr_reentrancy(self) -> None:
+        prev_handlers = {
+            sig: signal.getsignal(sig)
+            for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None))
+            if sig is not None
+        }
+        writes: list[tuple[int, bytes]] = []
+
+        class _ReentrantStderr:
+            def write(self, _s: str) -> int:
+                raise RuntimeError("reentrant call inside <_io.BufferedWriter>")
+
+            def flush(self) -> None:
+                raise RuntimeError("reentrant call inside <_io.BufferedWriter>")
+
+        try:
+            worker._install_signal_handlers()
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            with (
+                mock.patch.object(worker.sys, "stderr", _ReentrantStderr()),
+                mock.patch.object(worker.os, "write", side_effect=lambda fd, data: writes.append((fd, data)) or len(data)),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    handler(signal.SIGTERM, None)
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(writes[0][0], 2)
+            self.assertIn(b"received signal", writes[0][1])
+        finally:
+            for sig, h in prev_handlers.items():
+                signal.signal(sig, h)
+
+    def test_image_la_mode_bilevel_1_float_inf_and_exif_resize_before_transpose(self) -> None:
+        # 1. Pillow "La" premultiplied luminance+alpha must not crash and must composite alpha onto white.
+        la_premul = Image.new("La", (96, 96), color=(0, 0))
+        rgb_from_la = worker._to_rgb_resized(la_premul, 48, 48)
+        self.assertEqual(rgb_from_la.mode, "RGB")
+        self.assertEqual(rgb_from_la.size, (48, 48))
+        np.testing.assert_allclose(np.asarray(rgb_from_la, dtype=np.float32), 255.0, atol=1.0)
+        rgb_from_la.close()
+        la_premul.close()
+
+        # 2. 1-bit bilevel ("1") image converts cleanly via "L" resize.
+        bilevel = Image.new("1", (192, 192), color=1)
+        rgb_from_1 = worker._to_rgb_resized(bilevel, 48, 48)
+        self.assertEqual(rgb_from_1.mode, "RGB")
+        self.assertEqual(rgb_from_1.size, (48, 48))
+        np.testing.assert_allclose(np.asarray(rgb_from_1, dtype=np.float32), 255.0, atol=1.0)
+        rgb_from_1.close()
+        bilevel.close()
+
+        # 3. High-depth "F" with [0..255] + +inf / -inf / nan maps +inf -> 255 (white), not 1.0!
+        f_arr = np.full((48, 48), 128.0, dtype=np.float32)
+        f_arr[0, :] = 0.0
+        f_arr[1, :] = 255.0
+        f_arr[2, :] = float("inf")
+        f_arr[3, :] = float("-inf")
+        f_arr[4, :] = float("nan")
+        f_img = Image.fromarray(f_arr, mode="F")
+        norm_l = worker._normalize_high_depth_to_l(f_img)
+        norm_u8 = np.asarray(norm_l)
+        self.assertEqual(int(norm_u8[0, 0]), 0)
+        self.assertEqual(int(norm_u8[1, 0]), 255)
+        self.assertEqual(int(norm_u8[2, 0]), 255)  # +inf -> white (255), NOT 1!
+        self.assertEqual(int(norm_u8[3, 0]), 0)    # -inf -> black (0)
+        self.assertEqual(int(norm_u8[4, 0]), 0)    # nan -> 0
+        self.assertAlmostEqual(int(norm_u8[10, 0]), 128, delta=1)
+        norm_l.close()
+        f_img.close()
+
+        # Also "F" in [0.0, 0.5] + +inf maps +inf -> 255 while keeping 0.5 -> ~128.
+        f_unit = np.full((16, 16), 0.5, dtype=np.float32)
+        f_unit[0, 0] = float("inf")
+        f_unit_img = Image.fromarray(f_unit, mode="F")
+        norm_unit = np.asarray(worker._normalize_high_depth_to_l(f_unit_img))
+        self.assertEqual(int(norm_unit[0, 0]), 255)
+        self.assertAlmostEqual(int(norm_unit[8, 8]), 128, delta=1)
+        f_unit_img.close()
+
+        # 4. orient==1 skips exif_transpose; orient==6 resizes BEFORE exif_transpose & positions are cached.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plain_png = root / "plain.png"
+            Image.new("RGB", (960, 720), color=(20, 40, 60)).save(plain_png, format="PNG")
+            with mock.patch("PIL.ImageOps.exif_transpose") as mock_et:
+                pv1, pos1, tok1 = worker.preprocess_image(str(plain_png), 70)
+                pv2, pos2, tok2 = worker.preprocess_image(str(plain_png), 70)
+            self.assertEqual(mock_et.call_count, 0)
+            self.assertEqual(tok1, tok2)
+            self.assertIs(pos1, pos2)  # Cached coordinate grid!
+            np.testing.assert_allclose(pv1, pv2)
+
+            # Save asymmetric portrait image with EXIF orient=6 (90° CW): red top strip in raw coords -> right side after CW rotation.
+            rot_path = root / "rot6.png"
+            arr = np.zeros((720, 960, 3), dtype=np.uint8)
+            arr[:360, :, :] = [255, 0, 0]
+            arr[360:, :, :] = [0, 0, 255]
+            ex = Image.Exif()
+            ex[274] = 6
+            Image.fromarray(arr, mode="RGB").save(rot_path, format="PNG", exif=ex)
+
+            seen_sizes: list[tuple[int, int]] = []
+            from PIL import ImageOps as _ImageOps
+
+            orig_et = _ImageOps.exif_transpose
+
+            def _spy_et(im, *args, **kwargs):
+                seen_sizes.append(im.size)
+                return orig_et(im, *args, **kwargs)
+
+            with mock.patch("PIL.ImageOps.exif_transpose", side_effect=_spy_et):
+                pv_r, pos_r, tok_r = worker.preprocess_image(str(rot_path), 70)
+            self.assertEqual(len(seen_sizes), 1)
+            # Must have resized BEFORE transposing (much smaller than 960x720)!
+            self.assertLess(seen_sizes[0][0], 960)
+            self.assertLess(seen_sizes[0][1], 720)
+            self.assertGreater(tok_r, 0)
+            # Verify out_patches reuse zeroes padded tail.
+            buf = np.full((1, 70 * 9, 768), 99.0, dtype=np.float32)
+            pv_buf, pos_buf, _ = worker.preprocess_image(str(rot_path), 70, out_patches=buf)
+            self.assertIs(pv_buf, buf)
+            pad_mask = (pos_buf[0] < 0).any(axis=-1)
+            if np.any(pad_mask):
+                self.assertTrue(np.all(pv_buf[0][pad_mask] == 0.0))
+
+    def test_windows_file_lock_no_prewrite_and_selective_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".win.lock"
+            calls = {"count": 0, "unlocks": 0}
+
+            class _FakeMsvcrt:
+                LK_NBLCK = 2
+                LK_UNLCK = 0
+
+                @staticmethod
+                def locking(_fd: int, mode: int, nbytes: int) -> None:
+                    assert nbytes == 1
+                    if mode == _FakeMsvcrt.LK_UNLCK:
+                        calls["unlocks"] += 1
+                        return
+                    calls["count"] += 1
+                    if calls["count"] == 1:
+                        err = OSError(errno.EACCES, "locked")
+                        err.winerror = 33
+                        raise err
+                    if calls["count"] == 2:
+                        err = OSError(errno.EAGAIN, "sharing")
+                        err.winerror = 32
+                        raise err
+
+            with (
+                mock.patch.object(worker.os, "name", "nt"),
+                mock.patch.dict(worker.sys.modules, {"msvcrt": _FakeMsvcrt}),
+                mock.patch.object(worker.time, "sleep"),
+            ):
+                with worker._file_lock(lock_path, timeout_seconds=5.0):
+                    # Lock file must NOT be pre-written (0 bytes, no creation write race).
+                    self.assertEqual(lock_path.stat().st_size, 0)
+            self.assertEqual(calls["count"], 3)
+            self.assertEqual(calls["unlocks"], 1)
+
+            # Non-contention OSError (e.g. EBADF) must fail immediately without spinning until timeout.
+            class _BadFdMsvcrt:
+                LK_NBLCK = 2
+                LK_UNLCK = 0
+
+                @staticmethod
+                def locking(_fd: int, _mode: int, _nbytes: int) -> None:
+                    raise OSError(errno.EBADF, "bad file descriptor")
+
+            with (
+                mock.patch.object(worker.os, "name", "nt"),
+                mock.patch.dict(worker.sys.modules, {"msvcrt": _BadFdMsvcrt}),
+                mock.patch.object(worker.time, "sleep") as mock_sleep,
+            ):
+                with self.assertRaises(OSError) as ctx:
+                    with worker._file_lock(lock_path, timeout_seconds=180.0):
+                        pass
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+                self.assertEqual(mock_sleep.call_count, 0)
+
+    def test_stdio_framing_broken_pipe_variants_windows_setstdhandle_and_stdin_oserror(self) -> None:
+        # 1. configure_stdio sets newline="\n" on stdin so bare \r does not split frames.
+        reconf_calls: list[tuple[str, dict]] = []
+
+        class _FakeStream:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def reconfigure(self, **kwargs: Any) -> None:
+                reconf_calls.append((self.name, kwargs))
+
+        with (
+            mock.patch.object(worker.sys, "stdin", _FakeStream("stdin")),
+            mock.patch.object(worker.sys, "stdout", _FakeStream("stdout")),
+            mock.patch.object(worker.sys, "stderr", _FakeStream("stderr")),
+        ):
+            worker.configure_stdio()
+        self.assertEqual(reconf_calls[0], ("stdin", {"encoding": "utf-8", "errors": "replace", "newline": "\n"}))
+
+        # 2. _is_broken_pipe handles BrokenPipeError, EPIPE, ESHUTDOWN, EINVAL (when allowed), and winerror 109/232.
+        self.assertTrue(worker._is_broken_pipe(BrokenPipeError()))
+        self.assertTrue(worker._is_broken_pipe(OSError(errno.EPIPE, "pipe")))
+        self.assertTrue(worker._is_broken_pipe(OSError(errno.ESHUTDOWN, "shutdown")))
+        self.assertTrue(worker._is_broken_pipe(OSError(errno.EINVAL, "ucrt flush")))
+        self.assertFalse(worker._is_broken_pipe(OSError(errno.EINVAL, "other"), allow_einval=False))
+        for win_code in (109, 232):
+            e = OSError("win pipe")
+            e.winerror = win_code
+            self.assertTrue(worker._is_broken_pipe(e))
+            self.assertTrue(worker._is_broken_pipe(e, allow_einval=False))
+        self.assertFalse(worker._is_broken_pipe(OSError(errno.ENOENT, "no file")))
+
+        # 3. isolate_protocol_stdout invokes SetStdHandle(-11, get_osfhandle(orig_fd)) on Windows,
+        # even when sys.stderr has no fileno() and devnull_fd is opened & closed.
+        for mod in (worker, mlx_worker):
+            set_handle_calls: list[tuple] = []
+            get_osf_fds: list[int] = []
+            fake_windll = mock.MagicMock()
+            fake_windll.kernel32.SetStdHandle.side_effect = (
+                lambda h_id, h_val: set_handle_calls.append((h_id, h_val)) or 1
+            )
+            fake_msvcrt = mock.MagicMock()
+            fake_msvcrt.get_osfhandle.side_effect = lambda fd: get_osf_fds.append(fd) or 4321
+            fake_ctypes = mock.MagicMock()
+            fake_ctypes.windll = fake_windll
+            fake_ctypes.c_void_p.side_effect = lambda x: ("c_void_p", x)
+            fake_out_stream = io.StringIO()
+            fake_stdout = mock.MagicMock()
+            fake_stdout.fileno.return_value = 10
+            fake_stderr = mock.MagicMock()
+            fake_stderr.fileno.side_effect = io.UnsupportedOperation("no stderr fd")
+            with (
+                mock.patch.object(mod, "_PROTOCOL_OUT", None),
+                mock.patch.object(mod.os, "name", "nt"),
+                mock.patch.object(mod.sys, "stdout", fake_stdout),
+                mock.patch.object(mod.sys, "stderr", fake_stderr),
+                mock.patch.object(mod.os, "dup", return_value=12),
+                mock.patch.object(mod.os, "set_inheritable"),
+                mock.patch.object(mod.os, "open", return_value=99),
+                mock.patch.object(mod.os, "dup2"),
+                mock.patch.object(mod.os, "close") as mock_close,
+                mock.patch.object(mod.os, "fdopen", return_value=fake_out_stream),
+                mock.patch.dict(mod.sys.modules, {"ctypes": fake_ctypes, "msvcrt": fake_msvcrt}),
+            ):
+                stream = mod.isolate_protocol_stdout()
+                self.assertIs(stream, fake_out_stream)
+                mod._PROTOCOL_OUT = None
+            # Must fetch OS handle of orig_fd (10), NOT temporary devnull_fd (99) which is closed in finally!
+            self.assertEqual(get_osf_fds, [10])
+            self.assertEqual(set_handle_calls, [(-11, ("c_void_p", 4321))])
+            mock_close.assert_called_once_with(99)
+
+        # 3b. _process_rss_bytes sets explicit Win64 argtypes/restype on GetCurrentProcess & GetProcessMemoryInfo.
+        import ctypes as _real_ctypes
+
+        for mod in (worker, mlx_worker):
+            fake_windll = mock.MagicMock()
+            fake_windll.kernel32.GetCurrentProcess.return_value = 0x1_0000_FFFF
+
+            def _fake_gpmi(_handle: Any, counters_ptr: Any, _cb: int) -> int:
+                counters_ptr._obj.WorkingSetSize = 98_765_432
+                return 1
+
+            fake_windll.psapi.GetProcessMemoryInfo.side_effect = _fake_gpmi
+            with (
+                mock.patch.object(mod.sys, "platform", "win32"),
+                mock.patch.object(mod.os, "name", "nt"),
+                mock.patch.object(_real_ctypes, "windll", fake_windll, create=True),
+            ):
+                rss = mod._process_rss_bytes()
+            self.assertEqual(rss, 98_765_432)
+            self.assertEqual(fake_windll.kernel32.GetCurrentProcess.argtypes, [])
+            self.assertIs(fake_windll.kernel32.GetCurrentProcess.restype, _real_ctypes.c_void_p)
+            self.assertEqual(
+                fake_windll.psapi.GetProcessMemoryInfo.argtypes,
+                [_real_ctypes.c_void_p, _real_ctypes.c_void_p, _real_ctypes.c_uint32],
+            )
+            self.assertIs(fake_windll.psapi.GetProcessMemoryInfo.restype, _real_ctypes.c_int)
+
+        # 4. serve() handles OSError during stdin iteration without crashing.
+        class _BrokenStdin:
+            def __iter__(self):
+                return self
+
+            def __next__(self) -> str:
+                raise OSError(errno.EIO, "parent pipe aborted")
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(worker.sys, "stdin", _BrokenStdin()),
+            mock.patch.object(worker.sys, "stdout", stdout),
+            mock.patch.object(worker.sys, "stderr", stderr),
+        ):
+            self.assertEqual(worker.serve(_FakeEmbedder()), 0)
+        self.assertIn("stdin read failed", stderr.getvalue())
+
+    def test_locked_cache_blob_retry_omits_cache_dir_and_cpu_dot_no_fallback(self) -> None:
+        # 1. Locked corrupt blob + subdir in cache -> subdir purged, locked blob remains -> retry omits CACHE_DIR.
+        compile_configs: list[dict] = []
+        attempt = {"n": 0}
+
+        class _LockedRetryCore:
+            available_devices = ["NPU"]
+
+            def compile_model(self, path, device, config):
+                del path, device
+                compile_configs.append(dict(config))
+                if "CACHE_DIR" in config and attempt["n"] == 0:
+                    attempt["n"] += 1
+                    raise RuntimeError("corrupt locked blob")
+                if "CACHE_DIR" in config:
+                    raise RuntimeError("still failing with locked CACHE_DIR!")
+                req = mock.MagicMock()
+                v = np.zeros((1, worker.DIM), dtype=np.float32)
+                v[0, 0] = 1.0
+                req.get_tensor.return_value = mock.MagicMock(data=v)
+                comp = mock.MagicMock()
+                comp.create_infer_request.return_value = req
+                return comp
+
+        fake_ov = mock.MagicMock()
+        fake_ov.Core.return_value = _LockedRetryCore()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=False)
+            cache_dir = root / "cache"
+            q32_cache = cache_dir / f"{worker.MODEL_REVISION[:12]}-NPU-text_q32"
+            q32_cache.mkdir(parents=True)
+            locked_blob = q32_cache / "locked.blob"
+            locked_blob.write_bytes(b"corrupt")
+            stale_sub = q32_cache / "stale_subdir"
+            stale_sub.mkdir()
+            (stale_sub / "inner.bin").write_bytes(b"old")
+
+            orig_unlink = Path.unlink
+
+            def _fail_locked_unlink(self_path: Path, *args, **kwargs):
+                if self_path == locked_blob:
+                    raise PermissionError("file locked by antivirus")
+                return orig_unlink(self_path, *args, **kwargs)
+
+            with (
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+                mock.patch.object(Path, "unlink", _fail_locked_unlink),
+            ):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=True, cache_dir=str(cache_dir))
+                self.assertFalse(stale_sub.exists())
+                self.assertTrue(locked_blob.exists())
+                self.assertEqual(len(compile_configs), 2)
+                self.assertIn("CACHE_DIR", compile_configs[0])
+                self.assertNotIn("CACHE_DIR", compile_configs[1])
+                self.assertEqual(emb.info["telemetry"]["residency"]["cache_purges_total"], 1)
+                self.assertEqual(emb.info["telemetry"]["stages"]["text_q32"]["cache_status"], "purged_recompiled")
+                emb.close()
+
+        # 2. CPU.0 device does NOT trigger redundant CPU fallback when a multimodal stage fails.
+        seen_devices: list[tuple[str, str]] = []
+
+        class _CpuDotCore:
+            available_devices = ["CPU.0"]
+
+            def compile_model(self, path, device, _config):
+                fname = Path(path).name
+                seen_devices.append((fname, device))
+                if fname == "vision_encoder_static_70.onnx":
+                    raise RuntimeError("vision fail on CPU.0")
+                req = mock.MagicMock()
+                v = np.zeros((1, worker.DIM), dtype=np.float32)
+                v[0, 0] = 1.0
+                req.get_tensor.return_value = mock.MagicMock(data=v)
+                comp = mock.MagicMock()
+                comp.create_infer_request.return_value = req
+                return comp
+
+        fake_ov2 = mock.MagicMock()
+        fake_ov2.Core.return_value = _CpuDotCore()
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_NPU_OPENVINO_DEVICE": "CPU"}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov2, "tokenizers": fake_tok_mod}),
+            ):
+                emb2 = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False)
+                self.assertEqual(emb2.device, "CPU.0")
+                with self.assertRaises(RuntimeError):
+                    emb2.embed_images(["a.png"], budget=70)
+                self.assertEqual(
+                    [dev for fn, dev in seen_devices if fn == "vision_encoder_static_70.onnx"],
+                    ["CPU.0"],
+                )
+                emb2.close()
+
+    def test_pack_vectors_error_norm_contract_and_serve_count_validation(self) -> None:
+        v = np.zeros(worker.DIM, dtype=np.float32)
+        v[0] = 1.0
+        zero = np.zeros(worker.DIM, dtype=np.float32)
+
+        with self.assertRaises(ValueError):
+            worker.pack_vectors([], worker.DIM, errors=["unexpected"])
+        with self.assertRaises(ValueError):
+            worker.pack_vectors([v], worker.DIM, errors=[])
+        with self.assertRaises(ValueError):
+            worker.pack_vectors([None], worker.DIM, errors=[None])
+        with self.assertRaises(ValueError):
+            worker.pack_vectors([zero], worker.DIM, errors=[None])
+
+        # Valid: zero/None vector paired with non-None error.
+        packed = worker.pack_vectors([v, None, zero], worker.DIM, errors=[None, "missing", "bad"])
+        decoded = np.frombuffer(base64.b64decode(packed), dtype="<f4").reshape(3, worker.DIM)
+        self.assertAlmostEqual(float(decoded[0, 0]), 1.0)
+        self.assertTrue(np.all(decoded[1] == 0.0))
+        self.assertTrue(np.all(decoded[2] == 0.0))
+
+        # serve() catches mismatched vector count from a buggy embedder.
+        class _BadCountEmbedder(_FakeEmbedder):
+            def embed_texts(self, _texts: list[str]):
+                return [v], [None]  # returns 1 vector for 2 inputs
+
+        stdin = io.StringIO(json.dumps({"id": 1, "op": "text", "inputs": ["a", "b"]}) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(worker.sys, "stdin", stdin),
+            mock.patch.object(worker.sys, "stdout", stdout),
+            mock.patch.object(worker.sys, "stderr", stderr),
+        ):
+            worker.serve(_BadCountEmbedder())
+        resp = json.loads(stdout.getvalue().splitlines()[1])
+        self.assertFalse(resp["ok"])
+        self.assertIn("vector(s) for 2 input(s)", resp["error"])
+
+    def test_huge_text_bounded_prefix_text_fits_parity_and_tokenizer_fast_paths(self) -> None:
+        # 1. Leading whitespace stripped before prefix cap; huge strings bounded cleanly.
+        self.assertEqual(worker.sanitize_text((" " * 100_000) + "hello", max_chars=256), "hello")
+        capped = worker.sanitize_text("a" * 500_000, max_chars=256)
+        self.assertEqual(len(capped), 256)
+
+        # 2. text_fits collapses whitespace before checking length (matching embed_texts!).
+        tok = _FakeTokenizer()
+        spaced = "hello" + (" " * 40_000)
+        self.assertTrue(worker.text_fits(tok, spaced, 32))
+
+        # 3. Truncate BEFORE forbidden-ID scan avoids unnecessary re-tokenization for tail tokens.
+        class _CountingStubbornTokenizer(_FakeTokenizer):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encode_calls = 0
+
+            def encode(self, text: str, add_special_tokens: bool = True) -> _FakeEncoding:
+                self.encode_calls += 1
+                words = text.split()
+                raw_ids = [
+                    worker.DEFAULT_SPECIAL_IDS[w] if w in worker.DEFAULT_SPECIAL_IDS else 200 + i
+                    for i, w in enumerate(words)
+                ]
+                return _FakeEncoding(raw_ids)
+
+        ctok = _CountingStubbornTokenizer()
+        tail_special = " ".join(f"w{i}" for i in range(40)) + " <|image|> <bos>"
+        ids, mask = worker.encode_fixed_text(ctok, tail_special, 32)
+        self.assertEqual(ctok.encode_calls, 1)  # Truncated to 32 before scanning -> no 2nd encode!
+        self.assertEqual(ids.shape, (1, 32))
+        self.assertEqual(int(mask.sum()), 32)
+
+        # 4. Pre-allocated int64 buffers in _finalize_encoding.
+        out_ids = np.full((1, 32), 777, dtype=np.int64)
+        out_mask = np.full((1, 32), 777, dtype=np.int64)
+        enc = worker._encode_user_text(tok, "hello world", max_tokens=32)
+        got_ids, got_mask = worker._finalize_encoding(tok, enc, 32, out_ids=out_ids, out_mask=out_mask)
+        self.assertIs(got_ids, out_ids)
+        self.assertIs(got_mask, out_mask)
+        self.assertEqual(int(got_ids[0, 0]), 2)
+        self.assertEqual(int(got_ids[0, 3]), 1)
+        self.assertTrue(np.all(got_ids[0, 4:] == 0))
+        self.assertTrue(np.all(got_mask[0, 4:] == 0))
+
+    def test_rf64_ds64_float64_mean_24bit_pcm_and_fft_resampler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. RF64 with ds64 chunk + trailing LIST/INFO metadata must NOT decode metadata as audio.
+            rf64_path = root / "clip.rf64.wav"
+            pcm_vals = np.linspace(-0.5, 0.5, 1600, dtype=np.float32)
+            pcm16 = (pcm_vals * 32768.0).astype("<i2").tobytes()
+            fmt_body = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+            list_body = b"INFOINAM\x08\x00\x00\x00TESTCLIP" * 20
+            ds64_body = struct.pack("<QQQI", 0, len(pcm16), 1600, 0)
+            body = (
+                struct.pack("<4sI", b"ds64", len(ds64_body))
+                + ds64_body
+                + struct.pack("<4sI", b"fmt ", len(fmt_body))
+                + fmt_body
+                + struct.pack("<4sI", b"data", 0xFFFFFFFF)
+                + pcm16
+                + struct.pack("<4sI", b"LIST", len(list_body))
+                + list_body
+            )
+            rf64_path.write_bytes(struct.pack("<4sI4s", b"RF64", 0xFFFFFFFF, b"WAVE") + body)
+            got_rf64 = worker.read_wav_mono_16k(str(rf64_path))
+            self.assertEqual(got_rf64.size, 1600)
+            np.testing.assert_allclose(got_rf64, pcm_vals, atol=1e-4)
+
+            # 2. RF64 with data chunk BEFORE fmt chunk uses ds64 data_size64 to seek cleanly to fmt.
+            rf64_rev = root / "rev.rf64.wav"
+            body_rev = (
+                struct.pack("<4sI", b"ds64", len(ds64_body))
+                + ds64_body
+                + struct.pack("<4sI", b"data", 0xFFFFFFFF)
+                + pcm16
+                + struct.pack("<4sI", b"fmt ", len(fmt_body))
+                + fmt_body
+            )
+            rf64_rev.write_bytes(struct.pack("<4sI4s", b"RF64", 0xFFFFFFFF, b"WAVE") + body_rev)
+            got_rev = worker.read_wav_mono_16k(str(rf64_rev))
+            self.assertEqual(got_rev.size, 1600)
+
+            # 3. Stereo float32 WAV with huge finite samples (2e38) must NOT overflow float32 sum during mean.
+            big_path = root / "big_stereo.wav"
+            big_stereo = np.full((64, 2), 2.0e38, dtype="<f4")
+            _write_custom_wav(big_path, 3, 2, 16000, 32, big_stereo.tobytes())
+            got_big = worker.read_wav_mono_16k(str(big_path))
+            self.assertTrue(np.all(np.isfinite(got_big)))
+            np.testing.assert_allclose(got_big, 2.0e38, rtol=1e-5)
+
+            # 4. 24-bit signed PCM edge values bit-exact check.
+            p24 = root / "pcm24_edges.wav"
+            edges = [-8388608, -1, 0, 1, 4194304, 8388607]
+            raw24 = b"".join(int(v).to_bytes(3, "little", signed=True) for v in edges)
+            _write_custom_wav(p24, 1, 1, 16000, 24, raw24)
+            got_24 = worker.read_wav_mono_16k(str(p24))
+            expected_24 = (np.array(edges, dtype=np.float32) / np.float32(8388608.0)).astype(np.float32)
+            np.testing.assert_array_equal(got_24, expected_24)
+
+            # 5. Strided BLAS integer downsampling (32k -> 16k) and FFT overlap-save (96k -> 16k, num_taps > 65).
+            for sr, dur in ((32000, 1.0), (96000, 0.25), (192000, 0.1)):
+                n = int(sr * dur)
+                t = np.arange(n, dtype=np.float64) / sr
+                sig = (0.5 * np.sin(2.0 * math.pi * 440.0 * t) + 0.5 * np.sin(2.0 * math.pi * 12000.0 * t)).astype(
+                    np.float32
+                )
+                out = worker._resample_audio(sig, sr, 16000)
+                self.assertEqual(out.size, int(round(n * (16000.0 / sr))))
+                self.assertEqual(out.dtype, np.float32)
+                self.assertTrue(np.all(np.isfinite(out)))
+                if dur >= 0.25:
+                    spec = np.abs(np.fft.rfft(out))
+                    freqs = np.fft.rfftfreq(out.size, 1.0 / 16000.0)
+                    p440 = float(spec[np.argmin(np.abs(freqs - 440.0))])
+                    p4000 = float(spec[np.argmin(np.abs(freqs - 4000.0))])
+                    self.assertLess(20.0 * math.log10(max(p4000, 1e-12) / p440), -55.0)
+
+    def test_openvino_prealloc_zero_copy_async_pipeline_properties_and_telemetry(self) -> None:
+        class _ShapedTensor:
+            def __init__(self, shape: tuple[int, ...], dtype: Any) -> None:
+                self.data = np.zeros(shape, dtype=dtype)
+
+        events: list[str] = []
+        compile_configs: list[tuple[str, str, dict]] = []
+        set_tensor_calls: list[tuple[str, str, Any]] = []
+
+        class _ShapedAsyncReq:
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+                self.tensors: dict[Any, _ShapedTensor] = {}
+                self.infer_no_arg_calls = 0
+                self.async_calls = 0
+                self.wait_calls = 0
+                self._in_flight = False
+                if fname == "model_text_q32.onnx":
+                    self.tensors["input_ids"] = _ShapedTensor((1, worker.QUERY_LEN), np.int64)
+                    self.tensors["attention_mask"] = _ShapedTensor((1, worker.QUERY_LEN), np.int64)
+                    self.tensors["sentence_embedding"] = _ShapedTensor((1, worker.DIM), np.float32)
+                elif fname == "model_text_d256.onnx":
+                    self.tensors["input_ids"] = _ShapedTensor((1, worker.DOC_LEN), np.int64)
+                    self.tensors["attention_mask"] = _ShapedTensor((1, worker.DOC_LEN), np.int64)
+                    self.tensors["sentence_embedding"] = _ShapedTensor((1, worker.DIM), np.float32)
+                elif fname == "vision_encoder_static_140.onnx":
+                    self.tensors["pixel_values"] = _ShapedTensor((1, 140 * 9, 768), np.float32)
+                    self.tensors["pixel_position_ids"] = _ShapedTensor((1, 140 * 9, 2), np.int64)
+                    self.tensors[0] = _ShapedTensor((1, 140, 256), np.float32)
+                elif fname == "model_image_140.onnx":
+                    self.tensors["input_ids"] = _ShapedTensor((1, worker.IMAGE_LEN[140]), np.int64)
+                    self.tensors["attention_mask"] = _ShapedTensor((1, worker.IMAGE_LEN[140]), np.int64)
+                    self.tensors["image_features"] = _ShapedTensor((1, 140, 256), np.float32)
+                    self.tensors["sentence_embedding"] = _ShapedTensor((1, worker.DIM), np.float32)
+                elif fname == "vision_encoder_static_70.onnx":
+                    self.tensors["pixel_values"] = _ShapedTensor((1, 70 * 9, 768), np.float32)
+                    self.tensors["pixel_position_ids"] = _ShapedTensor((1, 70 * 9, 2), np.int64)
+                    self.tensors[0] = _ShapedTensor((1, 70, 256), np.float32)
+                elif fname == "model_image_70.onnx":
+                    self.tensors["input_ids"] = _ShapedTensor((1, worker.IMAGE_LEN[70]), np.int64)
+                    self.tensors["attention_mask"] = _ShapedTensor((1, worker.IMAGE_LEN[70]), np.int64)
+                    self.tensors["image_features"] = _ShapedTensor((1, 70, 256), np.float32)
+                    self.tensors["sentence_embedding"] = _ShapedTensor((1, worker.DIM), np.float32)
+                elif fname == "audio_encoder_static_10s_int8.onnx":
+                    self.tensors["input_features"] = _ShapedTensor((1, worker.AUDIO_FRAMES, worker.AUDIO_MELS), np.float32)
+                    self.tensors["input_features_mask"] = _ShapedTensor((1, worker.AUDIO_FRAMES), bool)
+                    self.tensors["audio_features"] = _ShapedTensor((1, 250, 256), np.float32)
+                elif fname == "model_audio_250.onnx":
+                    self.tensors["input_ids"] = _ShapedTensor((1, worker.AUDIO_LEN), np.int64)
+                    self.tensors["attention_mask"] = _ShapedTensor((1, worker.AUDIO_LEN), np.int64)
+                    self.tensors["audio_features"] = _ShapedTensor((1, 250, 256), np.float32)
+                    self.tensors["sentence_embedding"] = _ShapedTensor((1, worker.DIM), np.float32)
+
+            def _compute(self) -> None:
+                if "sentence_embedding" in self.tensors:
+                    emb_t = self.tensors["sentence_embedding"].data
+                    emb_t.fill(0.0)
+                    if "image_features" in self.tensors:
+                        emb_t[0, 0] = float(np.mean(self.tensors["image_features"].data)) + 1.0
+                    elif "audio_features" in self.tensors:
+                        emb_t[0, 1] = float(np.mean(self.tensors["audio_features"].data)) + 1.0
+                    else:
+                        emb_t[0, int(self.tensors["input_ids"].data[0, 1]) % worker.DIM] = 1.0
+                elif 0 in self.tensors:
+                    self.tensors[0].data.fill(float(np.mean(self.tensors["pixel_values"].data)) + 0.5)
+                elif "audio_features" in self.tensors:
+                    self.tensors["audio_features"].data.fill(0.75)
+
+            def get_tensor(self, port: Any) -> _ShapedTensor:
+                return self.tensors[port]
+
+            def set_tensor(self, port: Any, tensor: _ShapedTensor) -> None:
+                set_tensor_calls.append((self.fname, str(port), tensor))
+                self.tensors[port] = tensor
+
+            def infer(self, inputs: Any = None) -> None:
+                assert inputs is None, "expected 0-arg pre-allocated infer()"
+                self.infer_no_arg_calls += 1
+                self._compute()
+
+            def start_async(self) -> None:
+                self.async_calls += 1
+                self._in_flight = True
+                events.append(f"start_async:{self.fname}")
+                self._compute()
+
+            def wait(self) -> None:
+                assert self._in_flight
+                self._in_flight = False
+                self.wait_calls += 1
+                events.append(f"wait:{self.fname}")
+
+        reqs_by_fname: dict[str, _ShapedAsyncReq] = {}
+
+        class _ShapedCompiled:
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+
+            def create_infer_request(self) -> _ShapedAsyncReq:
+                req = _ShapedAsyncReq(self.fname)
+                reqs_by_fname[self.fname] = req
+                return req
+
+            def output(self, key: Any) -> Any:
+                return key
+
+        force_vis70_cpu = {"enabled": False}
+
+        class _ShapedCore:
+            available_devices = ["CPU", "NPU.0"]
+
+            def get_property(self, device: str, prop: str) -> Any:
+                if device == "NPU.0":
+                    props = {
+                        "FULL_DEVICE_NAME": "Intel(R) AI Boost",
+                        "DEVICE_ARCHITECTURE": "4000",
+                        "NPU_DRIVER_VERSION": "32.0.100.3104",
+                        "NPU_MAX_TILES": 6,
+                        "NPU_DEVICE_TOTAL_MEM_SIZE": 8 * 1024**3,
+                        "NPU_DEVICE_ALLOC_MEM_SIZE": 256 * 1024**2,
+                        "OPTIMIZATION_CAPABILITIES": ["INT8", "FP16"],
+                        "SUPPORTED_PROPERTIES": {
+                            "PERFORMANCE_HINT": "RW",
+                            "WORKLOAD_TYPE": "RW",
+                            "NPU_TURBO": "RW",
+                            "CACHE_DIR": "RW",
+                            "CACHE_MODE": "RW",
+                            "NPU_DRIVER_VERSION": "RO",
+                            "NPU_MAX_TILES": "RO",
+                            "NPU_DEVICE_TOTAL_MEM_SIZE": "RO",
+                            "NPU_DEVICE_ALLOC_MEM_SIZE": "RO",
+                            "OPTIMIZATION_CAPABILITIES": "RO",
+                        },
+                    }
+                    return props[prop]
+                if device == "CPU":
+                    props = {
+                        "SUPPORTED_PROPERTIES": {
+                            "PERFORMANCE_HINT": "RW",
+                            "NUM_STREAMS": "RW",
+                            "PERFORMANCE_HINT_NUM_REQUESTS": "RW",
+                        }
+                    }
+                    return props[prop]
+                raise KeyError(prop)
+
+            def compile_model(self, path: str, device: str, config: dict) -> _ShapedCompiled:
+                fname = Path(path).name
+                if force_vis70_cpu["enabled"] and fname == "vision_encoder_static_70.onnx" and device == "NPU.0":
+                    raise RuntimeError("NPU OOM")
+                compile_configs.append((fname, device, dict(config)))
+                if "CACHE_DIR" in config:
+                    (Path(config["CACHE_DIR"]) / "model.blob").write_bytes(b"B" * 128)
+                return _ShapedCompiled(fname)
+
+        class _BatchTokenizer(_FakeTokenizer):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encode_batch_calls = 0
+
+            def encode_batch(self, texts: list[str], add_special_tokens: bool = True) -> list[_FakeEncoding]:
+                self.encode_batch_calls += 1
+                return [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]
+
+        fake_ov = mock.MagicMock()
+        fake_ov.__version__ = "2026.5.0"
+        fake_ov.Core.return_value = _ShapedCore()
+        batch_tok = _BatchTokenizer()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = batch_tok
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+            cache_dir = root / "cache"
+
+            img1 = root / "i1.png"
+            img2 = root / "i2.png"
+            Image.new("RGB", (192, 192), color=(40, 80, 120)).save(img1, format="PNG")
+            Image.new("RGB", (192, 192), color=(120, 80, 40)).save(img2, format="PNG")
+
+            wav_22s = root / "clip_22s.wav"
+            sr = 16000
+            n_samples = sr * 22
+            pcm = (0.25 * np.sin(2.0 * math.pi * 440.0 * np.arange(n_samples) / sr) * 32767.0).astype("<i2")
+            with wave.open(str(wav_22s), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(sr)
+                w.writeframes(pcm.tobytes())
+
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_NPU_TURBO": "1"}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+            ):
+                # 1. Verify richer --probe telemetry.
+                probe = worker.probe_npu()
+                self.assertTrue(probe["available"])
+                self.assertEqual(probe["device"], "NPU.0")
+                self.assertEqual(probe["npu_driver_version"], "32.0.100.3104")
+                self.assertEqual(probe["npu_max_tiles"], 6)
+                self.assertEqual(probe["npu_total_mem_bytes"], 8 * 1024**3)
+                self.assertEqual(probe["npu_alloc_mem_bytes"], 256 * 1024**2)
+                self.assertEqual(probe["optimization_capabilities"], ["INT8", "FP16"])
+                self.assertGreaterEqual(probe["probe_ms"], 0.0)
+
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False, cache_dir=str(cache_dir))
+
+                # 2. Verify compile properties for text_q32 (DEFAULT + OPTIMIZE_SPEED + NPU_TURBO).
+                q32_cfg = compile_configs[0][2]
+                self.assertEqual(q32_cfg["PERFORMANCE_HINT"], "LATENCY")
+                self.assertEqual(q32_cfg["WORKLOAD_TYPE"], "DEFAULT")
+                self.assertEqual(q32_cfg["CACHE_MODE"], "OPTIMIZE_SPEED")
+                self.assertEqual(q32_cfg["NPU_TURBO"], "YES")
+
+                # 3. Multi-item embed_texts uses encode_batch + async pipelining + pre-allocated views.
+                t_vecs, t_errs = emb.embed_texts(["alpha one", "beta two", "gamma three"])
+                self.assertEqual(t_errs, [None, None, None])
+                self.assertEqual(batch_tok.encode_batch_calls, 1)
+                q32_req = reqs_by_fname["model_text_q32.onnx"]
+                self.assertGreaterEqual(q32_req.async_calls, 2)
+                self.assertEqual(q32_req.async_calls, q32_req.wait_calls)
+
+                # Long doc uses BACKGROUND workload type.
+                emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                d256_cfg = [c for fn, _d, c in compile_configs if fn == "model_text_d256.onnx"][0]
+                self.assertEqual(d256_cfg["WORKLOAD_TYPE"], "BACKGROUND")
+
+                # 4. Multi-item embed_images: zero-copy set_tensor + async overlap + cached prompt.
+                i_vecs, i_errs = emb.embed_images([str(img1), str(img2)], budget=140)
+                self.assertEqual(i_errs, [None, None])
+                self.assertTrue(all(v is not None for v in i_vecs))
+                self.assertIn(("vision_140", "image_text_140"), emb._zero_copy_bindings)
+                self.assertTrue(any(fn == "model_image_140.onnx" and port == "image_features" for fn, port, _ in set_tensor_calls))
+                self.assertGreaterEqual(reqs_by_fname["vision_encoder_static_140.onnx"].async_calls, 1)
+                self.assertGreater(len(emb._media_prompt_cache), 0)
+
+                # Cross-device fallback (vision_70 on CPU, image_text_70 on NPU.0) skips zero-copy and uses copyto!
+                force_vis70_cpu["enabled"] = True
+                i70_vecs, i70_errs = emb.embed_images([str(img1)], budget=70)
+                force_vis70_cpu["enabled"] = False
+                self.assertEqual(i70_errs, [None])
+                self.assertNotIn(("vision_70", "image_text_70"), emb._zero_copy_bindings)
+                cpu_cfg = [c for fn, dev, c in compile_configs if fn == "vision_encoder_static_70.onnx" and dev == "CPU"][0]
+                self.assertEqual(cpu_cfg["PERFORMANCE_HINT"], "LATENCY")
+                self.assertEqual(cpu_cfg["NUM_STREAMS"], "1")
+                self.assertEqual(cpu_cfg["PERFORMANCE_HINT_NUM_REQUESTS"], 1)
+
+                # 5. Multi-window audio: zero-copy + async window overlap!
+                a_vecs, a_errs = emb.embed_audio([str(wav_22s)])
+                self.assertEqual(a_errs, [None])
+                self.assertIsNotNone(a_vecs[0])
+                self.assertIn(("audio_10s", "audio_text_250"), emb._zero_copy_bindings)
+                self.assertGreaterEqual(reqs_by_fname["audio_encoder_static_10s_int8.onnx"].async_calls, 2)
+
+                # 6. Verify rich dynamic telemetry in info AND compact timing_ms in serve() replies.
+                info = emb.info
+                tel = info["telemetry"]
+                self.assertIn("text_q32", tel["stages"])
+                self.assertEqual(tel["stages"]["text_q32"]["cache_bytes"], 128)
+                self.assertGreaterEqual(tel["stages"]["text_q32"]["infer_count"], 3)
+                self.assertEqual(tel["stages"]["vision_70"]["cache_status"], "cpu_fallback")
+                self.assertGreaterEqual(tel["residency"]["eviction_count"], 2)
+                self.assertEqual(tel["residency"]["pinned_stages"], ["text_q32"])
+                dh = tel["device_health"]
+                self.assertEqual(dh["device"], "NPU.0")
+                self.assertEqual(dh["driver_version"], "32.0.100.3104")
+                self.assertEqual(dh["npu_alloc_mem_bytes"], 256 * 1024**2)
+                self.assertEqual(dh["cpu_fallback_stages"], ["vision_70"])
+                self.assertGreaterEqual(dh["requests_total"], 5)
+                self.assertIsInstance(dh["rss_bytes"], int)
+
+                # Verify serve() emits compact timing_ms on replies.
+                stdin = io.StringIO(
+                    json.dumps({"id": 1, "op": "text", "inputs": ["hello"]})
+                    + "\n"
+                    + json.dumps({"id": 2, "op": "info"})
+                    + "\n"
+                    + json.dumps({"id": 3, "op": "quit"})
+                    + "\n"
+                )
+                stdout = io.StringIO()
+                with (
+                    mock.patch.object(worker.sys, "stdin", stdin),
+                    mock.patch.object(worker.sys, "stdout", stdout),
+                ):
+                    self.assertEqual(worker.serve(emb), 0)
+                replies = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+                self.assertIn("timing_ms", replies[1])
+                self.assertEqual(set(replies[1]["timing_ms"].keys()), {"total_ms", "preprocess_ms", "compile_ms", "infer_ms"})
+                self.assertIn("telemetry", replies[2]["info"])
+                emb.close()
+
+    def test_zero_copy_partial_eviction_restores_original_tensor_before_cpu_fallback(self) -> None:
+        """Regression test: embed_images (zero-copy) -> text_d256 partial eviction -> vision_140 CPU fallback."""
+        class _Tensor:
+            def __init__(self, shape: tuple[int, ...], dtype: Any) -> None:
+                self.data = np.zeros(shape, dtype=dtype)
+
+        reqs: dict[str, Any] = {}
+        orig_img_feat_tensor: dict[str, _Tensor] = {}
+
+        class _Req:
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+                self.tensors: dict[Any, _Tensor] = {}
+                if fname == "model_text_q32.onnx":
+                    self.tensors["input_ids"] = _Tensor((1, worker.QUERY_LEN), np.int64)
+                    self.tensors["attention_mask"] = _Tensor((1, worker.QUERY_LEN), np.int64)
+                    self.tensors["sentence_embedding"] = _Tensor((1, worker.DIM), np.float32)
+                elif fname == "model_text_d256.onnx":
+                    self.tensors["input_ids"] = _Tensor((1, worker.DOC_LEN), np.int64)
+                    self.tensors["attention_mask"] = _Tensor((1, worker.DOC_LEN), np.int64)
+                    self.tensors["sentence_embedding"] = _Tensor((1, worker.DIM), np.float32)
+                elif fname == "vision_encoder_static_140.onnx":
+                    self.tensors["pixel_values"] = _Tensor((1, 140 * 9, 768), np.float32)
+                    self.tensors["pixel_position_ids"] = _Tensor((1, 140 * 9, 2), np.int64)
+                    self.tensors[0] = _Tensor((1, 140, 256), np.float32)
+                elif fname == "model_image_140.onnx":
+                    self.tensors["input_ids"] = _Tensor((1, worker.IMAGE_LEN[140]), np.int64)
+                    self.tensors["attention_mask"] = _Tensor((1, worker.IMAGE_LEN[140]), np.int64)
+                    feat_t = _Tensor((1, 140, 256), np.float32)
+                    self.tensors["image_features"] = feat_t
+                    orig_img_feat_tensor["tensor"] = feat_t
+                    self.tensors["sentence_embedding"] = _Tensor((1, worker.DIM), np.float32)
+
+            def get_tensor(self, port: Any) -> _Tensor:
+                return self.tensors[port]
+
+            def set_tensor(self, port: Any, tensor: _Tensor) -> None:
+                self.tensors[port] = tensor
+
+            def infer(self, inputs: Any = None) -> None:
+                assert inputs is None
+                if self.fname == "vision_encoder_static_140.onnx":
+                    # Encode image brightness (0.0 for black, 1.0 for white) into active patches mean.
+                    pos = self.tensors["pixel_position_ids"].data[0]
+                    valid = (pos >= 0).all(axis=-1)
+                    brightness = float(np.mean(self.tensors["pixel_values"].data[0][valid]))
+                    self.tensors[0].data.fill(brightness)
+                elif self.fname == "model_image_140.onnx":
+                    # Read strictly from the currently bound `image_features` tensor!
+                    val = float(np.mean(self.tensors["image_features"].data))
+                    out = self.tensors["sentence_embedding"].data
+                    out.fill(0.0)
+                    out[0, 0] = 1.0 - val
+                    out[0, 1] = val
+                else:
+                    out = self.tensors["sentence_embedding"].data
+                    out.fill(0.0)
+                    out[0, 2] = 1.0
+
+        class _Compiled:
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+
+            def create_infer_request(self) -> _Req:
+                r = _Req(self.fname)
+                reqs[self.fname] = r
+                return r
+
+            def output(self, key: Any) -> Any:
+                return key
+
+        force_vis140_cpu = {"enabled": False}
+
+        class _Core:
+            available_devices = ["CPU", "NPU"]
+
+            def compile_model(self, path: str, device: str, _config: dict) -> _Compiled:
+                fname = Path(path).name
+                if force_vis140_cpu["enabled"] and fname == "vision_encoder_static_140.onnx" and device == "NPU":
+                    raise RuntimeError("NPU out of memory on reload")
+                return _Compiled(fname)
+
+        fake_ov = mock.MagicMock()
+        fake_ov.Core.return_value = _Core()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+            black_png = root / "black.png"
+            white_png = root / "white.png"
+            Image.new("RGB", (96, 96), color=(0, 0, 0)).save(black_png, format="PNG")
+            Image.new("RGB", (96, 96), color=(255, 255, 255)).save(white_png, format="PNG")
+
+            with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False)
+
+                # Step 1: embed_images on NPU binds vision_140 -> image_text_140 zero-copy.
+                v1, e1 = emb.embed_images([str(black_png), str(white_png)], budget=140)
+                self.assertEqual(e1, [None, None])
+                self.assertAlmostEqual(float(v1[0][0]), 1.0, places=5)
+                self.assertAlmostEqual(float(v1[1][1]), 1.0, places=5)
+                self.assertIn(("vision_140", "image_text_140"), emb._zero_copy_bindings)
+                img_txt_req = reqs["model_image_140.onnx"]
+                evicted_vis_tensor = reqs["vision_encoder_static_140.onnx"].get_tensor(0)
+                self.assertIs(img_txt_req.get_tensor("image_features"), evicted_vis_tensor)
+
+                # Step 2: Long doc triggers text_d256 -> partial eviction evicts ONLY vision_140 while
+                # image_text_140 stays resident; image_text_140 must immediately restore its original tensor!
+                _, e_doc = emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                self.assertEqual(e_doc, [None])
+                self.assertNotIn("vision_140", emb._stages)
+                self.assertIn("image_text_140", emb._stages)
+                self.assertNotIn(("vision_140", "image_text_140"), emb._zero_copy_bindings)
+                self.assertIs(img_txt_req.get_tensor("image_features"), orig_img_feat_tensor["tensor"])
+                self.assertIsNot(img_txt_req.get_tensor("image_features"), evicted_vis_tensor)
+
+                # Step 3: Reload vision_140 with CPU fallback while image_text_140 stays on NPU (zero_copy=False).
+                # np.copyto into txt_views["image_features"] MUST feed the live tensor read by txt_req.infer()!
+                force_vis140_cpu["enabled"] = True
+                v2, e2 = emb.embed_images([str(black_png), str(white_png)], budget=140)
+                self.assertEqual(e2, [None, None])
+                self.assertEqual(emb._stage_devices["vision_140"], "CPU")
+                self.assertEqual(emb._stage_devices["image_text_140"], "NPU")
+                self.assertNotIn(("vision_140", "image_text_140"), emb._zero_copy_bindings)
+                # Black -> [1, 0], White -> [0, 1] (NOT stale identical [0, 1] from evicted tensor!).
+                self.assertAlmostEqual(float(v2[0][0]), 1.0, places=5)
+                self.assertAlmostEqual(float(v2[0][1]), 0.0, places=5)
+                self.assertAlmostEqual(float(v2[1][0]), 0.0, places=5)
+                self.assertAlmostEqual(float(v2[1][1]), 1.0, places=5)
+                emb.close()
+
 
 class DigUpMLXWorkerTests(unittest.TestCase):
     def test_sanitize_text_and_validate_rows(self) -> None:
@@ -1356,6 +2465,249 @@ class DigUpMLXWorkerTests(unittest.TestCase):
         with mock.patch.object(mlx_worker.sys, "stdout", io.StringIO()):
             with self.assertRaises(ValueError):
                 mlx_worker.reply({"ok": True, "val": float("nan")})
+
+    def test_mlx_nan_surrogates_stdin_oserror_signal_and_protocol_isolation(self) -> None:
+        class _FakeMLXEmbedder:
+            info = {"model": "google/embeddinggemma-2", "dim": mlx_worker.DIM}
+
+            def text(self, inputs):
+                out = np.zeros((len(inputs), mlx_worker.DIM), dtype=np.float32)
+                if len(inputs):
+                    out[:, 0] = 1.0
+                return out, [None] * len(inputs)
+
+        # 1. NaN/Infinity JSON rejected, lone surrogates sanitized, timing_ms emitted.
+        lines_in = [
+            '{"id": NaN, "op": "info"}',
+            '{"id": Infinity, "op": "info"}',
+            '{"id": "bad\\ud800id", "op": "unknown"}',
+            json.dumps({"id": 5, "op": "text", "inputs": ["hi"]}),
+            json.dumps({"id": 6, "op": "quit"}),
+        ]
+        stdin = io.StringIO("\n".join(lines_in) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(mlx_worker.sys, "stdin", stdin),
+            mock.patch.object(mlx_worker.sys, "stdout", stdout),
+            mock.patch.object(mlx_worker.sys, "stderr", stderr),
+        ):
+            self.assertEqual(mlx_worker.serve(_FakeMLXEmbedder()), 0)
+        raw_out = stdout.getvalue()
+        self.assertNotIn("\\ud800", raw_out.lower())
+        replies = [json.loads(line, parse_constant=mlx_worker._reject_json_constant) for line in raw_out.splitlines() if line.strip()]
+        self.assertFalse(replies[1]["ok"])
+        self.assertIsNone(replies[1]["id"])
+        self.assertFalse(replies[2]["ok"])
+        self.assertIsNone(replies[2]["id"])
+        self.assertFalse(replies[3]["ok"])
+        self.assertEqual(replies[3]["id"], "bad\ufffdid")
+        self.assertTrue(replies[4]["ok"])
+        self.assertIn("timing_ms", replies[4])
+        self.assertTrue(replies[5]["ok"])
+
+        # 2. BrokenPipe / OSError on stdin exits cleanly with 0.
+        class _ErrStdin:
+            def __iter__(self):
+                return self
+
+            def __next__(self) -> str:
+                raise OSError(errno.EIO, "stdin aborted")
+
+        with (
+            mock.patch.object(mlx_worker.sys, "stdin", _ErrStdin()),
+            mock.patch.object(mlx_worker.sys, "stdout", io.StringIO()),
+            mock.patch.object(mlx_worker.sys, "stderr", io.StringIO()),
+        ):
+            self.assertEqual(mlx_worker.serve(_FakeMLXEmbedder()), 0)
+
+        # 3. _is_broken_pipe covers winerror 109/232 and EINVAL; configure_stdio uses newline="\n".
+        self.assertTrue(mlx_worker._is_broken_pipe(OSError(errno.EINVAL, "ucrt")))
+        self.assertFalse(mlx_worker._is_broken_pipe(OSError(errno.EINVAL, "other"), allow_einval=False))
+        win_err = OSError("broken")
+        win_err.winerror = 232
+        self.assertTrue(mlx_worker._is_broken_pipe(win_err))
+
+        # 4. isolate_protocol_stdout blocks fd 1 C/Python noise in a real subprocess.
+        script = (
+            "import os, sys; "
+            f"sys.path.insert(0, {_WORKER_PARENT!r}); "
+            "import digup_worker as w; "
+            "w.configure_stdio(); "
+            "w.isolate_protocol_stdout(); "
+            "os.write(1, b'MLX NATIVE STDOUT NOISE\\n'); "
+            "print('PYTHON STDOUT NOISE', flush=True); "
+            "w.reply({'ok': True, 'mlx': 1}); "
+            "w._close_protocol_stdout();"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+        self.assertEqual(proc.stdout, '{"ok":true,"mlx":1}\n')
+        self.assertIn("MLX NATIVE STDOUT NOISE", proc.stderr)
+        self.assertIn("PYTHON STDOUT NOISE", proc.stderr)
+
+        # 5. Async-signal-safe shutdown handler writes to fd 2 without touching sys.stderr.
+        prev_handlers = {
+            sig: signal.getsignal(sig)
+            for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None))
+            if sig is not None
+        }
+        writes: list[tuple[int, bytes]] = []
+        try:
+            mlx_worker._install_signal_handlers()
+            handler = signal.getsignal(signal.SIGTERM)
+            with mock.patch.object(mlx_worker.os, "write", side_effect=lambda fd, b: writes.append((fd, b)) or len(b)):
+                with self.assertRaises(SystemExit) as ctx:
+                    handler(signal.SIGTERM, None)
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertEqual(writes[0][0], 2)
+        finally:
+            for sig, h in prev_handlers.items():
+                signal.signal(sig, h)
+
+    def test_mlx_pack_vectors_float_budget_path_validation_and_single_item_no_double_retry(self) -> None:
+        # 1. pack_vectors rejects empty 3D array (2, 0, 768) and empty (0, 768) with mismatched errors.
+        with self.assertRaises(ValueError):
+            mlx_worker.pack_vectors(np.zeros((2, 0, mlx_worker.DIM), dtype=np.float32), [])
+        with self.assertRaises(ValueError):
+            mlx_worker.pack_vectors(np.zeros((0, mlx_worker.DIM), dtype=np.float32), ["extra"])
+
+        emb = object.__new__(mlx_worker.Embedder)
+        cleared = {"count": 0}
+        model_calls = {"count": 0}
+
+        class _FakeMX:
+            float32 = np.float32
+
+            @staticmethod
+            def array(x):
+                return x
+
+            @staticmethod
+            def clear_cache():
+                cleared["count"] += 1
+
+        emb.mx = _FakeMX()
+        emb.text_only = False
+        emb.processor = mock.MagicMock()
+
+        def _tok(batch, **_kwargs):
+            return {"batch": batch}
+
+        def _fail_model(batch):
+            del batch
+            model_calls["count"] += 1
+            raise RuntimeError("deterministic fail")
+
+        emb.tokenizer = _tok
+        emb.model = _fail_model
+
+        # 2. Float budget 280.0 must be rejected!
+        with self.assertRaises(ValueError):
+            emb.media("image", ["a.png"], budget=280.0)  # type: ignore[arg-type]
+
+        # 3. Single-item failure in text() must NOT flush cache or retry twice.
+        vecs_1, errs_1 = emb.text(["FAIL_ONE"])
+        self.assertEqual(model_calls["count"], 1)
+        self.assertEqual(cleared["count"], 0)
+        self.assertEqual(vecs_1.shape, (1, mlx_worker.DIM))
+        self.assertIn("RuntimeError: deterministic fail", errs_1[0] or "")
+
+        # 4. Path validation rejects None, http(s):// URLs, and missing local files WITHOUT calling processor!
+        for bad_path in (None, "", "http://example.com/a.jpg", "https://example.com/a.jpg", "/nonexistent/img.png"):
+            emb.processor.apply_chat_template.reset_mock()
+            cleared["count"] = 0
+            vecs_m, errs_m = emb.media("image", [bad_path], budget=280)
+            self.assertEqual(emb.processor.apply_chat_template.call_count, 0)
+            self.assertEqual(cleared["count"], 0)
+            self.assertIsNotNone(errs_m[0])
+            self.assertEqual(vecs_m.shape, (1, mlx_worker.DIM))
+
+    def test_mlx_text_length_sorting_max_chars_telemetry_and_close(self) -> None:
+        # 1. MAX_TEXT_CHARS == 65_536 and sanitize_text bounds prefix before regexes.
+        self.assertEqual(mlx_worker.MAX_TEXT_CHARS, 65_536)
+        self.assertEqual(mlx_worker.sanitize_text((" " * 200_000) + "abc", max_chars=256), "abc")
+        self.assertEqual(len(mlx_worker.sanitize_text("x" * 200_000, max_chars=mlx_worker.MAX_TEXT_CHARS)), 65_536)
+
+        emb = object.__new__(mlx_worker.Embedder)
+        cleared = {"count": 0}
+        seen_batches: list[list[str]] = []
+
+        class _FakeMX:
+            float32 = np.float32
+
+            @staticmethod
+            def array(x):
+                return x
+
+            @staticmethod
+            def clear_cache():
+                cleared["count"] += 1
+
+            @staticmethod
+            def get_active_memory() -> int:
+                return 123_456
+
+            @staticmethod
+            def get_peak_memory() -> int:
+                return 234_567
+
+            @staticmethod
+            def get_cache_memory() -> int:
+                return 34_567
+
+        emb.mx = _FakeMX()
+        emb.text_only = True
+        emb.processor = None
+        emb._started_monotonic = 1.0
+        emb._base_info = {"model": "google/embeddinggemma-2", "dim": mlx_worker.DIM, "text_only": True}
+
+        def _tok(batch, **_kwargs):
+            seen_batches.append(list(batch))
+            return {"batch": batch}
+
+        def _model(batch):
+            rows = []
+            for item in batch:
+                v = np.zeros(mlx_worker.DIM, dtype=np.float32)
+                # Encode original item index from prefix "idx:N:" into vector position N!
+                idx_num = int(item.split(":", 2)[1])
+                v[idx_num % mlx_worker.DIM] = 1.0
+                rows.append(v)
+            return mock.MagicMock(text_embeds=np.stack(rows, axis=0))
+
+        emb.tokenizer = _tok
+        emb.model = _model
+
+        # 2. Multi-batch (>16) inputs alternating short and long texts are length-sorted into batches and unsorted back.
+        inputs = [f"idx:{i}:" + ("L" * 400 if i % 2 == 0 else "s") for i in range(32)]
+        vecs, errs = emb.text(inputs)
+        self.assertEqual(errs, [None] * 32)
+        self.assertEqual(len(seen_batches), 2)
+        # Batch 0 should contain all 16 short strings; batch 1 all 16 long strings!
+        self.assertTrue(all(len(s) < 20 for s in seen_batches[0]))
+        self.assertTrue(all(len(s) > 400 for s in seen_batches[1]))
+        # Outputs must be restored to EXACT original order!
+        for i in range(32):
+            self.assertAlmostEqual(float(vecs[i, i]), 1.0, places=5)
+
+        # 3. Dynamic info exposes MLX memory & counters telemetry.
+        info = emb.info
+        tel = info["telemetry"]
+        self.assertEqual(tel["memory"]["active_bytes"], 123_456)
+        self.assertEqual(tel["memory"]["peak_bytes"], 234_567)
+        self.assertEqual(tel["memory"]["cache_bytes"], 34_567)
+        self.assertIsInstance(tel["memory"]["rss_bytes"], int)
+        self.assertEqual(tel["counters"]["requests_total"], 1)
+        self.assertEqual(tel["counters"]["items_total"], 32)
+        self.assertEqual(tel["counters"]["item_errors_total"], 0)
+
+        # 4. Embedder.close() flushes cache, clears references, and is idempotent.
+        emb.close()
+        self.assertEqual(cleared["count"], 1)
+        self.assertIsNone(emb.model)
+        self.assertIsNone(emb.tokenizer)
+        emb.close()
+        self.assertEqual(cleared["count"], 2)
 
 
 if __name__ == "__main__":

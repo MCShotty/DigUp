@@ -5,9 +5,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 use serde_json::{json, Value};
-use std::collections::HashMap;
-#[cfg(windows)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 #[cfg(windows)]
@@ -15,6 +13,7 @@ use std::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::time::UNIX_EPOCH;
 
@@ -43,12 +42,36 @@ struct IconJob {
     icon_cache: PathBuf,
 }
 
+/// In-memory icon resolution entry: caches extracted PNGs indefinitely and transient failures only with bounded
+/// exponential backoff (never permanently negative-caching an AV/file-lock error).
+#[derive(Clone, Debug)]
+enum CachedIcon {
+    Ready(String),
+    Failed { attempts: u8, retry_after: Instant },
+}
+
+impl CachedIcon {
+    fn failed_after(prev_attempts: u8, now: Instant) -> Self {
+        let attempts = prev_attempts.saturating_add(1).min(5);
+        let shift = u32::from(attempts.saturating_sub(1).min(4));
+        let backoff = Duration::from_secs(30u64 << shift); // 30s, 60s, 120s, 240s, 480s
+        Self::Failed { attempts, retry_after: now + backoff }
+    }
+
+    fn should_retry(&self, now: Instant) -> bool {
+        match self {
+            Self::Ready(_) => false,
+            Self::Failed { retry_after, .. } => now >= *retry_after,
+        }
+    }
+}
+
 pub struct AppCatalog {
     entries: RwLock<Vec<AppEntry>>,
     icon_cache: PathBuf,
     generation: AtomicU64,
-    /// In-memory cache of `cache_filename -> Some(png_path)` (or `None` for negative-cached iconless apps).
-    icon_memo: Arc<RwLock<HashMap<String, Option<String>>>>,
+    /// In-memory cache of `cache_filename -> CachedIcon`.
+    icon_memo: Arc<RwLock<HashMap<String, CachedIcon>>>,
     #[cfg(windows)]
     icon_in_flight: Arc<Mutex<HashSet<String>>>,
     #[cfg(windows)]
@@ -90,9 +113,24 @@ impl AppCatalog {
                 let _com = StaComGuard::enter();
                 while let Ok(job) = rx.recv() {
                     let extracted = ensure_icon_png(&job.exe_path, &job.cache_filename, &job.icon_cache);
-                    memo.write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(job.cache_filename.clone(), extracted);
+                    {
+                        let mut guard = memo.write().unwrap_or_else(|e| e.into_inner());
+                        match extracted {
+                            Some(path) => {
+                                guard.insert(job.cache_filename.clone(), CachedIcon::Ready(path));
+                            }
+                            None => {
+                                let prev = match guard.get(&job.cache_filename) {
+                                    Some(CachedIcon::Failed { attempts, .. }) => *attempts,
+                                    _ => 0,
+                                };
+                                guard.insert(
+                                    job.cache_filename.clone(),
+                                    CachedIcon::failed_after(prev, Instant::now()),
+                                );
+                            }
+                        }
+                    }
                     in_flight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -134,10 +172,12 @@ impl AppCatalog {
                     .filter_map(|e| e.file_name().into_string().ok())
                     .filter(|name| name.ends_with(".png"))
                     .collect();
+                let mut active_pngs: HashSet<String> = HashSet::with_capacity(discovered.len());
                 let mut warm_memo: Vec<(String, String)> = Vec::new();
                 let mut to_preextract: Vec<(String, String)> = Vec::new();
                 for entry in &mut discovered {
                     let cache_file = icon_cache_filename(&entry.path, entry.modified, entry.size);
+                    active_pngs.insert(cache_file.clone());
                     if existing_pngs.contains(&cache_file) {
                         let full = catalog.icon_cache.join(&cache_file).display().to_string();
                         entry.icon_path = Some(full.clone());
@@ -148,6 +188,11 @@ impl AppCatalog {
                         to_preextract.push((entry.path.clone(), cache_file));
                     }
                 }
+                let pruned = if !discovered.is_empty() {
+                    prune_orphaned_icons(&catalog.icon_cache, &existing_pngs, &active_pngs)
+                } else {
+                    Vec::new()
+                };
                 {
                     let mut guard = catalog.entries.write().unwrap_or_else(|e| e.into_inner());
                     if catalog.generation.load(Ordering::SeqCst) != generation {
@@ -155,10 +200,15 @@ impl AppCatalog {
                     }
                     *guard = discovered;
                 }
-                if !warm_memo.is_empty() {
+                {
                     let mut memo = catalog.icon_memo.write().unwrap_or_else(|e| e.into_inner());
+                    // Clear transient failure entries on catalog refresh so previously locked apps retry cleanly.
+                    memo.retain(|_, val| matches!(val, CachedIcon::Ready(_)));
+                    for removed in &pruned {
+                        memo.remove(removed);
+                    }
                     for (key, path) in warm_memo {
-                        memo.insert(key, Some(path));
+                        memo.insert(key, CachedIcon::Ready(path));
                     }
                 }
                 for (exe_path, cache_file) in to_preextract {
@@ -192,6 +242,7 @@ impl AppCatalog {
             scored.into_iter().map(|(s, e)| (s, e.clone())).collect()
         };
 
+        let now = Instant::now();
         let mut to_extract: Vec<(String, String)> = Vec::new();
         let results = {
             let memo = self.icon_memo.read().unwrap_or_else(|e| e.into_inner());
@@ -201,11 +252,15 @@ impl AppCatalog {
                     let cache_file = icon_cache_filename(&entry.path, entry.modified, entry.size);
                     let icon = if entry.icon_path.is_some() {
                         entry.icon_path.clone()
-                    } else if let Some(cached) = memo.get(&cache_file) {
-                        cached.clone()
                     } else {
-                        to_extract.push((entry.path.clone(), cache_file));
-                        None
+                        match memo.get(&cache_file) {
+                            Some(CachedIcon::Ready(path)) => Some(path.clone()),
+                            Some(failed) if !failed.should_retry(now) => None,
+                            _ => {
+                                to_extract.push((entry.path.clone(), cache_file));
+                                None
+                            }
+                        }
                     };
 
                     let mut info = json!({
@@ -246,6 +301,30 @@ impl AppCatalog {
 
         results
     }
+}
+
+/// Removes stale `<16-hex>.png` cache files under `icon_cache` that are no longer referenced by any discovered app.
+fn prune_orphaned_icons(
+    icon_cache: &Path,
+    existing_pngs: &HashSet<String>,
+    active_pngs: &HashSet<String>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for file in existing_pngs {
+        if active_pngs.contains(file) {
+            continue;
+        }
+        let is_hashed_png = file.len() == 20
+            && file.ends_with(".png")
+            && file[..16].bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hashed_png {
+            continue;
+        }
+        if std::fs::remove_file(icon_cache.join(file)).is_ok() {
+            removed.push(file.clone());
+        }
+    }
+    removed
 }
 
 /// Normalizes a Windows path for deduplication and icon cache keys (`/` → `\`, collapses duplicate `\`, trims
@@ -515,6 +594,12 @@ pub fn deduplicate_apps(candidates: Vec<AppEntry>) -> Vec<AppEntry> {
                 if existing.icon_path.is_none() {
                     existing.icon_path = entry.icon_path;
                 }
+                if existing.modified == 0 && entry.modified != 0 {
+                    existing.modified = entry.modified;
+                }
+                if existing.size == 0 && entry.size != 0 {
+                    existing.size = entry.size;
+                }
             }
             None => {
                 by_key.insert(key, entry);
@@ -553,6 +638,18 @@ fn classify_lnk_path(path: String) -> LnkTarget {
         LnkTarget::Exe(path)
     } else {
         LnkTarget::NonExe(path)
+    }
+}
+
+/// Joins MS-SHLLINK `LocalBasePath` and `CommonPathSuffix`, inserting `\` when both parts are non-empty and lack a
+/// boundary separator.
+fn join_lnk_base_suffix(base: String, suffix: &str) -> String {
+    if suffix.is_empty() {
+        base
+    } else if base.ends_with('\\') || suffix.starts_with('\\') {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}\\{suffix}")
     }
 }
 
@@ -608,7 +705,7 @@ fn parse_lnk_target(bytes: &[u8]) -> LnkTarget {
                             } else {
                                 String::new()
                             };
-                            base.filter(|b| !b.is_empty()).map(|b| format!("{b}{suffix}"))
+                            base.filter(|b| !b.is_empty()).map(|b| join_lnk_base_suffix(b, &suffix))
                         } else {
                             None
                         }
@@ -628,7 +725,7 @@ fn parse_lnk_target(bytes: &[u8]) -> LnkTarget {
                             } else {
                                 String::new()
                             };
-                            return classify_lnk_path(format!("{base}{suffix}"));
+                            return classify_lnk_path(join_lnk_base_suffix(base, &suffix));
                         }
                     }
                 }
@@ -969,6 +1066,38 @@ fn discover_windows_apps(extra_folders: &[String], skipped: &[String], icon_cach
     deduplicate_apps(candidates)
 }
 
+/// Returns true if a Start Menu shortcut stem represents a non-app link (uninstaller, readme, docs, license, website)
+/// without dropping genuine apps like Windows' built-in `"Get Help"`.
+fn is_noise_shortcut_name(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower == "get help" {
+        return false;
+    }
+    if lower.contains("uninstall")
+        || lower.contains("readme")
+        || lower.contains("read me")
+        || lower.contains("license")
+        || lower.contains("website")
+        || lower.contains("web site")
+        || lower.contains("release notes")
+        || lower.contains("changelog")
+    {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    matches!(words.as_slice(), ["help"] | ["manual"] | ["manuals"] | ["documentation"])
+        || words
+            .last()
+            .is_some_and(|w| matches!(*w, "help" | "manual" | "manuals" | "documentation"))
+        || matches!(words.first(), Some(&"help" | &"manual") if words.get(1) == Some(&"for"))
+}
+
 #[cfg(windows)]
 fn scan_start_menu(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<AppEntry>) {
     if depth > max_depth {
@@ -986,14 +1115,7 @@ fn scan_start_menu(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<App
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        let lower_stem = stem.to_ascii_lowercase();
-        if lower_stem.contains("uninstall")
-            || lower_stem.contains("readme")
-            || lower_stem.contains("help")
-            || lower_stem.contains("license")
-            || lower_stem.contains("website")
-            || lower_stem.contains("manual")
-        {
+        if is_noise_shortcut_name(stem) {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -1155,6 +1277,19 @@ fn scan_registry_uninstall(out: &mut Vec<AppEntry>) {
     for (root, subkey) in paths {
         for sub in reg_enum_subkeys(root, subkey) {
             let key_path = format!(r"{subkey}\{sub}");
+            // Skip hidden system components, sub-patches, and hotfixes.
+            if reg_read_dword(root, &key_path, "SystemComponent") == Some(1) {
+                continue;
+            }
+            if reg_read_string(root, &key_path, "ParentKeyName").is_some_and(|s| !s.trim().is_empty()) {
+                continue;
+            }
+            if reg_read_string(root, &key_path, "ReleaseType").is_some_and(|s| {
+                let lower = s.trim().to_ascii_lowercase();
+                matches!(lower.as_str(), "security update" | "update" | "hotfix")
+            }) {
+                continue;
+            }
             let Some(display_name) = reg_read_string(root, &key_path, "DisplayName") else { continue };
             let display_name = display_name.trim().to_string();
             if display_name.is_empty() {
@@ -1297,6 +1432,37 @@ fn reg_enum_subkeys(root: windows_sys::Win32::System::Registry::HKEY, subkey: &s
         }
     }
     names
+}
+
+#[cfg(windows)]
+fn reg_read_dword(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_DWORD};
+    let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut raw_hkey: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut raw_hkey) } != ERROR_SUCCESS || raw_hkey.is_null() {
+        return None;
+    }
+    let key = RegKey(raw_hkey);
+    let val_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut kind = 0u32;
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            val_w.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            (&mut value as *mut u32).cast::<u8>(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS && kind == REG_DWORD && size == 4).then_some(value)
 }
 
 #[cfg(windows)]
@@ -1513,26 +1679,49 @@ fn extract_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
         BI_RGB, DIB_RGB_COLORS,
     };
     use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
-
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut shfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        SHGetFileInfoW(
-            wide.as_ptr(),
-            0,
-            &mut shfi,
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        )
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
     };
-    if ok == 0 || shfi.hIcon.is_null() {
-        return None;
+
+    let normalized = path.replace('/', "\\");
+    let wide: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // Prefer crisp HiDPI 64×64 / 48×48 icons directly from PE resources for `.exe` targets, falling back to
+    // `SHGetFileInfoW` for `.lnk`, UWP WindowsApps aliases, and icons without native HiDPI PE entries.
+    let mut hicon: HICON = std::ptr::null_mut();
+    if normalized.to_ascii_lowercase().ends_with(".exe") {
+        for size in [64i32, 48i32] {
+            let mut candidate: HICON = std::ptr::null_mut();
+            let mut icon_id: u32 = 0;
+            let count = unsafe {
+                PrivateExtractIconsW(wide.as_ptr(), 0, size, size, &mut candidate, &mut icon_id, 1, 0)
+            };
+            if count != 0 && count != u32::MAX && !candidate.is_null() {
+                hicon = candidate;
+                break;
+            }
+        }
+    }
+    if hicon.is_null() {
+        let mut shfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut shfi,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if ok == 0 || shfi.hIcon.is_null() {
+            return None;
+        }
+        hicon = shfi.hIcon;
     }
 
     let mut icon_info: ICONINFO = unsafe { std::mem::zeroed() };
-    let got_info = unsafe { GetIconInfo(shfi.hIcon, &mut icon_info) } != 0;
-    unsafe { DestroyIcon(shfi.hIcon) };
+    let got_info = unsafe { GetIconInfo(hicon, &mut icon_info) } != 0;
+    unsafe { DestroyIcon(hicon) };
     if !got_info {
         return None;
     }
@@ -1676,7 +1865,32 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_lnk_and_exe_preserving_aliases() {
+    fn shortcut_name_filter_keeps_get_help_and_drops_noise_links() {
+        assert!(!is_noise_shortcut_name("Get Help"));
+        assert!(!is_noise_shortcut_name("Visual Studio Code"));
+        assert!(!is_noise_shortcut_name("OBS Studio"));
+
+        assert!(is_noise_shortcut_name("Uninstall DigUp"));
+        assert!(is_noise_shortcut_name("App Readme"));
+        assert!(is_noise_shortcut_name("7-Zip Help"));
+        assert!(is_noise_shortcut_name("Python 3.12 Manuals"));
+        assert!(is_noise_shortcut_name("User Manual"));
+        assert!(is_noise_shortcut_name("Visit Website"));
+        assert!(is_noise_shortcut_name("License"));
+    }
+
+    #[test]
+    fn deduplicates_lnk_and_exe_preserving_aliases_and_nonzero_stats() {
+        let lnk_zero_stats = AppEntry {
+            name: "Visual Studio Code".into(),
+            path: r"c:\users\me\appdata\local\programs\microsoft vs code\\code.exe".into(),
+            launch_path: r"C:\Users\Me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into(),
+            aliases: vec!["Code".into()],
+            source: "Start Menu".into(),
+            icon_path: None,
+            modified: 0,
+            size: 0,
+        };
         let exe_entry = AppEntry {
             name: "Code".into(),
             path: r"C:\Users\Me\AppData\Local\Programs\Microsoft VS Code\Code.exe".into(),
@@ -1687,20 +1901,12 @@ mod tests {
             modified: 100,
             size: 1000,
         };
-        let lnk_entry = AppEntry {
-            name: "Visual Studio Code".into(),
-            path: r"c:\users\me\appdata\local\programs\microsoft vs code\\code.exe".into(),
-            launch_path: r"C:\Users\Me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into(),
-            aliases: vec!["Code".into()],
-            source: "Start Menu".into(),
-            icon_path: None,
-            modified: 100,
-            size: 1000,
-        };
-        let merged = deduplicate_apps(vec![exe_entry, lnk_entry]);
+        let merged = deduplicate_apps(vec![lnk_zero_stats, exe_entry]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].name, "Visual Studio Code");
         assert!(merged[0].launch_path.ends_with(".lnk"));
+        assert_eq!(merged[0].modified, 100);
+        assert_eq!(merged[0].size, 1000);
         // Aliases must not contain duplicates of "Code".
         assert_eq!(merged[0].aliases.iter().filter(|a| a.eq_ignore_ascii_case("code")).count(), 1);
         assert!(score_app(&merged[0], "code").unwrap() > 0.85);
@@ -1766,7 +1972,7 @@ mod tests {
     }
 
     #[test]
-    fn lnk_parser_guards_zero_offsets_and_classifies_targets() {
+    fn lnk_parser_guards_zero_offsets_joins_suffix_and_classifies_targets() {
         // Construct a minimal MS-SHLLINK with LinkInfo where base_off = 0x1C and suffix_off = 0 (must NOT read header!).
         let mut lnk = vec![0u8; 0x4C];
         lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
@@ -1783,6 +1989,42 @@ mod tests {
         info.extend_from_slice(path_bytes);
         lnk.extend_from_slice(&info);
         assert_eq!(parse_lnk_target_exe(&lnk), Some(r"C:\Apps\Tool.exe".into()));
+
+        // ANSI LocalBasePath + non-empty CommonPathSuffix without trailing `\` must insert `\`.
+        let mut split_ansi = vec![0u8; 0x4C];
+        split_ansi[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        split_ansi[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes());
+        let base_a = b"C:\\Program Files\\App\0";
+        let suffix_a = b"app.exe\0";
+        let mut info_a = vec![0u8; 0x1C];
+        let total_a = 0x1Cu32 + base_a.len() as u32 + suffix_a.len() as u32;
+        info_a[0..4].copy_from_slice(&total_a.to_le_bytes());
+        info_a[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        info_a[8..12].copy_from_slice(&0x01u32.to_le_bytes());
+        info_a[0x10..0x14].copy_from_slice(&0x1Cu32.to_le_bytes());
+        info_a[0x18..0x1C].copy_from_slice(&(0x1Cu32 + base_a.len() as u32).to_le_bytes());
+        info_a.extend_from_slice(base_a);
+        info_a.extend_from_slice(suffix_a);
+        split_ansi.extend_from_slice(&info_a);
+        assert_eq!(parse_lnk_target_exe(&split_ansi), Some(r"C:\Program Files\App\app.exe".into()));
+
+        // Unicode LocalBasePathUnicode + non-empty CommonPathSuffixUnicode must also insert `\`.
+        let mut split_uni = vec![0u8; 0x4C];
+        split_uni[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        split_uni[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes());
+        let base_u: Vec<u8> = "C:\\Program Files\\App\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let suffix_u: Vec<u8> = "app.exe\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut info_u = vec![0u8; 0x24];
+        let total_u = 0x24u32 + base_u.len() as u32 + suffix_u.len() as u32;
+        info_u[0..4].copy_from_slice(&total_u.to_le_bytes());
+        info_u[4..8].copy_from_slice(&0x24u32.to_le_bytes());
+        info_u[8..12].copy_from_slice(&0x01u32.to_le_bytes());
+        info_u[0x1C..0x20].copy_from_slice(&0x24u32.to_le_bytes());
+        info_u[0x20..0x24].copy_from_slice(&(0x24u32 + base_u.len() as u32).to_le_bytes());
+        info_u.extend_from_slice(&base_u);
+        info_u.extend_from_slice(&suffix_u);
+        split_uni.extend_from_slice(&info_u);
+        assert_eq!(parse_lnk_target_exe(&split_uni), Some(r"C:\Program Files\App\app.exe".into()));
 
         // Base offset 0 must be rejected (never reading LinkInfoSize header as path).
         let mut bad_base = lnk.clone();
@@ -1808,6 +2050,35 @@ mod tests {
         let mut uwp_lnk = vec![0u8; 0x4C];
         uwp_lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
         assert_eq!(parse_lnk_target(&uwp_lnk), LnkTarget::Virtual);
+    }
+
+    #[test]
+    fn icon_memo_uses_timed_backoff_and_prunes_orphaned_pngs() {
+        let now = Instant::now();
+        let failed = CachedIcon::failed_after(0, now);
+        assert!(!failed.should_retry(now));
+        assert!(failed.should_retry(now + Duration::from_secs(31)));
+        let ready = CachedIcon::Ready("icon.png".into());
+        assert!(!ready.should_retry(now + Duration::from_secs(999)));
+
+        let dir = std::env::temp_dir().join(format!("digup-icon-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let active_name = icon_cache_filename(r"C:\Apps\Keep.exe", 1, 2);
+        let stale_name = icon_cache_filename(r"C:\Apps\Deleted.exe", 1, 2);
+        let custom_name = "custom.png".to_string();
+        std::fs::write(dir.join(&active_name), b"png").unwrap();
+        std::fs::write(dir.join(&stale_name), b"png").unwrap();
+        std::fs::write(dir.join(&custom_name), b"png").unwrap();
+
+        let existing: HashSet<String> = [active_name.clone(), stale_name.clone(), custom_name.clone()].into();
+        let active: HashSet<String> = [active_name.clone()].into();
+        let removed = prune_orphaned_icons(&dir, &existing, &active);
+        assert_eq!(removed, vec![stale_name.clone()]);
+        assert!(dir.join(&active_name).is_file());
+        assert!(!dir.join(&stale_name).exists());
+        assert!(dir.join(&custom_name).is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

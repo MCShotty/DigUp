@@ -9,6 +9,10 @@ final class Thumbnails {
     private var inFlight = 0
     private var waiters: [() -> Void] = []
 
+    init() {
+        cache.totalCostLimit = 24 << 20
+    }
+
     /// Keyed by size too: the panel's 44 pt rows and the main window's grid ask for different ones.
     func cached(_ url: URL, side: CGFloat) -> NSImage? {
         cache.object(forKey: "\(Int(side)) \(url.path)" as NSString)
@@ -24,7 +28,8 @@ final class Thumbnails {
         guard let cgImage = await Self.generate(url, side: side, scale: scale) else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(cgImage.width) / scale,
                                                            height: CGFloat(cgImage.height) / scale))
-        cache.setObject(image, forKey: "\(Int(side)) \(url.path)" as NSString)
+        cache.setObject(image, forKey: "\(Int(side)) \(url.path)" as NSString,
+                        cost: cgImage.bytesPerRow * cgImage.height)
         return image
     }
 

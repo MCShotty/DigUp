@@ -7,6 +7,10 @@
 #   scripts/package-linux.sh       → shell/src-tauri/target/release/bundle/{deb,appimage}/
 set -euo pipefail
 cd "$(dirname "$0")/.."
+gstreamer=
+repack=
+trap 'rm -rf "${gstreamer:-}" "${repack:-}"' EXIT
+
 scripts/build-ffmpeg.sh
 
 # The helper with the Swift runtime linked in, so no Swift libraries ship. The runtime's archives are named again at the
@@ -25,6 +29,7 @@ helper=shell/src-tauri/helper
 rm -rf "$helper"
 mkdir -p "$helper"
 cp .build/static/release/digup Vendor/pdfium/lib/libpdfium.so Vendor/ffmpeg/bin/ffmpeg Vendor/ffmpeg/bin/ffprobe "$helper/"
+shopt -s nullglob
 for file in Vendor/llama/lib/*.so*; do
   name=${file##*/}
   if [[ -L $file && $name =~ \.so\.[0-9]+$ ]]; then
@@ -33,8 +38,16 @@ for file in Vendor/llama/lib/*.so*; do
     cp "$file" "$helper/"      # llama.cpp's backends (libggml-cpu-*.so), loaded by path
   fi
 done
+llama_sonames=("$helper"/libllama.so.*)
+ggml_cpus=("$helper"/libggml-cpu-*.so)
+shopt -u nullglob
+if (( ${#llama_sonames[@]} == 0 || ${#ggml_cpus[@]} == 0 )); then
+  echo "missing llama.cpp shared libraries in $helper (run scripts/build-llama.sh first)" >&2
+  exit 1
+fi
 for file in "$helper"/digup "$helper"/*.so*; do
   patchelf --set-rpath '$ORIGIN' "$file"
+  strip --strip-unneeded "$file"
 done
 # Intel NPU worker (OpenVINO): always ship the worker script; bundle a standalone Python runtime when DIGUP_BUNDLE_NPU=1.
 mkdir -p "$helper/npu-worker"
@@ -44,13 +57,15 @@ if [[ "${DIGUP_BUNDLE_NPU:-0}" == "1" ]]; then
 fi
 
 tauri=(npx --yes @tauri-apps/cli@2.12.2)
-if cargo tauri --version > /dev/null 2>&1; then tauri=(cargo tauri); fi
+if tauri_ver=$(cargo tauri --version 2>/dev/null) && [[ $tauri_ver =~ (^|[[:space:]])2\. ]]; then
+  tauri=(cargo tauri)
+fi
 # With the release's signing key (TAURI_SIGNING_PRIVATE_KEY, and its password) the packages that update themselves are
 # signed for in-app updates (a .sig beside each). Installed copies check those signatures with the public key in
 # tauri.conf.json (plugins.updater.pubkey): a release built without it could never update.
 signing=
 if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-  if grep -q '"pubkey": ""' shell/src-tauri/tauri.conf.json; then
+  if ! python3 -c 'import json, sys; c = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if str(c.get("plugins", {}).get("updater", {}).get("pubkey") or "").strip() else 1)' shell/src-tauri/tauri.conf.json; then
     echo "the signing key is set, but plugins.updater.pubkey in shell/src-tauri/tauri.conf.json is empty" >&2
     exit 1
   fi
@@ -85,10 +100,18 @@ resources='{"helper/":"helper/","THIRD-PARTY-NOTICES.txt":"THIRD-PARTY-NOTICES.t
 (cd shell/src-tauri && GSTREAMER_PLUGINS_DIR="$gstreamer" "${tauri[@]}" build --bundles deb,appimage --config \
   "{\"bundle\":{\"resources\":$resources$signing,\"linux\":{\"appimage\":{\"files\":{$docs}}}}}")
 rm -rf "$gstreamer"
+gstreamer=
 
 # Packed again with xz (Tauri's gzip makes it 51 MB, xz 32). Its name stays "dig-up" (Tauri's spelling of the product's
 # name): Debian and Ubuntu already have a "digup" (a digest updating tool), which would replace DigUp at the next update.
-deb=$(ls shell/src-tauri/target/release/bundle/deb/*.deb)
+shopt -s nullglob
+debs=(shell/src-tauri/target/release/bundle/deb/*.deb)
+shopt -u nullglob
+if (( ${#debs[@]} != 1 )); then
+  echo "expected 1 .deb in shell/src-tauri/target/release/bundle/deb, found ${#debs[@]}" >&2
+  exit 1
+fi
+deb=${debs[0]}
 repack=$(mktemp -d)
 chmod 755 "$repack"   # the package's root: mktemp's 700 would ship as /'s mode
 dpkg-deb -R "$deb" "$repack"
@@ -99,5 +122,6 @@ cp shell/src-tauri/THIRD-PARTY-NOTICES.txt "$repack/usr/share/doc/dig-up/copyrig
 sed -i -E 's/^(Version: [0-9]+\.[0-9]+\.[0-9]+)-/\1~/' "$repack/DEBIAN/control"
 dpkg-deb --root-owner-group -Zxz -b "$repack" "$deb" > /dev/null
 rm -rf "$repack"
+repack=
 rm -f "$deb.sig"   # signed before the repacking, so no longer its signature (a .deb doesn't update itself anyway)
 ls -la shell/src-tauri/target/release/bundle/deb/*.deb shell/src-tauri/target/release/bundle/appimage/*.AppImage

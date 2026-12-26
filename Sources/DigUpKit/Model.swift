@@ -70,9 +70,9 @@ public struct IndexOptions: Sendable {
 
     public init() {}
 
-    /// File extensions as people write them ("HEIC, .txt *.md") → ["heic", "txt", "md"].
+    /// File extensions as people write them ("HEIC, .txt *.md; *.png") → ["heic", "txt", "md", "png"].
     public static func extensions(_ text: String) -> Set<String> {
-        Set(text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map { word in
+        Set(text.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace }).map { word in
             word.drop { $0 == "*" || $0 == "." }.lowercased()
         }.filter { !$0.isEmpty })
     }

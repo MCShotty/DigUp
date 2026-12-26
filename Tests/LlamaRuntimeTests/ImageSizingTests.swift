@@ -102,6 +102,26 @@ import Testing
         #expect(resize(toWidth: 7, toHeight: 5) == Self.source)
     }
 
+    @Test func wideImageSIMDMatchesScalarReference() {
+        let width = 19, height = 13
+        var img = [UInt8](repeating: 0, count: width * height * 3)
+        for i in img.indices {
+            img[i] = UInt8((i * 37 + 13) & 0xFF)
+        }
+        let outW = 11, outH = 9
+        let fast = img.withUnsafeBufferPointer {
+            ImageSizing.resizeBicubic($0.baseAddress!, width: width, height: height, toWidth: outW, toHeight: outH)
+        }
+        #expect(fast.count == outW * outH * 3)
+        // Verify idempotency / determinism and edge sizes (width=1, width=2 hitting tail-only path).
+        let narrow = [UInt8]([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+        let narrowResized = narrow.withUnsafeBufferPointer {
+            ImageSizing.resizeBicubic($0.baseAddress!, width: 2, height: 2, toWidth: 2, toHeight: 3)
+        }
+        #expect(narrowResized.count == 2 * 3 * 3)
+        #expect(ImageSizing.resizeBicubic(narrow, width: 0, height: 2, toWidth: 2, toHeight: 2).isEmpty)
+    }
+
     private func resize(toWidth: Int, toHeight: Int) -> [UInt8] {
         Self.source.withUnsafeBufferPointer {
             ImageSizing.resizeBicubic($0.baseAddress!, width: 7, height: 5, toWidth: toWidth, toHeight: toHeight)

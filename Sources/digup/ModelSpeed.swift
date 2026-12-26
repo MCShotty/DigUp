@@ -80,17 +80,18 @@ enum ModelSpeed {
         vectors["sound"] = try embedded(model.embedAudio([sound.path]))
 
         func timed(_ work: () throws -> Void) throws -> Double {
-            let started = Date()
+            let started = ProcessInfo.processInfo.systemUptime
             try work()
-            return Date().timeIntervalSince(started)
+            return max(1e-6, ProcessInfo.processInfo.systemUptime - started)
         }
+        let runTries = max(1, tries)
         var best = (text: Double.infinity, picture: Double.infinity, sound: Double.infinity)
         var totals: [Double] = [], others: [Double] = []
         func matched() -> Bool {
             guard let fastest = totals.min() else { return false }
             return totals.filter { $0 <= fastest * agree }.count >= 2
         }
-        for _ in 0..<max(1, tries) {
+        for _ in 0..<runTries {
             let before = SystemLoad.sample()
             let seconds = (text: try timed { _ = try model.embedTexts([text]) },
                            picture: try timed { _ = try embedded(model.embedImages([picture.path], budget: 140)) },
@@ -102,7 +103,7 @@ enum ModelSpeed {
             if let rival, totals.filter({ $0 > rival * 1.3 }).count >= 2 { break }
         }
         return Measurement(times: Times(text: best.text, picture: best.picture, sound: best.sound), vectors: vectors,
-                           tries: totals, steady: matched(),
+                           tries: totals, steady: runTries == 1 ? true : matched(),
                            others: others.isEmpty ? 0 : others.reduce(0, +) / Double(others.count))
     }
 

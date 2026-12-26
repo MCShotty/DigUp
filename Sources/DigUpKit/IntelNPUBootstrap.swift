@@ -86,11 +86,15 @@ public enum IntelNPUBootstrap {
         let fm = FileManager.default
         let venvDir = target.appendingPathComponent(".venv")
         if isTargetReady(target: target, venvDir: venvDir) {
-            try syncWorkerScript(into: target, environment: environment)
+            if IntelNPU.scriptSyncNeeded(in: target, environment: environment) {
+                try syncWorkerScriptLocked(into: target, environment: environment, onWaiting: {
+                    onStage("waiting_for_lock")
+                })
+            }
             return target
         }
 
-        if environment["DIGUP_NPU_NO_BOOTSTRAP"] == "1" {
+        if envValue("DIGUP_NPU_NO_BOOTSTRAP", in: environment)?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
             throw BootstrapError("Intel NPU auto-setup disabled by DIGUP_NPU_NO_BOOTSTRAP=1")
         }
 
@@ -100,7 +104,7 @@ public enum IntelNPUBootstrap {
 
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
 
-        return try withBootstrapLock(in: target) {
+        return try withBootstrapLock(in: target, timeout: 600, onWaiting: { onStage("waiting_for_lock") }) {
             // Re-check inside lock in case a concurrent process finished bootstrapping while we waited.
             if isTargetReady(target: target, venvDir: venvDir) {
                 try syncWorkerScript(into: target, environment: environment)
@@ -146,7 +150,7 @@ public enum IntelNPUBootstrap {
             onStage("installing_packages")
             try runProcess(
                 executable: uv,
-                arguments: ["pip", "install", "--python", venvPython.path] + packages,
+                arguments: ["pip", "install", "--only-binary", ":all:", "--python", venvPython.path] + packages,
                 environment: uvEnv,
                 timeout: 600
             )
@@ -155,6 +159,19 @@ public enum IntelNPUBootstrap {
             try? fm.removeItem(at: cacheDir)
             try Data((runtimeStamp + "\n").utf8).writeReplacing(stampFile)
             return target
+        }
+    }
+
+    /// Acquires the bootstrap lock and updates `digup_npu_worker.py` in `target` if the bundled copy changed.
+    public static func syncWorkerScriptLocked(
+        into target: URL = IntelNPU.installedWorkerDirectory,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        timeout: TimeInterval = 30,
+        onWaiting: () -> Void = {}
+    ) throws {
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try withBootstrapLock(in: target, timeout: timeout, onWaiting: onWaiting) {
+            try syncWorkerScript(into: target, environment: environment)
         }
     }
 
@@ -198,14 +215,24 @@ public enum IntelNPUBootstrap {
             let destToml = target.appendingPathComponent("pyproject.toml")
             if fm.fileExists(atPath: sourceToml.path),
                let tomlData = try? Data(contentsOf: sourceToml) {
-                try? tomlData.writeReplacing(destToml)
+                let existingToml = try? Data(contentsOf: destToml)
+                if tomlData != existingToml {
+                    try? tomlData.writeReplacing(destToml)
+                }
             }
         }
     }
 
-    /// Serializes concurrent `ensureReady` runs across processes using an OS advisory/exclusive file lock.
-    private static func withBootstrapLock<T>(in target: URL, body: () throws -> T) throws -> T {
+    /// Serializes concurrent `ensureReady` / script-sync runs across processes using a bounded OS file lock.
+    static func withBootstrapLock<T>(
+        in target: URL,
+        timeout: TimeInterval = 600,
+        onWaiting: () -> Void = {},
+        body: () throws -> T
+    ) throws -> T {
         let lockFile = target.appendingPathComponent(".bootstrap.lock")
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0.1, timeout)
+        var notifiedWaiting = false
         #if os(Windows)
         var native = lockFile.path.replacingOccurrences(of: "/", with: "\\")
         if native.count >= 3, native.first == "\\",
@@ -229,9 +256,20 @@ public enum IntelNPUBootstrap {
         }
         defer { _ = CloseHandle(handle) }
         var overlapped = OVERLAPPED()
-        let exclusiveFlag: DWORD = 0x0000_0002 // LOCKFILE_EXCLUSIVE_LOCK
-        guard LockFileEx(handle, exclusiveFlag, 0, 1, 0, &overlapped) else {
-            throw BootstrapError("can't lock bootstrap file \(lockFile.path)")
+        let tryFlags: DWORD = 0x0000_0002 | 0x0000_0001 // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+        while !LockFileEx(handle, tryFlags, 0, 1, 0, &overlapped) {
+            let err = GetLastError()
+            guard err == DWORD(ERROR_LOCK_VIOLATION) else {
+                throw BootstrapError("can't lock bootstrap file \(lockFile.path) (winerror \(err))")
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                throw BootstrapError("timed out waiting for Intel NPU setup lock (\(Int(timeout.rounded()))s)")
+            }
+            if !notifiedWaiting {
+                notifiedWaiting = true
+                onWaiting()
+            }
+            Thread.sleep(forTimeInterval: 0.1)
         }
         defer { _ = UnlockFileEx(handle, 0, 1, 0, &overlapped) }
         return try body()
@@ -244,15 +282,55 @@ public enum IntelNPUBootstrap {
             _ = flock(fd, LOCK_UN)
             _ = close(fd)
         }
-        while flock(fd, LOCK_EX) != 0 {
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             if errno == EINTR { continue }
-            throw BootstrapError("can't lock bootstrap file \(lockFile.path) (errno \(errno))")
+            guard errno == EWOULDBLOCK || errno == EAGAIN else {
+                throw BootstrapError("can't lock bootstrap file \(lockFile.path) (errno \(errno))")
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                throw BootstrapError("timed out waiting for Intel NPU setup lock (\(Int(timeout.rounded()))s)")
+            }
+            if !notifiedWaiting {
+                notifiedWaiting = true
+                onWaiting()
+            }
+            Thread.sleep(forTimeInterval: 0.1)
         }
         return try body()
         #endif
     }
 
-    /// Locates `uv` (cached in `target/bin`, on `PATH`, or downloaded & SHA-256 verified from GitHub Releases).
+    /// Parses `uv --version` output (e.g. `"uv 0.13.13 (abcdef 2026-01-01)"`) into `(major, minor, patch)`.
+    static func parseUVVersion(_ output: String) -> (Int, Int, Int)? {
+        for token in output.split(whereSeparator: { $0.isWhitespace }) {
+            let clean = token.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            let parts = clean.split(separator: ".").prefix(3).compactMap { Int($0) }
+            if parts.count == 3 {
+                return (parts[0], parts[1], parts[2])
+            }
+        }
+        return nil
+    }
+
+    static func isSupportedUVVersion(_ version: (Int, Int, Int)) -> Bool {
+        if version.0 != 0 { return version.0 > 0 }
+        return version.1 >= 5
+    }
+
+    private static func isSupportedSystemUV(_ executable: URL, environment: [String: String]) -> Bool {
+        let outcome = runProcessCapturingOutput(
+            executable: executable,
+            arguments: ["--version"],
+            environment: environment,
+            timeout: 5
+        )
+        guard !outcome.timedOut, outcome.exitCode == 0 else { return false }
+        let out = String(decoding: outcome.stdout, as: UTF8.self)
+        guard let version = parseUVVersion(out) else { return false }
+        return isSupportedUVVersion(version)
+    }
+
+    /// Locates `uv` (cached in `target/bin`, supported `uv` on `PATH`, or downloaded & SHA-256 verified from GitHub Releases).
     private static func ensureUV(
         in target: URL,
         archive: ModelFiles.File,
@@ -270,7 +348,8 @@ public enum IntelNPUBootstrap {
         if IntelNPU.isExecutableRegularFile(atPath: localUV.path) {
             return localUV
         }
-        if let onPath = findOnPath(binaryName, environment: environment) {
+        if let onPath = findOnPath(binaryName, environment: environment),
+           isSupportedSystemUV(onPath, environment: environment) {
             return onPath
         }
 
@@ -279,8 +358,8 @@ public enum IntelNPUBootstrap {
         try fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: downloadsDir) }
 
-        let downloaded = try downloadFile(archive, into: downloadsDir, environment: environment)
-        let digest = try ModelFiles.sha256(of: downloaded)
+        let (downloaded, streamedDigest) = try downloadFile(archive, into: downloadsDir, environment: environment)
+        let digest = try streamedDigest ?? ModelFiles.sha256(of: downloaded)
         guard digest == archive.sha256 else {
             try? fm.removeItem(at: downloaded)
             throw BootstrapError("\(archive.name) checksum mismatch (got \(digest), expected \(archive.sha256))")
@@ -313,7 +392,7 @@ public enum IntelNPUBootstrap {
 
     /// Downloads `file` into `folder` with retries and an OS `curl --http1.1` fallback for TLS-proxy HTTP/2 resets.
     private static func downloadFile(_ file: ModelFiles.File, into folder: URL,
-                                     environment: [String: String]) throws -> URL {
+                                     environment: [String: String]) throws -> (url: URL, sha256: String?) {
         let partialPath = folder.appendingPathComponent(file.name + ".partial")
         let maxAttempts = 6
         var urlSessionFailures = 0
@@ -322,14 +401,17 @@ public enum IntelNPUBootstrap {
         for attempt in 1...maxAttempts {
             let beforeBytes = FileFetcher.size(of: partialPath)
             let outcome: FileFetcher.Outcome
+            var streamedDigest: String?
             if urlSessionFailures >= 2, let curl = systemCurlExecutable(environment: environment) {
                 outcome = downloadWithCurlHTTP11(curl: curl, file: file, folder: folder, environment: environment)
             } else {
-                outcome = fetchOnce(file, into: folder)
+                let result = fetchOnce(file, into: folder)
+                outcome = result.outcome
+                streamedDigest = result.sha256
             }
             switch outcome {
             case .downloaded(let partial):
-                return partial
+                return (partial, streamedDigest)
             case .failed(let message, let retry):
                 lastError = message
                 urlSessionFailures += 1
@@ -344,7 +426,7 @@ public enum IntelNPUBootstrap {
         throw BootstrapError("failed to download \(file.name): \(lastError)")
     }
 
-    private static func fetchOnce(_ file: ModelFiles.File, into folder: URL) -> FileFetcher.Outcome {
+    private static func fetchOnce(_ file: ModelFiles.File, into folder: URL) -> (outcome: FileFetcher.Outcome, sha256: String?) {
         let finished = DispatchSemaphore(value: 0)
         let box = OutcomeBox()
         let fetcher = FileFetcher(
@@ -359,7 +441,8 @@ public enum IntelNPUBootstrap {
         )
         fetcher.start()
         finished.wait()
-        return box.get() ?? .failed("download of \(file.name) stopped unexpectedly", retry: true)
+        let outcome = box.get() ?? .failed("download of \(file.name) stopped unexpectedly", retry: true)
+        return (outcome, fetcher.computedSHA256)
     }
 
     private static func systemCurlExecutable(environment: [String: String]) -> URL? {
@@ -384,21 +467,31 @@ public enum IntelNPUBootstrap {
                                                environment: [String: String]) -> FileFetcher.Outcome {
         let partial = folder.appendingPathComponent(file.name + ".partial")
         try? FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let existing = FileFetcher.size(of: partial)
+        var existing = FileFetcher.size(of: partial)
+        let exists = FileManager.default.fileExists(atPath: partial.path)
         if existing > file.bytes {
             try? FileManager.default.removeItem(at: partial)
-        } else if existing == file.bytes {
+            existing = 0
+        } else if exists && existing == file.bytes {
             return .downloaded(partial)
         }
 
-        let arguments = [
+        var arguments = [
             "--http1.1", "-fL", "-sS", "-C", "-",
+            "--max-redirs", "10",
+            "-H", "Accept-Encoding: identity",
             "--connect-timeout", "30",
             "--speed-limit", "1024", "--speed-time", "60",
+            "-w", "%{http_code}",
+        ]
+        #if os(Windows)
+        arguments.append("--ssl-revoke-best-effort")
+        #endif
+        arguments += [
             "-o", partial.path,
             file.url.absoluteString,
         ]
-        let result = runProcessCapturingStderr(
+        let result = runProcessCapturingOutput(
             executable: curl,
             arguments: arguments,
             environment: IntelNPU.sanitizedSubprocessEnvironment(environment),
@@ -407,56 +500,87 @@ public enum IntelNPUBootstrap {
         if result.timedOut {
             return .failed("curl timed out downloading \(file.name)", retry: true)
         }
+        let httpCode = Int(String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         let finalSize = FileFetcher.size(of: partial)
         if result.exitCode == 0 && finalSize == file.bytes {
             return .downloaded(partial)
         }
-        if result.exitCode == 33 || finalSize > file.bytes {
+        // Delete corrupt/captive-portal partial if curl exited cleanly with wrong size, server ignored Range with 200,
+        // or range was rejected.
+        if (result.exitCode == 0 && finalSize != file.bytes)
+            || (existing > 0 && httpCode == 200)
+            || result.exitCode == 33 || httpCode == 416 || finalSize > file.bytes {
             try? FileManager.default.removeItem(at: partial)
         }
-        let detail = result.stderrTail.isEmpty ? "curl exited \(result.exitCode)" : result.stderrTail
+        let detail = result.stderrTail.isEmpty
+            ? "curl exited \(result.exitCode)\(httpCode > 0 ? " (HTTP \(httpCode))" : "")"
+            : result.stderrTail
         return .failed(detail, retry: true)
     }
 
     private struct ProcessOutcome {
         let exitCode: Int32
         let timedOut: Bool
+        let stdout: Data
         let stderrTail: String
         let launchError: Error?
     }
 
-    private static func runProcessCapturingStderr(
+    private static func runProcessCapturingOutput(
         executable: URL,
         arguments: [String],
         environment: [String: String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        captureStdout: Bool = true
     ) -> ProcessOutcome {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
         process.environment = IntelNPU.sanitizedSubprocessEnvironment(environment)
-        let stderr = Pipe()
+        let stdoutPipe = captureStdout ? Pipe() : nil
+        let stderrPipe = Pipe()
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = stderr
+        process.standardOutput = stdoutPipe ?? FileHandle.nullDevice
+        process.standardError = stderrPipe
         do {
             try process.run()
         } catch {
-            try? stderr.fileHandleForReading.close()
-            try? stderr.fileHandleForWriting.close()
-            return ProcessOutcome(exitCode: -1, timedOut: false, stderrTail: error.localizedDescription, launchError: error)
+            try? stdoutPipe?.fileHandleForReading.close()
+            try? stdoutPipe?.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            return ProcessOutcome(exitCode: -1, timedOut: false, stdout: Data(),
+                                  stderrTail: error.localizedDescription, launchError: error)
         }
 
-        let errReader = IntelNPU.SendableBox(stderr.fileHandleForReading)
+        let job = IntelNPU.ProcessJob(pid: process.processIdentifier)
+        defer { job.close() }
+
+        let errReader = IntelNPU.SendableBox(stderrPipe.fileHandleForReading)
         let procBox = IntelNPU.SendableBox(process)
+        let outBox = LockedDataBox()
         let errBox = LockedDataBox()
         let readGroup = DispatchGroup()
         let exited = DispatchSemaphore(value: 0)
 
+        if let stdoutPipe {
+            let outReader = IntelNPU.SendableBox(stdoutPipe.fileHandleForReading)
+            readGroup.enter()
+            Thread.detachNewThread {
+                defer {
+                    try? outReader.value.close()
+                    readGroup.leave()
+                }
+                outBox.set(IntelNPU.readAllData(from: outReader.value, limit: 64 << 10))
+            }
+        }
         readGroup.enter()
         Thread.detachNewThread {
+            defer {
+                try? errReader.value.close()
+                readGroup.leave()
+            }
             errBox.set(IntelNPU.readAllData(from: errReader.value, limit: 256 << 10))
-            readGroup.leave()
         }
         Thread.detachNewThread {
             procBox.value.waitUntilExit()
@@ -466,15 +590,15 @@ public enum IntelNPUBootstrap {
         let clampedTimeout = max(0.1, timeout)
         let timedOut = exited.wait(timeout: .now() + clampedTimeout) == .timedOut
         if timedOut {
-            IntelNPU.forceTerminate(process)
+            job.terminate()
             _ = exited.wait(timeout: .now() + 2.0)
         }
         _ = readGroup.wait(timeout: .now() + 2.0)
-        try? errReader.value.close()
 
         return ProcessOutcome(
             exitCode: timedOut ? -1 : process.terminationStatus,
             timedOut: timedOut,
+            stdout: outBox.get(),
             stderrTail: IntelNPU.stderrTail(errBox.get()),
             launchError: nil
         )
@@ -482,11 +606,12 @@ public enum IntelNPUBootstrap {
 
     static func runProcess(executable: URL, arguments: [String], environment: [String: String],
                            timeout: TimeInterval = 600) throws {
-        let outcome = runProcessCapturingStderr(
+        let outcome = runProcessCapturingOutput(
             executable: executable,
             arguments: arguments,
             environment: environment,
-            timeout: timeout
+            timeout: timeout,
+            captureStdout: false
         )
         if let error = outcome.launchError {
             throw error
@@ -500,7 +625,8 @@ public enum IntelNPUBootstrap {
         }
     }
 
-    static func envValue(_ name: String, in environment: [String: String], caseInsensitive: Bool = {
+    public static func envValue(_ name: String, in environment: [String: String] = ProcessInfo.processInfo.environment,
+                                caseInsensitive: Bool = {
         #if os(Windows)
         return true
         #else
@@ -520,7 +646,8 @@ public enum IntelNPUBootstrap {
         return nil
     }
 
-    static func findOnPath(_ name: String, environment: [String: String], isWindows: Bool = {
+    public static func findOnPath(_ name: String, environment: [String: String] = ProcessInfo.processInfo.environment,
+                                  isWindows: Bool = {
         #if os(Windows)
         return true
         #else

@@ -30,8 +30,14 @@ enum AudioExtractor {
     static func rms(_ samples: ArraySlice<Int16>) -> Double {
         guard !samples.isEmpty else { return 0 }
         var sum = 0.0
-        for sample in samples { let value = Double(sample) / 32768; sum += value * value }
-        return (sum / Double(samples.count)).squareRoot()
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for i in 0..<buffer.count {
+                let value = Double(base[i])
+                sum += value * value
+            }
+        }
+        return (sum / (Double(samples.count) * (32768.0 * 32768.0))).squareRoot()
     }
 
     static func writeWAV(_ samples: ArraySlice<Int16>, to url: URL) throws {

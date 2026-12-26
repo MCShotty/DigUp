@@ -10,7 +10,7 @@ public enum PreviewImages {
     /// Writes the picture into `folder` and returns its path. `loc` is the page (from 1) or the second.
     public static func make(_ kind: Kind, of path: String, at loc: Double?, pixels: Int, in folder: URL) throws
         -> String {
-        let pixels = max(1, pixels)
+        let pixels = min(max(1, pixels), 4096)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = URL(fileURLWithPath: path)
         if kind == .image {

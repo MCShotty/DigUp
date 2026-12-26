@@ -74,19 +74,21 @@ public enum SearchText {
     }
 
     /// Where `word` is in `text` as keyword search would find it (normalized, ignoring case and accents), as ranges of
-    /// the text as it's written: whole words, and for a word of a language that attaches endings, the whole word it
-    /// starts ("কুমির" marks all of "কুমিরের"). For marking matches on what's shown (it never splits a letter from its
-    /// vowel sign).
-    public static func matches(of word: String, in text: String) -> [Range<String.Index>] {
+    /// the text as it's written: whole words, and for a word of a language that attaches endings (or when `prefix` is
+    /// true), the whole word it starts ("কুমির" marks all of "কুমিরের"). For marking matches on what's shown (it never
+    /// splits a letter from its vowel sign).
+    public static func matches(of word: String, in text: String, prefix: Bool = false) -> [Range<String.Index>] {
         let needle = normalized(word).lowercased()
         guard !needle.isEmpty, hasBaseScalar(needle) else { return [] }
         let folded = Folded(text)
-        return matches(of: word, needle: needle, in: text, folded: folded, haystack: folded.text as NSString)
+        return matches(of: word, needle: needle, in: text, folded: folded, haystack: folded.text as NSString,
+                       allowPrefix: prefix)
     }
 
     private static func matches(of word: String, needle: String, in text: String, folded: Folded,
-                                haystack: NSString) -> [Range<String.Index>] {
-        let prefix = inflects(word)
+                                haystack: NSString, allowPrefix: Bool) -> [Range<String.Index>] {
+        let unspaced = needle.unicodeScalars.contains { Script.isUnspaced($0.value) }
+        let prefix = allowPrefix || inflects(word)
         var found: [Range<String.Index>] = []
         var searchRange = NSRange(location: 0, length: haystack.length)
         while found.count < 500, searchRange.length > 0 {
@@ -94,14 +96,16 @@ public enum SearchText {
             guard hit.location != NSNotFound, hit.length > 0 else { break }
             searchRange = NSRange(location: hit.upperBound, length: haystack.length - hit.upperBound)
             guard var range = folded.original(hit) else { continue }
-            if range.lowerBound > text.startIndex, isWordCharacter(text[text.index(before: range.lowerBound)]) {
-                continue
-            }
-            if range.upperBound < text.endIndex, isWordCharacter(text[range.upperBound]) {
-                guard prefix else { continue }
-                var end = range.upperBound
-                while end < text.endIndex, isWordCharacter(text[end]) { end = text.index(after: end) }
-                range = range.lowerBound..<end
+            if !unspaced {
+                if range.lowerBound > text.startIndex, isWordCharacter(text[text.index(before: range.lowerBound)]) {
+                    continue
+                }
+                if range.upperBound < text.endIndex, isWordCharacter(text[range.upperBound]) {
+                    guard prefix else { continue }
+                    var end = range.upperBound
+                    while end < text.endIndex, isWordCharacter(text[end]) { end = text.index(after: end) }
+                    range = range.lowerBound..<end
+                }
             }
             if let last = found.last, last.overlaps(range) { continue }
             found.append(range)
@@ -111,38 +115,77 @@ public enum SearchText {
 
     /// One line from `text` around the first of `terms` it has, the terms marked « » as SQLite's snippet() marks them:
     /// the excerpt of a keyword match, from the text as it's written. Nil when none of the terms is in it.
-    public static func snippet(_ text: String, terms: [String], words: Int = 12) -> String? {
+    /// Terms listed in `prefixTerms` also match as word prefixes (e.g. live typing `prefixLast` or auto-prefix terms).
+    public static func snippet(_ text: String, terms: [String], words: Int = 12,
+                               prefixTerms: Set<String> = []) -> String? {
         let prepared: [(word: String, needle: String)] = terms.compactMap { word in
             let needle = normalized(word).lowercased()
             guard !needle.isEmpty, hasBaseScalar(needle) else { return nil }
             return (word, needle)
         }
         guard !prepared.isEmpty else { return nil }
+        let normalizedPrefixes: Set<String> = prefixTerms.isEmpty
+            ? []
+            : Set(prefixTerms.map { normalized($0).lowercased() })
         let folded = Folded(text)
         let haystack = folded.text as NSString
         var marks: [Range<String.Index>] = []
         for entry in prepared {
+            let allowPrefix = normalizedPrefixes.contains(entry.needle)
             marks.append(contentsOf: matches(of: entry.word, needle: entry.needle, in: text,
-                                             folded: folded, haystack: haystack))
+                                             folded: folded, haystack: haystack, allowPrefix: allowPrefix))
         }
-        marks.sort { $0.lowerBound < $1.lowerBound }
+        marks.sort {
+            if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+            return $0.upperBound > $1.upperBound
+        }
         guard let first = marks.first else { return nil }
-        // About `words` words, starting a few before the first match.
+        // About `words` words, starting a few before the first match, with character caps so unspaced scripts
+        // (CJK, Japanese, Thai) always center the window around the match rather than taking the entire chunk.
         let totalWords = max(1, words)
-        var start = first.lowerBound, before = 0
-        while start > text.startIndex, before < totalWords / 3 {
-            start = text.index(before: start)
-            if text[start].isWhitespace, start < first.lowerBound, !text[text.index(after: start)].isWhitespace {
-                before += 1
+        let beforeLimit = totalWords / 3
+        let maxBeforeChars = 120
+        let maxAfterChars = 240
+
+        var start = first.lowerBound
+        var before = 0
+        var beforeChars = 0
+        var inWord = false
+        while start > text.startIndex, beforeChars < maxBeforeChars {
+            let prev = text.index(before: start)
+            if text[prev].isWhitespace {
+                if inWord {
+                    before += 1
+                    inWord = false
+                    if before >= beforeLimit { break }
+                }
+            } else {
+                if beforeLimit == 0 { break }
+                inWord = true
             }
+            start = prev
+            beforeChars += 1
+        }
+        if inWord { before += 1 }
+        if start > text.startIndex, beforeChars >= maxBeforeChars,
+           !text[start].isWhitespace, !text[text.index(before: start)].isWhitespace,
+           !text[start].unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) {
+            var snapped = start
+            while snapped < first.lowerBound, !text[snapped].isWhitespace {
+                snapped = text.index(after: snapped)
+            }
+            if snapped < first.lowerBound { start = snapped }
         }
         while start < first.lowerBound, text[start].isWhitespace {
             start = text.index(after: start)
         }
-        var end = first.upperBound, after = 0
+
+        var end = first.upperBound
+        var after = 0
+        var afterChars = 0
         let afterLimit = max(1, totalWords - before)
         var wasSpace = true
-        while end < text.endIndex, after < afterLimit {
+        while end < text.endIndex, after < afterLimit, afterChars < maxAfterChars {
             let space = text[end].isWhitespace
             if space && !wasSpace {
                 after += 1
@@ -150,16 +193,47 @@ public enum SearchText {
             }
             wasSpace = space
             end = text.index(after: end)
+            afterChars += 1
         }
-        var out = start > text.startIndex ? "…" : ""
+        if end < text.endIndex, afterChars >= maxAfterChars,
+           !text[end].isWhitespace, !text[text.index(before: end)].isWhitespace,
+           !text[end].unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) {
+            var snapped = end
+            while snapped > first.upperBound, !text[text.index(before: snapped)].isWhitespace {
+                snapped = text.index(before: snapped)
+            }
+            if snapped > first.upperBound { end = snapped }
+        }
+        while end > first.upperBound, text[text.index(before: end)].isWhitespace {
+            end = text.index(before: end)
+        }
+
+        var raw = start > text.startIndex ? "…" : ""
         var cursor = start
         for mark in marks where mark.lowerBound >= start && mark.upperBound <= end && mark.lowerBound >= cursor {
-            out += text[cursor..<mark.lowerBound] + "«" + text[mark] + "»"
+            raw += text[cursor..<mark.lowerBound] + "«" + text[mark] + "»"
             cursor = mark.upperBound
         }
-        out += text[cursor..<end] + (end < text.endIndex ? "…" : "")
-        return out.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespaces)
+        raw += text[cursor..<end] + (end < text.endIndex ? "…" : "")
+
+        // Collapse whitespace runs to a single space without regex overhead.
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(raw.unicodeScalars.count)
+        var pendingSpace = false
+        var hasOutput = false
+        for scalar in raw.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                if hasOutput { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    out.append(" ")
+                    pendingSpace = false
+                }
+                out.append(scalar)
+                hasOutput = true
+            }
+        }
+        return String(out)
     }
 
     fileprivate static func firstMatches(of words: [String], in text: String) -> [String] {
@@ -172,7 +246,8 @@ public enum SearchText {
         let folded = Folded(text)
         let haystack = folded.text as NSString
         return prepared.compactMap { entry in
-            matches(of: entry.word, needle: entry.needle, in: text, folded: folded, haystack: haystack)
+            matches(of: entry.word, needle: entry.needle, in: text, folded: folded, haystack: haystack,
+                    allowPrefix: false)
                 .first.map { String(text[$0]) }
         }
     }

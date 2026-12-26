@@ -79,7 +79,8 @@ a_mid = pick([p for p in audio if p not in a_short], 2, dur(300, 1200))
 a_long = pick([p for p in audio if p not in a_short + a_mid], 1, dur(1800, 5400))
 clone(a_short + a_mid + a_long, "audio", manifest)
 
-with open(os.path.join(OUT, "MANIFEST.tsv"), "w") as f:
+os.makedirs(OUT, exist_ok=True)
+with open(os.path.join(OUT, "MANIFEST.tsv"), "w", encoding="utf-8") as f:
     f.write("kind\ttestbed path\tsource\n" + "\n".join(manifest) + "\n")
 counts = {}
 for line in manifest:

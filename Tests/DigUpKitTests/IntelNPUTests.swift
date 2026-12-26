@@ -36,7 +36,8 @@ import Testing
 
     @Test func selectsAndLocatesOpenVINOModelFiles() throws {
         #expect(ModelFiles.IntelNPU.all.count == 12)
-        #expect(ModelFiles.IntelNPU.textFiles.count == 7)
+        #expect(ModelFiles.IntelNPU.textFiles.count == 4)
+        #expect(ModelFiles.IntelNPU.fusionFiles.count == 3)
         #expect(ModelFiles.IntelNPU.visionFiles.count == 3)
         #expect(ModelFiles.IntelNPU.audioFiles.count == 2)
         // Combined SHA-256 across text, vision, and audio revisions (matches digup_npu_worker.py MODEL_REVISION).
@@ -50,23 +51,52 @@ import Testing
             #expect(file.url.absoluteString.hasSuffix("/\(file.remotePath)"))
         }
 
+        // Exact-size checking in ModelFiles.missing rejects truncated files and directories.
         let modelsDir = folder.appendingPathComponent("models")
-        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], environment: [:]) == nil)
-
         let npuDir = modelsDir.appendingPathComponent(ModelFiles.IntelNPU.folderName)
         try FileManager.default.createDirectory(at: npuDir, withIntermediateDirectories: true)
-        for file in ModelFiles.IntelNPU.textFiles {
-            try Data("stub".utf8).write(to: modelsDir.appendingPathComponent(file.name))
-        }
-        // Text-only locate succeeds once text files exist, while full locate waits for vision+audio.
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: true, environment: [:])?.path == npuDir.path)
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: false, environment: [:]) == nil)
+        let smallText = ModelFiles.File(name: "intel-npu/text.onnx", bytes: 16, sha256: String(repeating: "a", count: 64))
+        let smallFusion = ModelFiles.File(name: "intel-npu/fusion.onnx", bytes: 24, sha256: String(repeating: "b", count: 64))
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], required: [smallText], environment: [:]) == nil)
 
-        for file in ModelFiles.IntelNPU.visionFiles + ModelFiles.IntelNPU.audioFiles {
-            try Data("stub".utf8).write(to: modelsDir.appendingPathComponent(file.name))
+        // Truncated file (4 bytes instead of 16) must still be considered missing.
+        try Data("stub".utf8).write(to: modelsDir.appendingPathComponent(smallText.name))
+        #expect(ModelFiles.missing(in: modelsDir, files: [smallText]).count == 1)
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], required: [smallText], environment: [:]) == nil)
+
+        // Exact expected size passes.
+        try Data(repeating: 0x11, count: 16).write(to: modelsDir.appendingPathComponent(smallText.name))
+        #expect(ModelFiles.missing(in: modelsDir, files: [smallText]).isEmpty)
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], required: [smallText], environment: [:])?.path == npuDir.path)
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], required: [smallText, smallFusion], environment: [:]) == nil)
+
+        // A directory with the same name must never satisfy `missing`.
+        try FileManager.default.createDirectory(at: modelsDir.appendingPathComponent(smallFusion.name), withIntermediateDirectories: true)
+        #expect(ModelFiles.missing(in: modelsDir, files: [smallFusion]).count == 1)
+        try FileManager.default.removeItem(at: modelsDir.appendingPathComponent(smallFusion.name))
+        try Data(repeating: 0x22, count: 24).write(to: modelsDir.appendingPathComponent(smallFusion.name))
+        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], required: [smallText, smallFusion], environment: [:])?.path == npuDir.path)
+
+        #if !os(Windows)
+        // Sparse files on POSIX verify full `ModelFiles.IntelNPU.locate` textOnly vs full (text + fusion + vision + audio).
+        let fullModelsDir = folder.appendingPathComponent("models-full")
+        let fullNPUDir = fullModelsDir.appendingPathComponent(ModelFiles.IntelNPU.folderName)
+        try FileManager.default.createDirectory(at: fullNPUDir, withIntermediateDirectories: true)
+        func writeSparse(_ file: ModelFiles.File) throws {
+            let dest = fullModelsDir.appendingPathComponent(file.name)
+            _ = FileManager.default.createFile(atPath: dest.path, contents: nil)
+            let h = try FileHandle(forWritingTo: dest)
+            defer { try? h.close() }
+            try h.truncate(atOffset: UInt64(file.bytes))
         }
-        #expect(ModelFiles.IntelNPU.locate(in: [modelsDir], textOnly: false, environment: [:])?.path == npuDir.path)
+        for file in ModelFiles.IntelNPU.textFiles { try writeSparse(file) }
+        #expect(ModelFiles.IntelNPU.locate(in: [fullModelsDir], textOnly: true, environment: [:])?.path == fullNPUDir.path)
+        #expect(ModelFiles.IntelNPU.locate(in: [fullModelsDir], textOnly: false, environment: [:]) == nil)
+        for file in ModelFiles.IntelNPU.fusionFiles + ModelFiles.IntelNPU.visionFiles + ModelFiles.IntelNPU.audioFiles {
+            try writeSparse(file)
+        }
+        #expect(ModelFiles.IntelNPU.locate(in: [fullModelsDir], textOnly: false, environment: [:])?.path == fullNPUDir.path)
+        #endif
     }
 
     @Test func cachedCopyResolvesRemotePathAndIgnoresEmptyHFEnv() throws {
@@ -399,4 +429,48 @@ import Testing
         #expect(failed[0].kind == .image)
         #expect(failed[0].detail == "corrupt jpeg header")
     }
+
+    @Test func parsesUVVersionsAndSplitsSemicolonExtensions() throws {
+        #expect(IntelNPUBootstrap.parseUVVersion("uv 0.13.13 (abc 2026-01-01)")! == (0, 13, 13))
+        #expect(IntelNPUBootstrap.parseUVVersion("uv 0.4.30")! == (0, 4, 30))
+        #expect(IntelNPUBootstrap.isSupportedUVVersion((0, 13, 13)) == true)
+        #expect(IntelNPUBootstrap.isSupportedUVVersion((0, 5, 0)) == true)
+        #expect(IntelNPUBootstrap.isSupportedUVVersion((0, 4, 30)) == false)
+        #expect(IntelNPUBootstrap.isSupportedUVVersion((1, 0, 0)) == true)
+
+        let exts = IndexOptions.extensions("HEIC, .txt; *.PNG;*.raw *.md")
+        #expect(exts == ["heic", "txt", "png", "raw", "md"])
+
+        let srcDir = folder.appendingPathComponent("worker-src")
+        let dstDir = folder.appendingPathComponent("worker-dst")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        try Data("# v2\n".utf8).write(to: srcDir.appendingPathComponent("digup_npu_worker.py"))
+        try Data("# v1\n".utf8).write(to: dstDir.appendingPathComponent("digup_npu_worker.py"))
+        let env = ["DIGUP_NPU_WORKER_DIR": srcDir.path]
+        #expect(IntelNPU.scriptSyncNeeded(in: dstDir, environment: env) == true)
+        try IntelNPUBootstrap.syncWorkerScriptLocked(into: dstDir, environment: env)
+        #expect(IntelNPU.scriptSyncNeeded(in: dstDir, environment: env) == false)
+    }
+
+    #if !os(Windows)
+    @Test func bootstrapLockEmitsWaitingAndTimesOutWhenContended() throws {
+        let lockDir = folder.appendingPathComponent("lock-test")
+        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        let lockFile = lockDir.appendingPathComponent(".bootstrap.lock")
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, mode_t(0o644))
+        #expect(fd >= 0)
+        defer {
+            _ = flock(fd, LOCK_UN)
+            _ = close(fd)
+        }
+        #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+
+        var waited = false
+        #expect(throws: IntelNPUBootstrap.BootstrapError.self) {
+            try IntelNPUBootstrap.withBootstrapLock(in: lockDir, timeout: 0.25, onWaiting: { waited = true }) {}
+        }
+        #expect(waited == true)
+    }
+    #endif
 }

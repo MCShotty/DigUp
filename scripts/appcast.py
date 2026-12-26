@@ -17,6 +17,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import xml.sax.saxutils
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIGN_UPDATE = os.path.join(ROOT, ".build/artifacts/sparkle/Sparkle/bin/sign_update")
@@ -52,29 +53,40 @@ def main():
 
     base = os.environ.get("DOWNLOAD_BASE", f"https://github.com/ARahim3/DigUp/releases/download/v{version}/")
     url = base.rstrip("/") + "/" + os.path.basename(args.dmg)
+    xml_url = xml.sax.saxutils.escape(url, {'"': "&quot;"})
+    xml_version = xml.sax.saxutils.escape(str(version))
+    xml_build = xml.sax.saxutils.escape(str(build))
+    xml_minimum = xml.sax.saxutils.escape(str(minimum))
     notes = ""
     if args.notes:
-        with open(args.notes) as f:
+        with open(args.notes, encoding="utf-8") as f:
             # "]]>" inside the notes would end the CDATA section early; split it the standard way.
             html = f.read().strip().replace("]]>", "]]]]><![CDATA[>")
             notes = f"\n      <description><![CDATA[{html}]]></description>"
     item = f"""    <item>
-      <title>{version}</title>
+      <title>{xml_version}</title>
       <pubDate>{email.utils.formatdate(usegmt=True)}</pubDate>
-      <sparkle:version>{build}</sparkle:version>
-      <sparkle:shortVersionString>{version}</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>{minimum}</sparkle:minimumSystemVersion>{notes}
-      <enclosure url="{url}" {signature} type="application/octet-stream"/>
+      <sparkle:version>{xml_build}</sparkle:version>
+      <sparkle:shortVersionString>{xml_version}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>{xml_minimum}</sparkle:minimumSystemVersion>{notes}
+      <enclosure url="{xml_url}" {signature} type="application/octet-stream"/>
     </item>
 """
 
-    feed = open(args.appcast).read() if os.path.exists(args.appcast) else SKELETON
+    if os.path.exists(args.appcast):
+        with open(args.appcast, encoding="utf-8") as f:
+            feed = f.read()
+    else:
+        feed = SKELETON
     # Running a release again replaces its item.
-    feed = re.sub(r"    <item>\n(?:(?!</item>).)*?<sparkle:version>" + re.escape(build) + r"</sparkle:version>.*?</item>\n",
-                  "", feed, flags=re.S)
+    feed = re.sub(
+        r"[ \t]*<item>\r?\n(?:(?!</item>).)*?<sparkle:version>" + re.escape(xml_build) + r"</sparkle:version>.*?</item>\r?\n",
+        "", feed, flags=re.S)
     # Newest first: after the channel's title.
-    feed = re.sub(r"(<channel>\n\s*<title>[^<]*</title>\n)", lambda m: m.group(1) + item, feed, count=1)
-    with open(args.appcast, "w") as f:
+    feed, count = re.subn(r"(<channel>\r?\n\s*<title>[^<]*</title>\r?\n)", lambda m: m.group(1) + item, feed, count=1)
+    if count != 1:
+        sys.exit(f"appcast: couldn't find <channel>/<title> insertion point in {args.appcast}")
+    with open(args.appcast, "w", encoding="utf-8") as f:
         f.write(feed)
     print(f"{args.appcast}: {version} ({build}) → {url}")
 

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>DigUp Settings</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="setup.css">
   <link rel="stylesheet" href="settings.css">
 </head>
@@ -20,97 +21,139 @@
     <button class="problem-dismiss" id="problem-dismiss" type="button" aria-label="Dismiss error" title="Dismiss">×</button>
   </div>
 
-  <main class="settings">
+  <main class="settings" id="settings-main">
     <div class="settings-inner">
       <section class="tab" id="general" role="tabpanel" aria-labelledby="tab-general">
-        <label class="option" id="login-option" hidden>
-          <input type="checkbox" id="login">
-          <span class="text">
-            <span class="name">Open DigUp at login</span>
-            <span class="info">DigUp lives in the tray and keeps your folders indexed.</span>
-          </span>
-        </label>
+        <div class="general-group" id="general-behavior-section">
+          <h3>Behavior</h3>
+          <div class="card card-options">
+            <label class="option" id="login-option" hidden>
+              <input type="checkbox" id="login">
+              <span class="text">
+                <span class="name">Open DigUp at login</span>
+                <span class="info">DigUp lives in the tray and keeps your folders indexed.</span>
+              </span>
+            </label>
 
-        <fieldset class="option-fieldset" id="tray-click-option" hidden>
-          <legend>Clicking DigUp's tray icon</legend>
-          <label class="choice"><input type="radio" name="tray-click" value="window"> Opens the window</label>
-          <label class="choice"><input type="radio" name="tray-click" value="panel"> Shows the search panel</label>
-          <span class="info">Right-click it for the menu.</span>
-        </fieldset>
+            <fieldset class="option-fieldset" id="tray-click-option" hidden>
+              <legend>Clicking DigUp's tray icon</legend>
+              <label class="choice"><input type="radio" name="tray-click" value="window"> Opens the window</label>
+              <label class="choice"><input type="radio" name="tray-click" value="panel"> Shows the search panel</label>
+              <span class="info">Right-click it for the menu.</span>
+            </fieldset>
 
-        <label class="option" id="center-option" hidden>
-          <input type="checkbox" id="center">
-          <span class="text">
-            <span class="name">Center the search panel</span>
-            <span class="info">This desktop decides where new windows open, so the panel opens where it puts them.
-              Centered, it opens where it does on a Mac, but DigUp then keeps a transparent window over the whole screen:
-              about 50 MB more memory on a 1080p screen (up to 200 MB on a 4K one), and more processor time while you type
-              on computers without graphics acceleration.</span>
-          </span>
-        </label>
-
-        <div class="option" id="device-option" hidden>
-          <div class="text">
-            <label class="name" for="device-select">Where the model runs</label>
-            <select class="field" id="device-select">
-              <option value="auto">Automatic (fastest measured)</option>
-              <option value="npu">Intel NPU (OpenVINO)</option>
-              <option value="gpu">Graphics card (GPU)</option>
-              <option value="cpu">Processor only (CPU)</option>
-            </select>
-            <span class="info" id="device-info">DigUp times the Intel NPU, graphics card and processor and uses whichever
-              is fastest. Switching between the Intel NPU and GPU/CPU reindexes once.</span>
+            <label class="option" id="center-option" hidden>
+              <input type="checkbox" id="center">
+              <span class="text">
+                <span class="name">Center the search panel</span>
+                <span class="info">This desktop decides where new windows open, so the panel opens where it puts them.
+                  Centered, it opens where it does on a Mac, but DigUp then keeps a transparent window over the whole screen:
+                  about 50 MB more memory on a 1080p screen (up to 200 MB on a 4K one), and more processor time while you type
+                  on computers without graphics acceleration.</span>
+              </span>
+            </label>
           </div>
         </div>
 
-        <label class="option" id="processor-option">
-          <input type="checkbox" id="processor">
-          <span class="text">
-            <span class="name">Run the model on the processor</span>
-            <span class="info">DigUp uses the graphics card where it measured faster. If searches find nothing or the wrong
-              files on this computer, turn this on: the model then runs on the processor, more slowly, from the next
-              indexing on.</span>
-          </span>
-        </label>
+        <div class="general-group" id="general-hardware-section">
+          <div class="section-head">
+            <h3>Compute Hardware</h3>
+            <div class="section-pills">
+              <span id="general-device-pill"></span>
+              <button class="link-pill" id="general-view-benchmark" type="button">View Benchmark →</button>
+            </div>
+          </div>
+          <div class="card card-options">
+            <div class="option option-plain" id="device-option" hidden>
+              <div class="text">
+                <label class="name" for="device-select">Where the model runs</label>
+                <select class="field" id="device-select">
+                  <option value="auto">Automatic (fastest measured)</option>
+                  <option value="npu">Intel NPU (OpenVINO)</option>
+                  <option value="gpu">Graphics card (GPU)</option>
+                  <option value="cpu">Processor only (CPU)</option>
+                </select>
+                <span class="info" id="device-info">DigUp times the Intel NPU, graphics card and processor and uses whichever
+                  is fastest. Switching between the Intel NPU and GPU/CPU reindexes once.</span>
+              </div>
+            </div>
 
-        <h3>The shortcut</h3>
-        <div class="keys" id="keys"></div>
-        <button class="link" id="change-shortcut" type="button" hidden>Change Shortcut…</button>
-        <p class="note" id="recording" role="status" aria-live="polite" hidden></p>
-        <p class="shortcut-note" id="shortcut-note" hidden></p>
-        <code class="command" id="shortcut-command" hidden></code>
-        <label class="option" id="copilot-key-option" hidden>
-          <input type="checkbox" id="copilot-key">
-          <span class="text">
-            <span class="name">Use the Copilot key</span>
-            <span class="info">Press the dedicated Copilot key on your keyboard to open or hide the search panel, alongside
-              your regular shortcut.</span>
-          </span>
-        </label>
+            <label class="option" id="processor-option">
+              <input type="checkbox" id="processor">
+              <span class="text">
+                <span class="name">Run the model on the processor</span>
+                <span class="info">DigUp uses the graphics card where it measured faster. If searches find nothing or the wrong
+                  files on this computer, turn this on: the model then runs on the processor, more slowly, from the next
+                  indexing on.</span>
+              </span>
+            </label>
+          </div>
+        </div>
 
-        <h3>Updates</h3>
-        <label class="option">
-          <input type="checkbox" id="update-checks">
-          <span class="text">
-            <span class="name">Check for updates automatically</span>
-            <span class="info" id="update-info"></span>
-          </span>
-        </label>
-        <div class="update-row">
-          <button class="link" id="update-version" type="button" disabled></button>
-          <button id="check-now" type="button">Check Now</button>
+        <div class="general-group" id="general-shortcut-section">
+          <h3>Keyboard Shortcut</h3>
+          <div class="card card-body">
+            <div class="keys" id="keys"></div>
+            <button class="link" id="change-shortcut" type="button" hidden>Change Shortcut…</button>
+            <p class="note recording-badge" id="recording" role="status" aria-live="polite" hidden></p>
+            <p class="shortcut-note" id="shortcut-note" hidden></p>
+            <div class="command-row" id="shortcut-command-row" hidden>
+              <code class="command" id="shortcut-command"></code>
+              <button class="btn-copy-cmd" id="copy-shortcut-command" type="button">Copy Command</button>
+            </div>
+            <label class="option shortcut-copilot" id="copilot-key-option" hidden>
+              <input type="checkbox" id="copilot-key">
+              <span class="text">
+                <span class="name">Use the Copilot key</span>
+                <span class="info">Press the dedicated Copilot key on your keyboard to open or hide the search panel, alongside
+                  your regular shortcut.</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="general-group" id="general-updates-section">
+          <h3>Updates</h3>
+          <div class="card card-options">
+            <label class="option">
+              <input type="checkbox" id="update-checks">
+              <span class="text">
+                <span class="name">Check for updates automatically</span>
+                <span class="info" id="update-info"></span>
+              </span>
+            </label>
+            <div class="update-row">
+              <button class="link" id="update-version" type="button" disabled></button>
+              <button id="check-now" type="button">Check Now</button>
+            </div>
+          </div>
         </div>
       </section>
 
       <section class="tab" id="folders" role="tabpanel" aria-labelledby="tab-folders" hidden>
         <div class="card status-card">
           <div class="status-text">
-            <div class="status-line" id="status-line"></div>
-            <div class="bar" id="status-bar" hidden><div class="fill" id="status-fill"></div></div>
+            <div class="status-top-row">
+              <div class="status-line" id="status-line"></div>
+              <span class="status-pill-slot" id="status-pill-slot"></span>
+            </div>
+            <div class="bar" id="status-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Indexing progress" hidden>
+              <div class="fill" id="status-fill"></div>
+            </div>
             <div class="status-detail" id="status-detail"></div>
             <div class="status-error" id="status-error" role="alert" hidden></div>
           </div>
-          <button id="pause" type="button" hidden>Pause</button>
+          <div class="status-controls">
+            <button id="index-now" type="button" hidden>Index Now</button>
+            <div class="pause-menu-wrap" id="pause-wrap" hidden>
+              <button id="pause" type="button" aria-haspopup="menu" aria-expanded="false">Pause ▾</button>
+              <div class="pause-menu" id="pause-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-pause-minutes="30">Pause 30 min</button>
+                <button type="button" role="menuitem" data-pause-minutes="120">Pause 2 hours</button>
+                <button type="button" role="menuitem" data-pause-minutes="">Pause until resumed</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <h3>Folders to search</h3>
@@ -121,22 +164,44 @@
         <div class="card list" id="skipped-rows"></div>
         <button class="link" id="skip-folder" type="button">Skip a Folder…</button>
 
-        <h3 id="types-heading">Skip these file types</h3>
-        <input class="field" id="types" type="text" aria-labelledby="types-heading" placeholder="e.g. heic, txt" spellcheck="false" autocomplete="off">
-        <p class="note">DigUp reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
+        <div class="section-head">
+          <h3 id="types-heading">Skip these file types</h3>
+          <span class="save-badge" id="types-save-status" role="status" aria-live="polite"></span>
+        </div>
+        <div class="card tag-editor-card">
+          <div class="tag-editor" id="types-editor">
+            <div class="tag-chips" id="types-chips"></div>
+            <input class="tag-input" id="types" type="text" aria-labelledby="types-heading" placeholder="Type extension and press Enter (e.g. heic, raw)…" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="tag-suggestions" id="types-suggestions" aria-label="Quick-add extensions to skip"></div>
+        </div>
+        <p class="note">DigUp reads pictures, PDFs, documents (txt, md, typ, rtf, doc, docx, odt, ods, odp, xlsx, pptx, html, epub), audio and video. Keys,
           certificates and password files are never read, nor are hidden folders.</p>
 
-        <div class="option hours-option">
-          <input type="checkbox" id="hours">
-          <div class="text">
-            <label class="name" for="hours">Index only at set hours</label>
-            <span class="info">Files are read only between these times, and what changed meanwhile is picked up when
-              they begin. Search works all day.</span>
-            <div class="times" id="times" hidden>
-              <label for="hours-start">From</label>
-              <input type="time" id="hours-start" aria-label="Start time">
-              <label for="hours-end">to</label>
-              <input type="time" id="hours-end" aria-label="End time">
+        <div class="section-head">
+          <h3>Schedule</h3>
+          <div class="section-pills" id="hours-status-pills"></div>
+        </div>
+        <div class="card card-options schedule-card">
+          <div class="option hours-option">
+            <input type="checkbox" id="hours">
+            <div class="text">
+              <label class="name" for="hours">Index only at set hours</label>
+              <span class="info">Files are read only between these times, and what changed meanwhile is picked up when
+                they begin. Search works all day.</span>
+              <div class="times" id="times" hidden>
+                <div class="times-inputs">
+                  <label for="hours-start">From</label>
+                  <input type="time" id="hours-start" aria-label="Start time">
+                  <label for="hours-end">to</label>
+                  <input type="time" id="hours-end" aria-label="End time">
+                </div>
+                <div class="hours-presets">
+                  <button type="button" class="btn-chip" data-hours-preset="60,420">Overnight (01:00–07:00)</button>
+                  <button type="button" class="btn-chip" data-hours-preset="1140,480">After hours (19:00–08:00)</button>
+                </div>
+                <span class="hours-hint" id="hours-hint"></span>
+              </div>
             </div>
           </div>
         </div>
@@ -147,8 +212,21 @@
           or pick Code in the window. Results open in your editor at the line.</p>
         <div class="card status-card" id="code-status" hidden>
           <div class="status-text">
-            <div class="status-line" id="code-status-line"></div>
+            <div class="status-top-row">
+              <div class="status-line" id="code-status-line"></div>
+              <span class="status-pill-slot" id="code-status-pill-slot"></span>
+            </div>
             <div class="status-detail" id="code-status-detail"></div>
+          </div>
+          <div class="status-controls">
+            <div class="pause-menu-wrap" id="code-pause-wrap" hidden>
+              <button id="code-pause" type="button" aria-haspopup="menu" aria-expanded="false">Pause ▾</button>
+              <div class="pause-menu" id="code-pause-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-pause-minutes="30">Pause 30 min</button>
+                <button type="button" role="menuitem" data-pause-minutes="120">Pause 2 hours</button>
+                <button type="button" role="menuitem" data-pause-minutes="">Pause until resumed</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -183,6 +261,17 @@
               <button class="btn-compact" id="storage-retry-model" type="button" hidden>Retry</button>
             </span>
           </div>
+          <div class="storage-progress-row" id="storage-model-progress" hidden>
+            <div class="bar" id="storage-model-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Model download progress" hidden>
+              <div class="fill" id="storage-model-fill"></div>
+            </div>
+            <div class="npu-stage-track" id="storage-npu-track" role="progressbar" aria-valuemin="0" aria-valuemax="4" aria-label="Intel NPU setup progress" hidden>
+              <span class="npu-stage-seg"></span>
+              <span class="npu-stage-seg"></span>
+              <span class="npu-stage-seg"></span>
+              <span class="npu-stage-seg"></span>
+            </div>
+          </div>
           <div class="fact"><span>Location</span><button class="path-button" id="model-path" type="button"></button></div>
         </div>
         <h3>Index</h3>
@@ -190,6 +279,17 @@
           <div class="fact"><span>Size on disk</span><span id="index-size"></span></div>
           <div class="fact"><span>Location</span><button class="path-button" id="index-path" type="button"></button></div>
         </div>
+
+        <div class="section-head">
+          <h3>Index Breakdown</h3>
+          <div class="seg-tabs" role="group" aria-label="Index breakdown metric" data-breakdown-toggle="storage">
+            <button type="button" class="seg-btn active" data-metric="files" aria-pressed="true">Files</button>
+            <button type="button" class="seg-btn" data-metric="vectors" aria-pressed="false">Vectors</button>
+            <button type="button" class="seg-btn" data-metric="source_bytes" aria-pressed="false">Source Size</button>
+          </div>
+        </div>
+        <div class="card breakdown-card" id="storage-breakdown"></div>
+
         <h3>Privacy</h3>
         <p class="privacy-text">DigUp reads the folders you choose and keeps what it learns in its index, on this
           computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
@@ -200,14 +300,23 @@
       <section class="tab" id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
         <div class="diag-toolbar">
           <div class="diag-actions">
-            <button id="diag-copy" class="primary" type="button">Copy Diagnostics</button>
+            <button id="diag-health-check" class="primary" type="button">Run Health Check</button>
+            <button id="diag-copy" type="button">Copy Diagnostic Bundle</button>
+            <button id="diag-export" type="button">Export Report…</button>
             <button id="diag-rerun-speed" type="button">Re-run Benchmark</button>
             <button id="diag-open-logs" type="button">Open Logs</button>
             <button id="diag-refresh" type="button">Refresh</button>
           </div>
-          <div class="diag-status-meta">
-            <span class="diag-feedback" id="diag-feedback" role="status" aria-live="polite"></span>
-            <span class="diag-updated" id="diag-updated"></span>
+          <div class="diag-subbar">
+            <label class="diag-toggle">
+              <input type="checkbox" id="diag-include-logs" checked>
+              Include redacted logs
+            </label>
+            <div class="diag-status-meta">
+              <span class="diag-feedback" id="diag-feedback" role="status" aria-live="polite"></span>
+              <span class="pill warn" id="diag-reconnect-pill" hidden><span class="dot warn"></span>Reconnecting…</span>
+              <span class="diag-updated" id="diag-updated"></span>
+            </div>
           </div>
         </div>
 
@@ -220,7 +329,25 @@
           <span class="diag-banner-text" id="diag-error-text"></span>
         </div>
 
+        <div id="diag-checks-section" hidden>
+          <div class="section-head">
+            <h3>Health Check</h3>
+            <div class="section-pills" id="diag-checks-pills"></div>
+          </div>
+          <div class="card list" id="diag-checks"></div>
+        </div>
+
         <div class="kpi-grid" id="diag-kpis" aria-label="Key diagnostics metrics"></div>
+
+        <div class="section-head">
+          <h3>Index Breakdown</h3>
+          <div class="seg-tabs" role="group" aria-label="Diagnostics index breakdown metric" data-breakdown-toggle="diag">
+            <button type="button" class="seg-btn active" data-metric="files" aria-pressed="true">Files</button>
+            <button type="button" class="seg-btn" data-metric="vectors" aria-pressed="false">Vectors</button>
+            <button type="button" class="seg-btn" data-metric="source_bytes" aria-pressed="false">Source Size</button>
+          </div>
+        </div>
+        <div class="card breakdown-card" id="diag-breakdown"></div>
 
         <div class="section-head">
           <h3>Hardware Benchmark</h3>
@@ -234,14 +361,20 @@
               <h3>Live Activity</h3>
               <div class="section-pills" id="diag-live-pills"></div>
             </div>
-            <div class="card facts" id="diag-live"></div>
+            <div class="card diag-metric-card">
+              <div class="facts" id="diag-live"></div>
+              <div class="spark-wrap" id="diag-throughput-spark"></div>
+            </div>
           </div>
           <div class="diag-col">
             <div class="section-head">
               <h3>Search Latency</h3>
               <div class="section-pills" id="diag-search-pills"></div>
             </div>
-            <div class="card facts" id="diag-search"></div>
+            <div class="card diag-metric-card">
+              <div class="facts" id="diag-search"></div>
+              <div class="spark-wrap" id="diag-latency-spark"></div>
+            </div>
           </div>
         </div>
 
@@ -262,12 +395,31 @@
           <div class="diag-errors-list" id="diag-errors-list"></div>
         </details>
 
-        <div id="diag-failed-section" hidden>
+        <div id="diag-failed-section">
           <div class="section-head">
-            <h3>Failed Files</h3>
-            <div class="section-pills" id="diag-failed-pills"></div>
+            <div class="issues-head-left">
+              <h3>File Issues</h3>
+              <div class="seg-tabs" role="group" aria-label="File issue categories">
+                <button type="button" class="seg-btn active" id="issues-tab-failed" data-issues-tab="failed" aria-pressed="true">Failed (0)</button>
+                <button type="button" class="seg-btn" id="issues-tab-skipped" data-issues-tab="skipped" aria-pressed="false">Skipped (0)</button>
+              </div>
+            </div>
+            <div class="section-pills">
+              <span id="diag-failed-pills"></span>
+              <button class="btn-compact primary" id="diag-retry-all-failed" type="button" hidden>Retry All Failed</button>
+            </div>
           </div>
-          <div class="card list" id="diag-failed"></div>
+          <div class="card issues-card">
+            <div class="issues-toolbar" id="diag-issues-toolbar" hidden>
+              <span class="filter-chip" id="diag-issues-root-chip" hidden>
+                <span id="diag-issues-root-label"></span>
+                <button type="button" class="filter-chip-clear" id="diag-issues-root-clear" aria-label="Clear folder filter">×</button>
+              </span>
+              <input type="search" class="field issues-filter" id="diag-issues-filter" placeholder="Filter by path, name, or reason…" aria-label="Filter file issues" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="issues-reasons" id="diag-issues-reasons" hidden></div>
+            <div class="list" id="diag-failed"></div>
+          </div>
         </div>
 
         <div class="diag-log-header">
@@ -285,6 +437,12 @@
               <option value="model.log">model.log (downloads)</option>
               <option value="updates.log">updates.log (updates)</option>
             </select>
+            <div class="seg-tabs" role="group" aria-label="Log severity filter" id="diag-log-levels">
+              <button type="button" class="seg-btn active" data-log-level="all" aria-pressed="true">All</button>
+              <button type="button" class="seg-btn" data-log-level="warn" aria-pressed="false">Warn+</button>
+              <button type="button" class="seg-btn" data-log-level="error" aria-pressed="false">Error</button>
+            </div>
+            <input type="search" class="field diag-log-search" id="diag-log-search" placeholder="Search log…" aria-label="Filter log lines" spellcheck="false" autocomplete="off">
             <label class="diag-log-follow">
               <input type="checkbox" id="diag-log-autoscroll" checked>
               Auto-scroll
@@ -292,7 +450,7 @@
             <button class="btn-compact" id="diag-copy-log" type="button">Copy Log</button>
           </div>
         </div>
-        <pre class="card diag-log" id="diag-log-tail">Loading…</pre>
+        <div class="card diag-log" id="diag-log-tail" role="log" aria-label="Log viewer">Loading…</div>
       </section>
     </div>
   </main>
