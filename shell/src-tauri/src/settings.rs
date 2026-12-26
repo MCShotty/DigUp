@@ -49,8 +49,8 @@ pub struct Settings {
     pub update_checked: u64,
 }
 
-/// The window's size inside its frame (logical pixels), where it was (physical; Wayland doesn't tell), and whether it
-/// filled the screen.
+/// The window's size inside its frame (logical pixels), where it was (physical; Wayland doesn't tell), whether it
+/// filled the screen, and the preview pane's visibility and width.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WindowPlace {
@@ -59,6 +59,125 @@ pub struct WindowPlace {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub maximized: bool,
+    pub shows_preview: Option<bool>,
+    pub preview_width: Option<f64>,
+}
+
+/// Normalizes and order-preservingly deduplicates comma/whitespace-separated extensions ("heic, .PNG, txt, png").
+pub fn normalize_skip_types(types: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut list = Vec::new();
+    for raw in types.split(|c: char| c == ',' || c.is_whitespace()) {
+        let ext = raw.trim().trim_start_matches('.').to_lowercase();
+        if !ext.is_empty() && seen.insert(ext.clone()) {
+            list.push(ext);
+        }
+    }
+    list
+}
+
+fn path_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn is_retryable_fs_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Reads `path` with exponential backoff on transient Windows AV / sharing-violation locks.
+pub(crate) fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    for attempt in 0..6u32 {
+        match std::fs::read(path) {
+            Ok(data) => return Ok(data),
+            Err(error) if is_retryable_fs_error(&error) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    std::fs::read(path)
+}
+
+/// Atomically writes `bytes` to `path` using a unique temporary file + `sync_all()`, keeping a `.bak` copy of the last
+/// known-good file when overwriting.
+pub(crate) fn save_atomic_with_backup(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    if path.is_file() {
+        let backup = path_with_suffix(path, ".bak");
+        let _ = std::fs::copy(path, &backup);
+    }
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = path_with_suffix(path, &format!(".{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let mut last_error = None;
+    for attempt in 0..6u32 {
+        match std::fs::rename(&temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let retryable = is_retryable_fs_error(&error);
+                last_error = Some(error);
+                if !retryable || attempt == 5 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&temporary);
+    Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
+/// Loads a JSON file with sharing-violation retry, `.corrupt` backup on parse failure, and `.bak` recovery.
+pub(crate) fn load_json_resilient<T>(path: &Path, label: &str) -> T
+where
+    T: Default + serde::de::DeserializeOwned,
+{
+    let try_backup = || -> Option<T> {
+        let backup = path_with_suffix(path, ".bak");
+        let data = read_with_retry(&backup).ok()?;
+        match serde_json::from_slice::<T>(&data) {
+            Ok(parsed) => {
+                eprintln!("digup-shell: recovered {label} from {}", backup.display());
+                Some(parsed)
+            }
+            Err(_) => None,
+        }
+    };
+
+    match read_with_retry(path) {
+        Ok(data) => match serde_json::from_slice(&data) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!("digup-shell: can't parse {}: {error}", path.display());
+                let corrupt = path_with_suffix(path, ".corrupt");
+                let _ = std::fs::copy(path, &corrupt);
+                try_backup().unwrap_or_default()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => try_backup().unwrap_or_default(),
+        Err(error) => {
+            eprintln!("digup-shell: can't read {}: {error}", path.display());
+            try_backup().unwrap_or_default()
+        }
+    }
 }
 
 impl Settings {
@@ -66,61 +185,28 @@ impl Settings {
     pub fn effective_device(&self) -> Option<&str> {
         match self.device_preference.as_str() {
             "npu" | "gpu" | "cpu" => Some(self.device_preference.as_str()),
+            "auto" => None,
             _ if self.processor_only => Some("cpu"),
             _ => None,
         }
     }
 
-    /// The file's settings, or the defaults when there's none (or it can't be read).
+    /// The file's settings, or the defaults when there's none (retrying transient locks and falling back to `.bak`).
     pub fn load(path: &Path) -> Settings {
-        match std::fs::read(path) {
-            Ok(data) => match serde_json::from_slice(&data) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    eprintln!("digup-shell: can't parse {}: {error}", path.display());
-                    Settings::default()
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-            Err(error) => {
-                eprintln!("digup-shell: can't read {}: {error}", path.display());
-                Settings::default()
-            }
-        }
+        load_json_resilient(path, "settings")
     }
 
-    /// Written whole to a temporary file first, so a crash never leaves half of it.
+    /// Written whole to a unique temporary file and fsynced first, so a crash never leaves half of it.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let temporary = path.with_extension("json.new");
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        std::fs::write(&temporary, bytes)?;
-        let mut last_error = None;
-        for attempt in 0..6u32 {
-            match std::fs::rename(&temporary, path) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    let retryable = error.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(error.raw_os_error(), Some(5 | 32));
-                    last_error = Some(error);
-                    if !retryable || attempt == 5 {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&temporary);
-        Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+        save_atomic_with_backup(path, &bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{normalize_skip_types, path_with_suffix, Settings, WindowPlace};
 
     #[test]
     fn effective_device_honors_preference_and_legacy_processor_only() {
@@ -129,6 +215,9 @@ mod tests {
 
         settings.processor_only = true;
         assert_eq!(settings.effective_device(), Some("cpu"));
+
+        settings.device_preference = "auto".into();
+        assert_eq!(settings.effective_device(), None);
 
         settings.device_preference = "npu".into();
         assert_eq!(settings.effective_device(), Some("npu"));
@@ -142,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_legacy_settings_without_device_preference() {
+    fn deserializes_legacy_settings_and_window_preview_prefs() {
         let raw = r#"{"processorOnly": true, "setUp": true}"#;
         let parsed: Settings = serde_json::from_str(raw).unwrap();
         assert!(parsed.processor_only);
@@ -152,10 +241,27 @@ mod tests {
 
         let with_copilot: Settings = serde_json::from_str(r#"{"copilotKey": true}"#).unwrap();
         assert!(with_copilot.copilot_key);
+
+        let with_place: Settings = serde_json::from_str(
+            r#"{"window":{"width":1040,"height":700,"maximized":false,"showsPreview":true,"previewWidth":380}}"#,
+        )
+        .unwrap();
+        let place: WindowPlace = with_place.window.unwrap();
+        assert_eq!(place.shows_preview, Some(true));
+        assert_eq!(place.preview_width, Some(380.0));
     }
 
     #[test]
-    fn save_and_load_round_trip_and_handle_corrupt_file() {
+    fn normalize_skip_types_deduplicates_non_consecutive_entries_in_order() {
+        assert_eq!(
+            normalize_skip_types("png, .JPG, txt, png, .jpg, ,  HEIC "),
+            vec!["png", "jpg", "txt", "heic"]
+        );
+        assert!(normalize_skip_types(" , .  ").is_empty());
+    }
+
+    #[test]
+    fn save_and_load_round_trip_backup_and_corrupt_recovery() {
         let dir = std::env::temp_dir().join(format!("digup-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
@@ -172,15 +278,23 @@ mod tests {
         assert_eq!(loaded.folders, vec!["/docs"]);
         assert_eq!(loaded.device_preference, "npu");
         assert!(loaded.set_up);
-        assert!(!path.with_extension("json.new").exists());
 
-        // Overwrite existing file cleanly.
+        // Second save writes a `.bak` of the previous valid settings and overwrites cleanly.
         settings.device_preference = "cpu".into();
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path).device_preference, "cpu");
+        assert!(path_with_suffix(&path, ".bak").is_file());
 
-        // Corrupt JSON falls back safely to defaults.
+        // Corrupt JSON is backed up to `.corrupt` and falls back to `.bak`.
         std::fs::write(&path, b"{not valid json").unwrap();
+        let recovered = Settings::load(&path);
+        assert!(path_with_suffix(&path, ".corrupt").is_file());
+        assert!(recovered.set_up);
+        assert_eq!(recovered.folders, vec!["/docs"]);
+        assert_eq!(recovered.device_preference, "npu");
+
+        // Without `.bak`, corrupt JSON falls back cleanly to defaults.
+        let _ = std::fs::remove_file(path_with_suffix(&path, ".bak"));
         assert!(!Settings::load(&path).set_up);
 
         let _ = std::fs::remove_dir_all(&dir);

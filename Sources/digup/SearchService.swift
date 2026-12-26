@@ -6,36 +6,39 @@ import Foundation
 /// in the Mac app (tens of milliseconds), not a process start.
 ///
 /// Protocol: one JSON request per line on stdin, one JSON response per line on stdout, carrying the request's `id`.
-///   {"op":"search","q":…,"code":bool,"kinds":[…],"limit":n,"meaning":bool,"prefix_last":bool}
-///       → {"hits":[…], "strong":n, "meaning":bool, "ms":{"embed":…,"search":…}}
-///         `meaning` false: keyword-only (while typing, or while the encoder isn't ready); `strong`: the weaker-matches
-///         fold (`Searcher.strongCount`); each hit has the fields of `digup search --json` plus segment_id, modified,
-///         size and info.
-///   {"op":"embed_ahead","q":…,"code":bool}   → {"ok":true}: embeds and caches the text (the panel sends what's typed so
-///                                               far on every keystroke, so the pause's vector is usually ready)
+///   {"op":"search","q":…,"code":bool,"kinds":[…],"ext":[…],"folder":…,"modified_after":n,"modified_before":n,
+///    "min_size":n,"max_size":n,"sort":"relevance|newest|oldest|largest|smallest|name","limit":n,"meaning":bool,
+///    "prefix_last":bool}
+///       → {"hits":[…], "strong":n, "total_matches":n, "counts_by_kind":{…}, "meaning":bool, "sort":…,
+///          "parsed":{"text":…,"code":bool}, "ms":{"embed":…,"search":…}}
+///   {"op":"similar","path":…,"segment_id":id,"code":bool,"kinds":[…],"ext":[…],"folder":…,"modified_after":n,
+///    "modified_before":n,"sort":…,"limit":n,"exclude_self":bool}
+///       → {"hits":[…], "strong":n, "total_matches":n, "counts_by_kind":{…},
+///          "source":{"path":…,"kind":…,"segment_id":id}, "meaning":true, "ms":{"embed":0,"search":…}}
+///   {"op":"file_info","path":…,"code":bool}
+///       → {"path":…,"kind":…,"size":n,"modified":n,"indexed_at":n|null,"state":…,"detail":…|null,
+///          "info":{…},"segments":n,"vectors":n,"locs":[{"segment_id":id,"kind":…,"loc":n,"loc_end":n}]}
+///   {"op":"failed_files"|"skipped_files","code":bool,"root":…,"kind":…,"limit":n,"offset":n}
+///       → {"total":n,"by_reason":{…},"files":[{"id":id,"path":…,"name":…,"kind":…,"detail":…,"size":n,
+///          "modified":n,"indexed_at":n}]}
+///   {"op":"breakdown","include_code":bool}
+///       → {"index_bytes":n,"code_bytes":n,"total_files":n,"total_vectors":n,
+///          "storage":{"db_bytes":n,"wal_bytes":n,"shm_bytes":n,"reclaimable_bytes":n},"kinds":[…]}
+///   {"op":"embed_ahead","q":…,"code":bool}   → {"ok":true}: embeds and caches the cleaned text
 ///   {"op":"text","segment":id,"code":bool}    → {"text":…}: the part of a file a hit points at, for the preview
-///   {"op":"render","path":…,"kind":"pdf|video|image","loc":n,"pixels":n} → {"image":path}: a JPEG for a preview or a
-///                                               thumbnail (a PDF's page `loc`, a video's frame at `loc` seconds, or a
-///                                               picture a web view can't show, such as HEIC), made beside the requests
-///                                               (typing never waits on one) and kept in <index>/previews until the
-///                                               next start
-///   {"op":"reload"}                           → {"ok":true,"vectors":n,"code_vectors":n}: after indexing changed the index
-///   {"op":"summaries","code":bool}            → {"roots":[{"path","missing","unreadable","files","indexed","pending",
-///                                               "failed","skipped","unfinished","kinds":{kind: n}}]}: what's indexed
-///                                               under each chosen folder (each code folder, with `code`)
-///   {"op":"folders","roots":[…],"skipped":[…],"types":[…],"code_roots":[…],"code_skipped":[…]} → {"ok":true}: each
-///                                               optional; no code folders closes the code index
-///   {"op":"prewarm"}                          → {"ok":true}: starts the encoder and loads the vectors (the panel opening)
-///   {"op":"status"}                           → {"encoder":"stopped|starting|ready|unavailable","vectors":n,"files":n,
-///                                               "searchable":n,"pending":n,"unfinished":n,…}
+///   {"op":"render","path":…,"kind":"pdf|video|image","loc":n,"pixels":n} → {"image":path}
+///   {"op":"reload"}                           → {"ok":true,"vectors":n,"code_vectors":n}
+///   {"op":"summaries","code":bool}            → {"roots":[…]}
+///   {"op":"folders","roots":[…],"skipped":[…],"types":[…],"code_roots":[…],"code_skipped":[…]} → {"ok":true}
+///   {"op":"prewarm"}                          → {"ok":true,"encoder":…,"vectors":n}
+///   {"op":"status"}                           → {"encoder":…,"vectors":n,"vectors_loaded":bool,"code_vectors":n,
+///                                               "code_vectors_loaded":bool,"files":n,"searchable":n,"pending":n,…}
 ///   {"op":"quit"}                             → {"ok":true}, then exit
-/// The encoder exits after `--encoder-idle` seconds without a query and the vectors are released (as in the app);
-/// keyword search keeps working and the next query brings both back. After twice that time the process itself exits
-/// (its memory back to the system; a shell starts it again on the next request).
 final class SearchService: @unchecked Sendable {
     private struct QueryVec: Sendable {
         let values: [Float]
         let source: String
+        var lastUsed: UInt64
     }
 
     private struct RenderEntry: Sendable {
@@ -45,6 +48,8 @@ final class SearchService: @unchecked Sendable {
     }
 
     private static let maxRenderedPreviews = 500
+    private static let maxCachedVectors = 256
+    private static let maxSearchLimit = 1000
     private static let encoderRetryBackoff: TimeInterval = 30
 
     private let directory: URL
@@ -54,6 +59,8 @@ final class SearchService: @unchecked Sendable {
     private var codeStore: IndexStore?
     private var codeSearcher: Searcher?
     private var roots: [String], skipped: [String], types: Set<String>, codeRoots: [String], codeSkipped: [String]
+    private var mainMatcher: FolderSelection.Matcher
+    private var codeMatcher: FolderSelection.Matcher
     private var warnedAboutSource = false
 
     private let idleSeconds: Double
@@ -70,12 +77,13 @@ final class SearchService: @unchecked Sendable {
     private let stateLock = NSLock()
     private var encoderState = "stopped"
     private var encoderRunning = false
-    private var encoderFailedAt: Date?
+    private var encoderFailedAt: TimeInterval?
     private var vectorsResident = false
     private var hasCodeRoots: Bool
     private var vectorCache: [String: QueryVec] = [:]
+    private var vectorCacheTick: UInt64 = 0
     private var newestTyped: String?
-    private var lastQuery = Date()
+    private var lastQuery: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var activeRequests = 0
     private var activeRenders = 0
     private var shuttingDown = false
@@ -101,6 +109,8 @@ final class SearchService: @unchecked Sendable {
         self.types = types
         self.codeRoots = codeRoots
         self.codeSkipped = codeSkipped
+        mainMatcher = FolderSelection.Matcher(folders: roots, skipped: skipped)
+        codeMatcher = FolderSelection.Matcher(folders: codeRoots, skipped: codeSkipped)
         hasCodeRoots = !codeRoots.isEmpty
         self.idleSeconds = idleSeconds
         log = index.appendingPathComponent("worker-query.log")
@@ -110,13 +120,18 @@ final class SearchService: @unchecked Sendable {
         try openCode()
     }
 
+    private static func now() -> TimeInterval {
+        ProcessInfo.processInfo.systemUptime
+    }
+
     /// The code index is open while there are code folders: without any, a shell can delete it (Windows won't delete an
     /// open file).
     private func openCode() throws {
         guard !codeRoots.isEmpty else { return }
         let store = try IndexStore(directory: directory, file: IndexStore.codeFile)
+        let searcher = try Searcher(store: store, loadVectors: false)
         codeStore = store
-        codeSearcher = try Searcher(store: store, loadVectors: false)
+        codeSearcher = searcher
     }
 
     func serve() -> Int32 {
@@ -135,54 +150,76 @@ final class SearchService: @unchecked Sendable {
                 shutdown()
                 return 0
             }
-            stateLock.withLock { lastQuery = Date() }
+            // Atomically verify not shutting down, bump monotonic `lastQuery`, and hold an activity token before
+            // dispatching so `idleWatch` can never race stdin and exit mid-request.
+            let token: ActivityToken? = stateLock.withLock {
+                if shuttingDown { return nil }
+                lastQuery = Self.now()
+                activeRequests += 1
+                return ActivityToken { [self] in
+                    stateLock.withLock { activeRequests -= 1 }
+                }
+            }
+            guard let token else { return 0 }
             let sendableID = UncheckedSendable(id)
 
             switch op {
             case "render":
                 let sendableRequest = UncheckedSendable(request)
-                let token = beginRender()
+                let renderToken = beginRender()
                 renderLookupQueue.async { [self] in
-                    handleRender(id: sendableID, request: sendableRequest, token: token)
+                    handleRender(id: sendableID, request: sendableRequest, token: token, renderToken: renderToken)
                 }
 
             case "embed_ahead":
-                let text = request["q"] as? String ?? ""
-                let code = request["code"] as? Bool ?? false
-                let key = Self.cacheKey(text, code: code)
+                let rawText = request["q"] as? String ?? ""
+                let parsed = ParsedQuery.parse(rawText)
+                let effectiveCode = (request["code"] as? Bool ?? false) || parsed.isCode
+                let cleanText = parsed.text
+                let key = Self.cacheKey(cleanText, code: effectiveCode)
                 stateLock.withLock { newestTyped = key }
-                let token = beginRequest()
                 encoderQueue.async { [self] in
                     _ = token
-                    if !text.isEmpty, stateLock.withLock({ newestTyped == key && !shuttingDown }) {
-                        _ = embedVector(for: text, code: code)
+                    if !cleanText.isEmpty, stateLock.withLock({ newestTyped == key && !shuttingDown }) {
+                        _ = embedVector(for: cleanText, code: effectiveCode)
                     }
                     write(["id": sendableID.value, "ok": true])
                 }
 
             case "search":
-                let text = request["q"] as? String ?? ""
-                let code = request["code"] as? Bool ?? false
-                let kinds = (request["kinds"] as? [String]).map { Set($0.compactMap(FileKind.init(rawValue:))) }
-                let limit = max(0, request["limit"] as? Int ?? 40)
+                let rawText = request["q"] as? String ?? ""
+                let parsed = ParsedQuery.parse(rawText)
+                let explicitCode = request["code"] as? Bool ?? false
+                let effectiveCode = explicitCode || parsed.isCode
+                let cleanText = parsed.text
+                let requestFilter = Self.parseFilter(from: request)
+                let requestedSort = Self.parseSort(from: request)
+                let effectiveSort = requestedSort != .relevance ? requestedSort : (parsed.sort ?? .relevance)
+                let limit = min(max(0, Self.intField(request, "limit") ?? 40), Self.maxSearchLimit)
                 let wantMeaning = request["meaning"] as? Bool ?? true
                 let prefixLast = request["prefix_last"] as? Bool ?? false
-                let started = Date()
+                let started = Self.now()
 
-                if code && !stateLock.withLock({ hasCodeRoots }) {
-                    write(["id": id, "hits": [], "strong": 0, "meaning": false, "ms": ["embed": 0, "search": 0]])
+                if effectiveCode && !stateLock.withLock({ hasCodeRoots }) {
+                    write([
+                        "id": id, "hits": [], "strong": 0, "total_matches": 0, "counts_by_kind": [String: Int](),
+                        "meaning": false, "sort": effectiveSort.rawValue,
+                        "parsed": ["text": cleanText, "code": effectiveCode],
+                        "ms": ["embed": 0, "search": 0],
+                    ])
                     continue
                 }
 
-                let token = beginRequest()
-                let runSearch: @Sendable (QueryVec?, Date) -> Void = { [self] qvec, embedded in
+                let runSearch: @Sendable (QueryVec?, TimeInterval) -> Void = { [self] qvec, embedded in
                     searchQueue.async { [self] in
                         _ = token
                         var reply: [String: Any]
                         do {
-                            reply = try executeSearch(text: text, code: code, kinds: kinds, limit: limit,
-                                                      prefixLast: prefixLast, qvec: qvec, started: started,
-                                                      embedded: embedded)
+                            reply = try executeSearch(
+                                rawText: rawText, cleanText: cleanText, code: effectiveCode,
+                                filter: requestFilter, sort: requestedSort, limit: limit,
+                                prefixLast: prefixLast, qvec: qvec, started: started, embedded: embedded
+                            )
                         } catch {
                             reply = ["ok": false, "error": String("\(error)".prefix(500))]
                         }
@@ -191,15 +228,21 @@ final class SearchService: @unchecked Sendable {
                     }
                 }
 
-                if wantMeaning && !text.isEmpty {
-                    let key = Self.cacheKey(text, code: code)
-                    if let cached = stateLock.withLock({ vectorCache[key] }) {
-                        runSearch(cached, Date())
+                if wantMeaning && !cleanText.isEmpty {
+                    let key = Self.cacheKey(cleanText, code: effectiveCode)
+                    let cached: QueryVec? = stateLock.withLock {
+                        newestTyped = key
+                        return touchCachedVectorLocked(forKey: key)
+                    }
+                    if let cached {
+                        runSearch(cached, Self.now())
                     } else {
                         encoderQueue.async { [self] in
                             _ = token
-                            let qvec = stateLock.withLock({ shuttingDown }) ? nil : embedVector(for: text, code: code)
-                            runSearch(qvec, Date())
+                            let qvec = stateLock.withLock({ shuttingDown })
+                                ? nil
+                                : embedVector(for: cleanText, code: effectiveCode)
+                            runSearch(qvec, Self.now())
                         }
                     }
                 } else {
@@ -211,7 +254,6 @@ final class SearchService: @unchecked Sendable {
                     encoderFailedAt = nil
                     if encoderState == "unavailable" { encoderState = "stopped" }
                 }
-                let token = beginRequest()
                 let group = DispatchGroup()
                 let box = ErrorBox()
                 group.enter()
@@ -248,7 +290,6 @@ final class SearchService: @unchecked Sendable {
                     encoderFailedAt = nil
                     if encoderState == "unavailable" { encoderState = "stopped" }
                 }
-                let token = beginRequest()
                 searchQueue.async { [self] in
                     _ = token
                     var reply: [String: Any]
@@ -262,11 +303,7 @@ final class SearchService: @unchecked Sendable {
                 }
 
             case "folders":
-                if let value = request["code_roots"] as? [String] {
-                    stateLock.withLock { hasCodeRoots = !value.isEmpty }
-                }
                 let sendableRequest = UncheckedSendable(request)
-                let token = beginRequest()
                 searchQueue.async { [self] in
                     _ = token
                     var reply: [String: Any]
@@ -279,9 +316,8 @@ final class SearchService: @unchecked Sendable {
                     write(reply)
                 }
 
-            case "text", "summaries", "status":
+            case "text", "summaries", "status", "similar", "file_info", "failed_files", "skipped_files", "breakdown":
                 let sendableRequest = UncheckedSendable(request)
-                let token = beginRequest()
                 searchQueue.async { [self] in
                     _ = token
                     var reply: [String: Any]
@@ -304,24 +340,27 @@ final class SearchService: @unchecked Sendable {
     }
 
     private func shutdown() {
-        encoderQueue.sync { stopEncoder() }
+        // Unblock any active external worker/media subprocesses first, then drain all work queues before removing previews.
         MediaExtractorControl.terminateActive()
         EmbeddingWorker.terminateActive()
+        encoderQueue.sync { stopEncoder(clearCache: false) }
+        searchQueue.sync {}
+        renderLookupQueue.sync {}
+        renderDispatchQueue.sync {}
+        renderSlots.wait()
+        renderSlots.wait()
+        defer {
+            renderSlots.signal()
+            renderSlots.signal()
+        }
         try? FileManager.default.removeItem(at: previews)
     }
 
-    private func beginRequest() -> ActivityToken {
-        ActivityToken(
-            onBegin: { stateLock.withLock { activeRequests += 1 } },
-            onEnd: { [self] in stateLock.withLock { activeRequests -= 1 } }
-        )
-    }
-
     private func beginRender() -> ActivityToken {
-        ActivityToken(
-            onBegin: { stateLock.withLock { activeRenders += 1 } },
-            onEnd: { [self] in stateLock.withLock { activeRenders -= 1 } }
-        )
+        stateLock.withLock { activeRenders += 1 }
+        return ActivityToken { [self] in
+            stateLock.withLock { activeRenders -= 1 }
+        }
     }
 
     private func updateVectorsResident() {
@@ -333,50 +372,177 @@ final class SearchService: @unchecked Sendable {
         (code ? "code\u{0}" : "") + text
     }
 
+    /// Must be called while holding `stateLock`.
+    private func touchCachedVectorLocked(forKey key: String) -> QueryVec? {
+        guard var entry = vectorCache[key] else { return nil }
+        vectorCacheTick &+= 1
+        entry.lastUsed = vectorCacheTick
+        vectorCache[key] = entry
+        return entry
+    }
+
+    /// Inserts into the bounded 256-entry LRU cache, evicting only the single least-recently-used entry.
+    private func storeCachedVector(_ values: [Float], source: String, forKey key: String) -> QueryVec {
+        stateLock.withLock {
+            if let existingSource = vectorCache.values.first?.source, existingSource != source {
+                vectorCache.removeAll(keepingCapacity: true)
+            }
+            vectorCacheTick &+= 1
+            if vectorCache[key] == nil, vectorCache.count >= Self.maxCachedVectors,
+               let oldest = vectorCache.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
+                vectorCache.removeValue(forKey: oldest.key)
+            }
+            let entry = QueryVec(values: values, source: source, lastUsed: vectorCacheTick)
+            vectorCache[key] = entry
+            return entry
+        }
+    }
+
+    // MARK: Request Parsing Helpers
+
+    private static func intField(_ request: [String: Any], _ key: String) -> Int? {
+        guard let raw = request[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
+        return num.intValue
+    }
+
+    private static func int64Field(_ request: [String: Any], _ key: String) -> Int64? {
+        guard let raw = request[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
+        return num.int64Value
+    }
+
+    private static func doubleField(_ request: [String: Any], _ key: String) -> Double? {
+        guard let raw = request[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
+        let val = num.doubleValue
+        return val.isFinite ? val : nil
+    }
+
+    private static func parseFilter(from request: [String: Any]) -> SearchFilter {
+        let kinds = (request["kinds"] as? [String]).map { Set($0.compactMap(FileKind.init(rawValue:))) }
+        let excludedKinds = Set((request["excluded_kinds"] as? [String] ?? []).compactMap(FileKind.init(rawValue:)))
+        var exts = Set<String>()
+        if let list = request["ext"] as? [String] {
+            exts.formUnion(list)
+        } else if let str = request["ext"] as? String {
+            exts.formUnion(IndexOptions.extensions(str))
+        }
+        let excludedExts = Set(request["excluded_ext"] as? [String] ?? [])
+        var folders: [String] = []
+        if let single = request["folder"] as? String, !single.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            folders.append(single)
+        }
+        if let list = request["folders"] as? [String] {
+            folders.append(contentsOf: list)
+        }
+        let excludedFolders = request["excluded_folders"] as? [String] ?? []
+        return SearchFilter(
+            kinds: kinds,
+            excludedKinds: excludedKinds,
+            extensions: exts,
+            excludedExtensions: excludedExts,
+            folders: folders,
+            excludedFolders: excludedFolders,
+            modifiedAfter: doubleField(request, "modified_after"),
+            modifiedBefore: doubleField(request, "modified_before"),
+            minSize: int64Field(request, "min_size"),
+            maxSize: int64Field(request, "max_size")
+        )
+    }
+
+    private static func parseSort(from request: [String: Any]) -> SearchSort {
+        guard let raw = request["sort"] as? String else { return .relevance }
+        return SearchSort(rawValue: raw.lowercased()) ?? .relevance
+    }
+
+    private static func countsByKindJSON(_ counts: [FileKind: Int]) -> [String: Int] {
+        var out: [String: Int] = [:]
+        out.reserveCapacity(counts.count)
+        for (kind, count) in counts {
+            out[kind.rawValue] = count
+        }
+        return out
+    }
+
+    private static func pathExtension(_ path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        return (name as NSString).pathExtension.lowercased()
+    }
+
     // MARK: Search lane (strictly on `searchQueue`)
 
-    private func executeSearch(text: String, code: Bool, kinds: Set<FileKind>?, limit: Int,
-                               prefixLast: Bool, qvec: QueryVec?, started: Date, embedded: Date) throws -> [String: Any] {
-        let activeSearcher: Searcher? = code ? codeSearcher : searcher
-        guard let activeSearcher else {
-            return ["hits": [], "strong": 0, "meaning": false,
-                    "ms": ["embed": Int(embedded.timeIntervalSince(started) * 1000),
-                           "search": Int(Date().timeIntervalSince(embedded) * 1000)]]
-        }
-        var values = qvec?.values
-        var warning: String?
-        if let qvec {
-            if !activeSearcher.vectorsLoaded {
-                try activeSearcher.reloadFiles()
-            }
-            // Vectors from another model or runtime must never meet: keyword-only then, and say so once.
-            if let indexed = activeSearcher.vectorSource, indexed != qvec.source {
-                values = nil
-                if !warnedAboutSource {
-                    warning = "meaning search is off: the index was built with \(indexed), the encoder is \(qvec.source)"
-                    warnedAboutSource = true
-                }
-            }
-        }
-        let hits: [SearchHit]
+    private func makePathFilter(code: Bool) -> (String) -> Bool {
         if code {
-            hits = try activeSearcher.search(text, queryVector: values, limit: limit, prefixLast: prefixLast).filter {
-                FolderSelection.isSearched($0.path, folders: codeRoots, skipped: codeSkipped)
-                    && FileManager.default.fileExists(atPath: $0.path)
+            let matcher = codeMatcher
+            return { path in
+                matcher.isSearched(path, isFile: true) && FileManager.default.fileExists(atPath: path)
             }
-        } else {
-            hits = try activeSearcher.search(text, queryVector: values, kinds: kinds, limit: limit, prefixLast: prefixLast)
-                .filter {
-                    FolderSelection.isSearched($0.path, folders: roots, skipped: skipped)
-                        && !types.contains(($0.path as NSString).pathExtension.lowercased())
-                        && FileManager.default.fileExists(atPath: $0.path)
-                }
         }
+        let matcher = mainMatcher
+        let excludedTypes = types
+        return { path in
+            matcher.isSearched(path, isFile: true)
+                && !excludedTypes.contains(Self.pathExtension(path))
+                && FileManager.default.fileExists(atPath: path)
+        }
+    }
+
+    private func executeSearch(
+        rawText: String,
+        cleanText: String,
+        code: Bool,
+        filter: SearchFilter,
+        sort: SearchSort,
+        limit: Int,
+        prefixLast: Bool,
+        qvec: QueryVec?,
+        started: TimeInterval,
+        embedded: TimeInterval
+    ) throws -> [String: Any] {
+        let activeSearcher: Searcher? = code ? codeSearcher : searcher
+        let embedMs = max(0, Int((embedded - started) * 1000))
+        guard let activeSearcher else {
+            return [
+                "hits": [], "strong": 0, "total_matches": 0, "counts_by_kind": [String: Int](),
+                "meaning": false, "sort": sort.rawValue,
+                "parsed": ["text": cleanText, "code": code],
+                "ms": ["embed": embedMs, "search": max(0, Int((Self.now() - embedded) * 1000))],
+            ]
+        }
+
+        let pathFilter = makePathFilter(code: code)
+        let response = try activeSearcher.searchDetailed(
+            rawText,
+            queryVector: qvec?.values,
+            filter: filter,
+            sort: sort,
+            limit: limit,
+            prefixLast: prefixLast,
+            queryVectorSource: qvec?.source,
+            pathFilter: pathFilter
+        )
         updateVectorsResident()
+
+        // Vectors from another model or runtime never mix (`searchDetailed` skips meaning on source mismatch).
+        var warning: String?
+        if let qvec, !response.usedMeaning, let indexed = activeSearcher.vectorSource, indexed != qvec.source {
+            stateLock.withLock {
+                vectorCache = vectorCache.filter { $0.value.source != qvec.source }
+            }
+            if !warnedAboutSource {
+                warning = "meaning search is off: the index was built with \(indexed), the encoder is \(qvec.source)"
+                warnedAboutSource = true
+            }
+        }
+
+        let effectiveSort = sort != .relevance ? sort : (response.parsedQuery.sort ?? .relevance)
         var reply: [String: Any] = [
-            "hits": hits.map(hitFields), "strong": Searcher.strongCount(hits), "meaning": values != nil,
-            "ms": ["embed": Int(embedded.timeIntervalSince(started) * 1000),
-                   "search": Int(Date().timeIntervalSince(embedded) * 1000)],
+            "hits": response.hits.map(hitFields),
+            "strong": response.strongCount,
+            "total_matches": response.totalMatches,
+            "counts_by_kind": Self.countsByKindJSON(response.countsByKind),
+            "meaning": response.usedMeaning,
+            "sort": effectiveSort.rawValue,
+            "parsed": ["text": response.parsedQuery.text, "code": code],
+            "ms": ["embed": embedMs, "search": max(0, Int((Self.now() - embedded) * 1000))],
         ]
         if let warning { reply["warning"] = warning }
         return reply
@@ -403,17 +569,34 @@ final class SearchService: @unchecked Sendable {
     }
 
     private func handleFolders(_ request: [String: Any]) throws -> [String: Any] {
-        if let value = request["roots"] as? [String] { roots = value.map { Arguments.folderURL($0).path } }
-        if let value = request["skipped"] as? [String] { skipped = value.map { Arguments.folderURL($0).path } }
-        if let value = request["types"] as? [String] { types = IndexOptions.extensions(value.joined(separator: ",")) }
-        if let value = request["code_roots"] as? [String] { codeRoots = value.map { Arguments.folderURL($0).path } }
-        if let value = request["code_skipped"] as? [String] { codeSkipped = value.map { Arguments.folderURL($0).path } }
-        if codeRoots.isEmpty {
-            codeSearcher = nil
-            codeStore = nil
-        } else if codeSearcher == nil {
-            try openCode()
+        let newRoots = (request["roots"] as? [String]).map { $0.map { Arguments.folderURL($0).path } } ?? roots
+        let newSkipped = (request["skipped"] as? [String]).map { $0.map { Arguments.folderURL($0).path } } ?? skipped
+        let newTypes = (request["types"] as? [String]).map { IndexOptions.extensions($0.joined(separator: ",")) } ?? types
+        let newCodeRoots = (request["code_roots"] as? [String]).map { $0.map { Arguments.folderURL($0).path } } ?? codeRoots
+        let newCodeSkipped = (request["code_skipped"] as? [String]).map { $0.map { Arguments.folderURL($0).path } } ?? codeSkipped
+
+        // Open code store into locals first so any failure leaves service state completely intact.
+        var nextCodeStore = codeStore
+        var nextCodeSearcher = codeSearcher
+        if newCodeRoots.isEmpty {
+            nextCodeStore = nil
+            nextCodeSearcher = nil
+        } else if nextCodeSearcher == nil {
+            let openedStore = try IndexStore(directory: directory, file: IndexStore.codeFile)
+            let openedSearcher = try Searcher(store: openedStore, loadVectors: false)
+            nextCodeStore = openedStore
+            nextCodeSearcher = openedSearcher
         }
+
+        roots = newRoots
+        skipped = newSkipped
+        types = newTypes
+        codeRoots = newCodeRoots
+        codeSkipped = newCodeSkipped
+        codeStore = nextCodeStore
+        codeSearcher = nextCodeSearcher
+        mainMatcher = FolderSelection.Matcher(folders: roots, skipped: skipped)
+        codeMatcher = FolderSelection.Matcher(folders: codeRoots, skipped: codeSkipped)
         stateLock.withLock { hasCodeRoots = !codeRoots.isEmpty }
         updateVectorsResident()
         return ["ok": true]
@@ -422,19 +605,30 @@ final class SearchService: @unchecked Sendable {
     private func handleSearchQueueOp(_ op: String, _ request: [String: Any]) throws -> [String: Any] {
         switch op {
         case "text":
-            guard let segment = (request["segment"] as? NSNumber)?.int64Value else { throw CLIError("which segment?") }
+            guard let segment = Self.int64Field(request, "segment") else { throw CLIError("which segment?") }
             let code = request["code"] as? Bool ?? false
             return ["text": try (code ? codeSearcher : searcher)?.text(ofSegment: segment) ?? NSNull()]
+
         case "summaries":
             let code = request["code"] as? Bool ?? false
             return ["roots": (code ? codeRoots : roots).map { summary(of: $0, in: code ? codeStore : store) }]
+
         case "status":
             let encState = stateLock.withLock { encoderState }
-            var reply: [String: Any] = ["encoder": encState, "vectors": searcher.vectorsLoaded ? searcher.vectorCount : 0,
-                                        "code_vectors": codeSearcher?.vectorsLoaded == true ? codeSearcher!.vectorCount : 0,
-                                        "index": store.file.path]
+            let mainCounts = try? store.counts()
+            let codeCounts = try? codeStore?.counts()
+            let mainVectors = searcher.vectorsLoaded ? searcher.vectorCount : (mainCounts?.vectors ?? 0)
+            let codeVectors = codeSearcher?.vectorsLoaded == true ? codeSearcher!.vectorCount : (codeCounts?.vectors ?? 0)
+            var reply: [String: Any] = [
+                "encoder": encState,
+                "vectors": mainVectors,
+                "vectors_loaded": searcher.vectorsLoaded,
+                "code_vectors": codeVectors,
+                "code_vectors_loaded": codeSearcher?.vectorsLoaded ?? false,
+                "index": store.file.path,
+            ]
             // What's in the index, as the index helper counts it: a shell knows it before any indexing runs.
-            if let counts = try? store.counts() {
+            if let counts = mainCounts {
                 var files = 0, searchable = 0, pending = 0
                 for states in counts.byKindAndState.values {
                     for (state, count) in states {
@@ -446,18 +640,314 @@ final class SearchService: @unchecked Sendable {
                 reply.merge(["files": files, "searchable": searchable, "pending": pending, "unfinished": counts.unfinished]) { $1 }
             }
             return reply
+
+        case "similar":
+            return try handleSimilar(request)
+
+        case "file_info":
+            return try handleFileInfo(request)
+
+        case "failed_files":
+            return try handleIssueFiles(request, failed: true)
+
+        case "skipped_files":
+            return try handleIssueFiles(request, failed: false)
+
+        case "breakdown":
+            return try handleBreakdown(request)
+
         default:
             throw CLIError("unknown op \(op)")
         }
+    }
+
+    private func handleSimilar(_ request: [String: Any]) throws -> [String: Any] {
+        let started = Self.now()
+        let code = request["code"] as? Bool ?? false
+        guard let activeSearcher = code ? codeSearcher : searcher else {
+            throw CLIError("code index is not enabled")
+        }
+        let path = (request["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let segmentID = Self.int64Field(request, "segment_id")
+        let filter = Self.parseFilter(from: request)
+        let sort = Self.parseSort(from: request)
+        let limit = min(max(0, Self.intField(request, "limit") ?? 40), Self.maxSearchLimit)
+        let excludeSelf = request["exclude_self"] as? Bool ?? true
+        let pathFilter = makePathFilter(code: code)
+
+        let (response, source) = try activeSearcher.similar(
+            toPath: path,
+            segmentID: segmentID,
+            filter: filter,
+            sort: sort,
+            limit: limit,
+            excludeSourceFile: excludeSelf,
+            pathFilter: pathFilter
+        )
+        updateVectorsResident()
+        return [
+            "hits": response.hits.map(hitFields),
+            "strong": response.strongCount,
+            "total_matches": response.totalMatches,
+            "counts_by_kind": Self.countsByKindJSON(response.countsByKind),
+            "source": [
+                "path": source.path,
+                "kind": source.kind.rawValue,
+                "segment_id": source.segmentID,
+            ],
+            "meaning": true,
+            "ms": ["embed": 0, "search": max(0, Int((Self.now() - started) * 1000))],
+        ]
+    }
+
+    private func handleFileInfo(_ request: [String: Any]) throws -> [String: Any] {
+        guard let rawPath = request["path"] as? String, !rawPath.isEmpty else {
+            throw CLIError("which file?")
+        }
+        let code = request["code"] as? Bool ?? false
+        guard let targetStore = code ? codeStore : store else {
+            throw CLIError("code index is not enabled")
+        }
+
+        var result: [String: Any]?
+        try targetStore.db.readTransaction {
+            var fileID: Int64?
+            var filePath = rawPath
+            var kind = "doc"
+            var size: Int64 = 0
+            var modified: Double = 0
+            var indexedAt: Double?
+            var state = "pending"
+            var detail: String?
+            var info: [String: String] = [:]
+
+            var spellings = [rawPath]
+            let norm = Self.normalizedPath(rawPath)
+            if !spellings.contains(norm) { spellings.append(norm) }
+            let real = Self.normalizedPath(FolderSelection.realPath(norm))
+            if !spellings.contains(real) { spellings.append(real) }
+
+            func readFileRow(_ row: Statement) {
+                fileID = row.int(0)
+                filePath = row.text(1) ?? rawPath
+                kind = row.text(2) ?? "doc"
+                size = row.int(3)
+                modified = row.double(4)
+                indexedAt = row.isNull(5) ? nil : row.double(5)
+                state = row.text(6) ?? "pending"
+                detail = row.text(7)
+                if let json = row.text(8)?.data(using: .utf8),
+                   let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any] {
+                    info = object.compactMapValues { $0 as? String }
+                }
+            }
+
+            for spelling in spellings where fileID == nil {
+                try targetStore.db.query("""
+                    SELECT id, path, kind, size, mtime, indexed_at, state, detail, info
+                    FROM files WHERE path = ? LIMIT 1
+                    """, [.text(spelling)], row: readFileRow)
+            }
+            #if os(Windows)
+            if fileID == nil {
+                try targetStore.db.query("""
+                    SELECT id, path, kind, size, mtime, indexed_at, state, detail, info
+                    FROM files WHERE LOWER(replace(path, '\\', '/')) = ? LIMIT 1
+                    """, [.text(Self.asciiLowercased(norm))], row: readFileRow)
+            }
+            #endif
+            guard let id = fileID else { return }
+
+            var nonNameSegments: [(id: Int64, kind: String, loc: Double?, locEnd: Double?)] = []
+            var vectorCount = 0
+            try targetStore.db.query("""
+                SELECT id, kind, modality, loc, loc_end FROM segments WHERE file = ? ORDER BY id
+                """, [.int(id)]) { row in
+                let segKind = row.text(1) ?? "name"
+                let modality = row.text(2) ?? "none"
+                if modality != "none" { vectorCount += 1 }
+                if segKind != SegmentKind.name.rawValue {
+                    let loc = row.isNull(3) ? nil : row.double(3)
+                    let locEnd = row.isNull(4) ? nil : row.double(4)
+                    nonNameSegments.append((row.int(0), segKind, loc.flatMap { $0.isFinite ? $0 : nil },
+                                            locEnd.flatMap { $0.isFinite ? $0 : nil }))
+                }
+            }
+
+            let sampled = Self.sampleEvenly(nonNameSegments, maxCount: 64)
+            let locs: [[String: Any]] = sampled.map { seg in
+                [
+                    "segment_id": seg.id,
+                    "kind": seg.kind,
+                    "loc": seg.loc ?? NSNull(),
+                    "loc_end": seg.locEnd ?? NSNull(),
+                ]
+            }
+
+            result = [
+                "path": filePath,
+                "kind": kind,
+                "size": size,
+                "modified": modified.isFinite ? modified : 0,
+                "indexed_at": indexedAt.flatMap { $0.isFinite ? $0 : nil } ?? NSNull(),
+                "state": state,
+                "detail": detail ?? NSNull(),
+                "info": info,
+                "segments": nonNameSegments.count,
+                "vectors": vectorCount,
+                "locs": locs,
+            ]
+        }
+        guard let result else {
+            throw CLIError("file not found in index: \(rawPath)")
+        }
+        return result
+    }
+
+    private func handleIssueFiles(_ request: [String: Any], failed: Bool) throws -> [String: Any] {
+        let code = request["code"] as? Bool ?? false
+        guard let targetStore = code ? codeStore : store else {
+            return ["total": 0, "by_reason": [String: Int](), "files": []]
+        }
+        let root = (request["root"] as? String).flatMap {
+            $0.isEmpty ? nil : Arguments.folderURL($0).path
+        }
+        let kind = (request["kind"] as? String).flatMap(FileKind.init(rawValue:))
+        let limit = min(max(1, Self.intField(request, "limit") ?? 50), 500)
+        let offset = max(0, Self.intField(request, "offset") ?? 0)
+        let result = failed
+            ? try targetStore.failedFilesDetailed(limit: limit, offset: offset, under: root, kind: kind)
+            : try targetStore.skippedFilesDetailed(limit: limit, offset: offset, under: root, kind: kind)
+        let files: [[String: Any]] = result.items.map { item in
+            [
+                "id": item.id,
+                "path": item.path,
+                "name": (item.path as NSString).lastPathComponent,
+                "kind": item.kind.rawValue,
+                "detail": item.detail ?? NSNull(),
+                "size": item.size,
+                "modified": item.mtime.isFinite ? item.mtime : 0,
+                "indexed_at": item.indexedAt.flatMap { $0.isFinite ? $0 : nil } ?? NSNull(),
+            ]
+        }
+        return [
+            "total": result.total,
+            "by_reason": result.byReason,
+            "files": files,
+        ]
+    }
+
+    private func handleBreakdown(_ request: [String: Any]) throws -> [String: Any] {
+        let includeCode = request["include_code"] as? Bool ?? true
+        var merged = try store.breakdown()
+        let storage = try store.storageStats()
+        let indexBytes = IndexStore.size(of: store.file)
+        var codeBytes: Int64 = 0
+        if includeCode {
+            if let codeStore {
+                codeBytes = IndexStore.size(of: codeStore.file)
+                let codeBreakdown = try codeStore.breakdown()
+                var indexByKind: [FileKind: Int] = [:]
+                for (i, item) in merged.enumerated() { indexByKind[item.kind] = i }
+                for item in codeBreakdown {
+                    if let idx = indexByKind[item.kind] {
+                        merged[idx].files += item.files
+                        merged[idx].searchable += item.searchable
+                        merged[idx].pending += item.pending
+                        merged[idx].partial += item.partial
+                        merged[idx].failed += item.failed
+                        merged[idx].skipped += item.skipped
+                        merged[idx].segments += item.segments
+                        merged[idx].vectors += item.vectors
+                        merged[idx].sourceBytes += item.sourceBytes
+                        merged[idx].vectorBytes += item.vectorBytes
+                    } else {
+                        indexByKind[item.kind] = merged.count
+                        merged.append(item)
+                    }
+                }
+            } else {
+                codeBytes = IndexStore.size(of: directory.appendingPathComponent(IndexStore.codeFile))
+            }
+        }
+        let totalFiles = merged.reduce(0) { $0 + $1.files }
+        let totalVectors = merged.reduce(0) { $0 + $1.vectors }
+        let kindsJSON: [[String: Any]] = merged.map { item in
+            [
+                "kind": item.kind.rawValue,
+                "files": item.files,
+                "searchable": item.searchable,
+                "pending": item.pending,
+                "partial": item.partial,
+                "failed": item.failed,
+                "skipped": item.skipped,
+                "source_bytes": item.sourceBytes,
+                "segments": item.segments,
+                "vectors": item.vectors,
+                "vector_bytes": item.vectorBytes,
+            ]
+        }
+        return [
+            "index_bytes": indexBytes,
+            "code_bytes": codeBytes,
+            "total_files": totalFiles,
+            "total_vectors": totalVectors,
+            "storage": [
+                "db_bytes": storage.dbBytes,
+                "wal_bytes": storage.walBytes,
+                "shm_bytes": storage.shmBytes,
+                "reclaimable_bytes": storage.reclaimableBytes,
+            ],
+            "kinds": kindsJSON,
+        ]
     }
 
     private func write(_ fields: [String: Any]) {
         emit(fields)
     }
 
+    private static func sampleEvenly<T>(_ items: [T], maxCount: Int) -> [T] {
+        guard items.count > maxCount else { return items }
+        guard maxCount > 1 else { return items.first.map { [$0] } ?? [] }
+        var out: [T] = []
+        out.reserveCapacity(maxCount)
+        let last = items.count - 1
+        for i in 0..<maxCount {
+            out.append(items[(i * last) / (maxCount - 1)])
+        }
+        return out
+    }
+
+    /// ASCII-only lowercase matching SQLite's built-in `LOWER()` (which leaves non-ASCII UTF-8 untouched).
+    private static func asciiLowercased(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 65 && scalar.value <= 90 {
+                out.append(Unicode.Scalar(scalar.value + 32)!)
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out)
+    }
+
     private static func normalizedPath(_ path: String) -> String {
         #if os(Windows)
         var p = path.replacingOccurrences(of: "\\", with: "/")
+        if p.count >= 3, p[p.startIndex] == "/" {
+            let i1 = p.index(after: p.startIndex)
+            let i2 = p.index(after: i1)
+            if p[i1].isASCII && p[i1].isLetter && p[i2] == ":" {
+                p.removeFirst()
+            }
+        }
+        if p.count == 2 {
+            let i1 = p.index(after: p.startIndex)
+            if p[p.startIndex].isASCII && p[p.startIndex].isLetter && p[i1] == ":" {
+                return p + "/"
+            }
+        }
         while p.count > 1 && p.hasSuffix("/") {
             if p.count == 3, p[p.index(p.startIndex, offsetBy: 1)] == ":" { break }
             p.removeLast()
@@ -498,40 +988,43 @@ final class SearchService: @unchecked Sendable {
             let rangeCond = "(" + ranges.map { _ in
                 "(LOWER(replace(path, '\\', '/')) >= ? AND LOWER(replace(path, '\\', '/')) < ?)"
             }.joined(separator: " OR ") + ")"
-            let rangeVals: [SQLValue] = ranges.flatMap { [.text($0.from.lowercased()), .text($0.to.lowercased())] }
+            // SQLite `LOWER()` is ASCII-only; non-ASCII characters (e.g. É, İ, Cyrillic) must stay verbatim.
+            let rangeVals: [SQLValue] = ranges.flatMap { [.text(Self.asciiLowercased($0.from)), .text(Self.asciiLowercased($0.to))] }
             #else
             let rangeCond = "(" + ranges.map { _ in "(path >= ? AND path < ?)" }.joined(separator: " OR ") + ")"
             let rangeVals: [SQLValue] = ranges.flatMap { [.text($0.from), .text($0.to)] }
             #endif
-            try? store.db.query("SELECT kind, state, COUNT(*) FROM files WHERE \(rangeCond) GROUP BY kind, state",
-                                rangeVals) { row in
-                let kind = FileKind(rawValue: row.text(0) ?? "") ?? .doc
-                let state = row.text(1) ?? "pending"
-                let count = Int(row.int(2))
-                totalFiles += count
-                kinds[kind.rawValue, default: 0] += count
-                switch state {
-                case "done":
-                    states["indexed", default: 0] += count
-                case "partial":
-                    states["indexed", default: 0] += count
-                    states["unfinished", default: 0] += count
-                case "pending":
-                    states["pending", default: 0] += count
-                case "failed":
-                    states["failed", default: 0] += count
-                default:
-                    states["skipped", default: 0] += count
+            try? store.db.readTransaction {
+                try store.db.query("SELECT kind, state, COUNT(*) FROM files WHERE \(rangeCond) GROUP BY kind, state",
+                                   rangeVals) { row in
+                    let kind = FileKind(rawValue: row.text(0) ?? "") ?? .doc
+                    let state = row.text(1) ?? "pending"
+                    let count = Int(row.int(2))
+                    totalFiles += count
+                    kinds[kind.rawValue, default: 0] += count
+                    switch state {
+                    case "done":
+                        states["indexed", default: 0] += count
+                    case "partial":
+                        states["indexed", default: 0] += count
+                        states["unfinished", default: 0] += count
+                    case "pending":
+                        states["pending", default: 0] += count
+                    case "failed":
+                        states["failed", default: 0] += count
+                    default:
+                        states["skipped", default: 0] += count
+                    }
                 }
-            }
-            if (states["skipped"] ?? 0) > 0 {
-                try? store.db.query("""
-                    SELECT COALESCE(detail, 'not read'), COUNT(*) FROM files
-                    WHERE \(rangeCond) AND state NOT IN ('done', 'partial', 'pending', 'failed')
-                    GROUP BY COALESCE(detail, 'not read')
-                    """, rangeVals) { row in
-                    let reason = row.text(0) ?? "not read"
-                    skippedReasons[reason, default: 0] += Int(row.int(1))
+                if (states["skipped"] ?? 0) > 0 {
+                    try store.db.query("""
+                        SELECT COALESCE(detail, 'not read'), COUNT(*) FROM files
+                        WHERE \(rangeCond) AND state NOT IN ('done', 'partial', 'pending', 'failed')
+                        GROUP BY COALESCE(detail, 'not read')
+                        """, rangeVals) { row in
+                        let reason = row.text(0) ?? "not read"
+                        skippedReasons[reason, default: 0] += Int(row.int(1))
+                    }
                 }
             }
         }
@@ -544,23 +1037,28 @@ final class SearchService: @unchecked Sendable {
 
     // MARK: Previews
 
-    private func handleRender(id: UncheckedSendable<Any>, request: UncheckedSendable<[String: Any]>, token: ActivityToken) {
+    private func handleRender(id: UncheckedSendable<Any>, request: UncheckedSendable<[String: Any]>,
+                              token: ActivityToken, renderToken: ActivityToken) {
         guard let path = request.value["path"] as? String, !path.isEmpty else {
             write(["id": id.value, "ok": false, "error": "which file?"])
             return
         }
-        let kind = request.value["kind"] as? String ?? "image"
-        let rawLoc = (request.value["loc"] as? NSNumber)?.doubleValue
-        let loc = rawLoc.flatMap { $0.isFinite ? $0 : nil }
-        let pixels = min(max(request.value["pixels"] as? Int ?? 1024, 32), 2048)
+        let kindRaw = request.value["kind"] as? String ?? "image"
+        guard let renderKind = PreviewImages.Kind(rawValue: kindRaw) else {
+            write(["id": id.value, "ok": false, "error": "unknown render kind \(kindRaw)"])
+            return
+        }
+        let loc = Self.doubleField(request.value, "loc")
+        let pixels = min(max(Self.intField(request.value, "pixels") ?? 1024, 32), 2048)
         let modified = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)?
             .timeIntervalSince1970 ?? 0
         let locKey = loc.map { String($0) } ?? "-1"
-        let baseKey = "\(path)|\(kind)|\(locKey)|\(pixels)"
-        let key = "\(path)|\(modified)|\(kind)|\(locKey)|\(pixels)"
+        let baseKey = "\(path)|\(kindRaw)|\(locKey)|\(pixels)"
+        let key = "\(path)|\(modified)|\(kindRaw)|\(locKey)|\(pixels)"
 
         let deliver: @Sendable (Result<String, any Error>) -> Void = { [self] result in
             _ = token
+            _ = renderToken
             switch result {
             case .success(let image):
                 write(["id": id.value, "image": image])
@@ -569,17 +1067,26 @@ final class SearchService: @unchecked Sendable {
             }
         }
 
-        enum Action { case hit(String), joined, start }
-        let action: Action = renderLock.withLock {
-            if var entry = rendered[key] {
-                if FileFetcher.size(of: URL(fileURLWithPath: entry.path)) > 0 {
-                    renderTick += 1
-                    entry.usedAt = renderTick
-                    rendered[key] = entry
-                    return .hit(entry.path)
-                }
-                rendered.removeValue(forKey: key)
+        // Check render cache under `renderLock`, then verify file presence on disk OUTSIDE `renderLock`.
+        let cachedPath: String? = renderLock.withLock {
+            guard var entry = rendered[key] else { return nil }
+            renderTick += 1
+            entry.usedAt = renderTick
+            rendered[key] = entry
+            return entry.path
+        }
+        if let cachedPath {
+            if FileFetcher.size(of: URL(fileURLWithPath: cachedPath)) > 0 {
+                deliver(.success(cachedPath))
+                return
             }
+            renderLock.withLock {
+                if rendered[key]?.path == cachedPath { rendered.removeValue(forKey: key) }
+            }
+        }
+
+        enum Action { case joined, start }
+        let action: Action = renderLock.withLock {
             if inFlightRenders[key] != nil {
                 inFlightRenders[key]?.append(deliver)
                 return .joined
@@ -589,8 +1096,6 @@ final class SearchService: @unchecked Sendable {
         }
 
         switch action {
-        case .hit(let image):
-            deliver(.success(image))
         case .joined:
             return
         case .start:
@@ -608,8 +1113,7 @@ final class SearchService: @unchecked Sendable {
                     }
                     let result: Result<String, any Error>
                     do {
-                        let image = try PreviewImages.make(PreviewImages.Kind(rawValue: kind) ?? .image,
-                                                           of: path, at: loc, pixels: pixels, in: previews)
+                        let image = try PreviewImages.make(renderKind, of: path, at: loc, pixels: pixels, in: previews)
                         guard FileFetcher.size(of: URL(fileURLWithPath: image)) > 0 else {
                             try? FileManager.default.removeItem(atPath: image)
                             throw CLIError("preview render produced empty file")
@@ -653,25 +1157,20 @@ final class SearchService: @unchecked Sendable {
 
     // MARK: The query encoder (strictly on `encoderQueue`)
 
-    /// The query's vector (cached), or nil when the encoder can't run: keyword results still work.
+    /// The query's vector (cached in a 256-entry LRU), or nil when the encoder can't run: keyword results still work.
     private func embedVector(for text: String, code: Bool) -> QueryVec? {
         let key = Self.cacheKey(text, code: code)
-        if let cached = stateLock.withLock({ vectorCache[key] }) { return cached }
+        if let cached = stateLock.withLock({ touchCachedVectorLocked(forKey: key) }) { return cached }
         guard let encoder = runningEncoder() else { return nil }
         let source = encoder.info.vectorSource
         let expectedDim = encoder.info.dim > 0 ? encoder.info.dim : IntelNPU.modelInfo.dim
         do {
             let values = try encoder.embedTexts([code ? Prompts.codeQuery(text) : Prompts.query(text)]).first ?? []
             guard values.count == expectedDim, values.allSatisfy(\.isFinite) else { return nil }
-            let entry = QueryVec(values: values, source: source)
-            stateLock.withLock {
-                if vectorCache.count >= 256 { vectorCache.removeAll() }
-                vectorCache[key] = entry
-            }
-            return entry
+            return storeCachedVector(values, source: source, forKey: key)
         } catch {
             try? FileHandle.standardError.write(contentsOf: Data("encoder: \(error)\n".utf8))
-            stopEncoder()   // the next query starts a new one
+            stopEncoder(clearCache: true)   // encoder crashed; clear cache & start fresh next query
             return nil
         }
     }
@@ -680,7 +1179,7 @@ final class SearchService: @unchecked Sendable {
         if let encoder { return encoder }
         let canAttempt: Bool = stateLock.withLock {
             if encoderState == "unavailable" {
-                if let failedAt = encoderFailedAt, Date().timeIntervalSince(failedAt) < Self.encoderRetryBackoff {
+                if let failedAt = encoderFailedAt, Self.now() - failedAt < Self.encoderRetryBackoff {
                     return false
                 }
                 encoderState = "stopped"
@@ -695,7 +1194,7 @@ final class SearchService: @unchecked Sendable {
         stateLock.withLock { encoderState = "starting" }
         write(["event": "encoder", "state": "starting"])
         do {
-            let started = Date()
+            let started = Self.now()
             let worker = try makeEmbedder(textOnly: true, log: log, qos: .userInitiated)
             encoder = worker
             let source = worker.info.vectorSource
@@ -704,25 +1203,25 @@ final class SearchService: @unchecked Sendable {
                 encoderRunning = true
                 encoderFailedAt = nil
             }
-            write(["event": "encoder", "state": "ready", "seconds": (Date().timeIntervalSince(started) * 100).rounded() / 100,
+            write(["event": "encoder", "state": "ready", "seconds": ((Self.now() - started) * 100).rounded() / 100,
                    "source": source])
             return worker
         } catch {
             stateLock.withLock {
                 encoderState = "unavailable"
                 encoderRunning = false
-                encoderFailedAt = Date()
+                encoderFailedAt = Self.now()
             }
             write(["event": "encoder", "state": "unavailable", "error": String("\(error)".prefix(300))])
             return nil
         }
     }
 
-    private func stopEncoder() {
+    private func stopEncoder(clearCache: Bool = false) {
         encoder?.close()
         encoder = nil
         stateLock.withLock {
-            vectorCache.removeAll()
+            if clearCache { vectorCache.removeAll() }
             encoderRunning = false
             if encoderState != "unavailable" { encoderState = "stopped" }
         }
@@ -734,9 +1233,10 @@ final class SearchService: @unchecked Sendable {
     private func idleWatch() {
         while true {
             Thread.sleep(forTimeInterval: 1)
+            let now = Self.now()
             let snapshot = stateLock.withLock {
                 (shuttingDown: shuttingDown,
-                 idle: Date().timeIntervalSince(lastQuery),
+                 idle: now - lastQuery,
                  busy: activeRequests > 0 || activeRenders > 0,
                  hasResources: encoderRunning || vectorsResident)
             }
@@ -745,14 +1245,15 @@ final class SearchService: @unchecked Sendable {
             if snapshot.idle > 2 * idleSeconds {
                 let shouldExit = stateLock.withLock { () -> Bool in
                     guard !shuttingDown, activeRequests == 0, activeRenders == 0,
-                          Date().timeIntervalSince(lastQuery) > 2 * idleSeconds else { return false }
+                          Self.now() - lastQuery > 2 * idleSeconds else { return false }
                     shuttingDown = true
                     return true
                 }
                 guard shouldExit else { continue }
-                encoderQueue.sync { stopEncoder() }
                 MediaExtractorControl.terminateActive()
                 EmbeddingWorker.terminateActive()
+                encoderQueue.sync { stopEncoder(clearCache: false) }
+                searchQueue.sync {}
                 try? FileManager.default.removeItem(at: previews)
                 write(["event": "exit", "reason": "idle"])
                 // Not exit(): on Linux/Windows it waits for stdin's lock, which the main thread holds in readLine, for ever.
@@ -760,28 +1261,30 @@ final class SearchService: @unchecked Sendable {
                 _exit(0)
             }
             guard snapshot.hasResources, snapshot.idle > idleSeconds else { continue }
-            var released = false
+            var encoderStopped = false
+            var vectorsReleased = false
             encoderQueue.sync { [self] in
                 let stillIdle = stateLock.withLock {
                     !shuttingDown && activeRequests == 0 && activeRenders == 0
-                        && Date().timeIntervalSince(lastQuery) > idleSeconds
+                        && Self.now() - lastQuery > idleSeconds
                 }
                 guard stillIdle, encoder != nil else { return }
-                stopEncoder()
-                released = true
+                stopEncoder(clearCache: false)
+                encoderStopped = true
             }
             searchQueue.sync { [self] in
                 let stillIdle = stateLock.withLock {
                     !shuttingDown && activeRequests == 0 && activeRenders == 0
-                        && Date().timeIntervalSince(lastQuery) > idleSeconds
+                        && Self.now() - lastQuery > idleSeconds
                 }
                 guard stillIdle, searcher.vectorsLoaded || codeSearcher?.vectorsLoaded == true else { return }
                 searcher.releaseVectors()
                 codeSearcher?.releaseVectors()
                 updateVectorsResident()
-                released = true
+                vectorsReleased = true
             }
-            if released {
+            // Do not emit `"state": "stopped"` if the encoder is `"unavailable"` and only vectors were released.
+            if encoderStopped || (vectorsReleased && stateLock.withLock({ encoderState != "unavailable" })) {
                 write(["event": "encoder", "state": "stopped", "reason": "idle"])
             }
         }
@@ -796,9 +1299,8 @@ private struct UncheckedSendable<Value>: @unchecked Sendable {
 
 private final class ActivityToken: @unchecked Sendable {
     private let onEnd: () -> Void
-    init(onBegin: () -> Void, onEnd: @escaping () -> Void) {
+    init(onEnd: @escaping () -> Void) {
         self.onEnd = onEnd
-        onBegin()
     }
     deinit { onEnd() }
 }

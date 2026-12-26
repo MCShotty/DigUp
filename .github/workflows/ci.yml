@@ -26,6 +26,12 @@ jobs:
         with:
           path: Vendor/llama
           key: llama-macos-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swift-build-macos-${{ hashFiles('Package.swift', 'Package.resolved', 'scripts/build-llama.sh') }}
+          restore-keys: |
+            swift-build-macos-
       - name: llama.cpp
         run: scripts/build-llama.sh
       - name: Build
@@ -44,18 +50,34 @@ jobs:
             xz-utils unzip python3 binutils build-essential cmake ninja-build meson nasm pkg-config file \
             zlib1g-dev libcurl4-openssl-dev libxml2-dev libedit2 libsqlite3-0 libz3-dev libpython3-dev tzdata
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: swift-cache
+        with:
+          path: ${{ runner.temp }}/swift
+          key: swift-ubuntu2204-6.4.0-RELEASE
       - name: Swift
         run: |
-          version=6.4.0
-          url=https://download.swift.org/swift-$version-release/ubuntu2204/swift-$version-RELEASE/swift-$version-RELEASE-ubuntu22.04.tar.gz
-          curl -fsSL -o swift.tar.gz "$url"
-          curl -fsSL -o swift.tar.gz.sig "$url.sig"
-          curl -fsSL --compressed https://www.swift.org/keys/all-keys.asc | gpg --quiet --import
-          gpg --verify swift.tar.gz.sig swift.tar.gz
-          mkdir -p "$RUNNER_TEMP/swift"
-          tar -xzf swift.tar.gz -C "$RUNNER_TEMP/swift" --strip-components 1
-          rm swift.tar.gz swift.tar.gz.sig
+          if [ "${{ steps.swift-cache.outputs.cache-hit }}" != "true" ]; then
+            version=6.4.0
+            url=https://download.swift.org/swift-$version-release/ubuntu2204/swift-$version-RELEASE/swift-$version-RELEASE-ubuntu22.04.tar.gz
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o swift.tar.gz "$url"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o swift.tar.gz.sig "$url.sig"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --compressed https://www.swift.org/keys/all-keys.asc | gpg --quiet --import
+            gpg --verify swift.tar.gz.sig swift.tar.gz
+            mkdir -p "$RUNNER_TEMP/swift"
+            tar -xzf swift.tar.gz -C "$RUNNER_TEMP/swift" --strip-components 1
+            rm -f swift.tar.gz swift.tar.gz.sig
+          fi
           echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            Vendor/sqlite
+            Vendor/stb
+            Vendor/miniz
+            Vendor/pdfium
+            Vendor/VENDOR
+          key: vendor-linux-x64-${{ hashFiles('scripts/fetch-vendor.sh', 'scripts/vendor-checksums.json') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: Vendor/ffmpeg
@@ -64,6 +86,12 @@ jobs:
         with:
           path: Vendor/llama
           key: llama-linux-cpu-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swift-build-linux-6.4.0-${{ hashFiles('Package.swift', 'scripts/fetch-vendor.sh', 'scripts/build-llama.sh') }}
+          restore-keys: |
+            swift-build-linux-6.4.0-
       - name: Vendored libraries, ffmpeg, llama.cpp
         # The small ffmpeg the packages carry (the image and video tests read HEIC, WebP and MPEG-TS through it);
         # built once per version of its script, then cached. llama.cpp with the CPU backend only.
@@ -135,13 +163,29 @@ jobs:
                 $added | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
               }
             } else {
-              "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              $eof = "EOF_$([guid]::NewGuid().ToString('N'))"
+              @("$k<<$eof", $v, $eof) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             }
           }
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          path: |
+            Vendor/sqlite
+            Vendor/stb
+            Vendor/miniz
+            Vendor/pdfium
+            Vendor/VENDOR
+          key: vendor-windows-x64-${{ hashFiles('scripts/fetch-vendor.sh', 'scripts/vendor-checksums.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
           path: Vendor/llama
           key: llama-windows-cpu-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swift-build-windows-6.4.0-${{ hashFiles('Package.swift', 'scripts/fetch-vendor.sh', 'scripts/build-llama.sh') }}
+          restore-keys: |
+            swift-build-windows-6.4.0-
       - name: Vendored libraries and llama.cpp
         shell: bash
         run: |
@@ -169,16 +213,22 @@ jobs:
           sudo apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config
+      - name: Rust version
+        id: rustc
+        run: echo "version=$(rustc -V | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
             shell/src-tauri/target
-          key: cargo-${{ hashFiles('shell/src-tauri/Cargo.lock') }}
+          key: cargo-linux-${{ steps.rustc.outputs.version }}-${{ hashFiles('shell/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-${{ steps.rustc.outputs.version }}-
       - name: Test
         working-directory: shell/src-tauri
-        run: cargo test
+        run: cargo test --locked
       - name: Shell input tests
         run: node --test shell/tests/*.test.cjs
 
@@ -186,16 +236,23 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust version
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc -V | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
             shell/src-tauri/target
-          key: cargo-windows-${{ hashFiles('shell/src-tauri/Cargo.lock') }}
+          key: cargo-windows-${{ steps.rustc.outputs.version }}-${{ hashFiles('shell/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-${{ steps.rustc.outputs.version }}-
       - name: Test
         working-directory: shell/src-tauri
-        run: cargo test
+        run: cargo test --locked
       - name: Shell input tests
         shell: bash
         run: node --test shell/tests/*.test.cjs

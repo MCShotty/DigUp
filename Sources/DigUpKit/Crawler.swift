@@ -48,7 +48,9 @@ public enum Crawler {
                              progress: ((CrawlProgress) -> Void)? = nil) -> CrawlReport {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
+        let realHome = home.isEmpty ? "" : FolderSelection.normalizedPath(FolderSelection.realPath(home))
         let keys = FileSystem.crawlKeys
+        let keySet = Set(keys)
         var report = CrawlReport()
         var projectRoots = Set<String>()
         var repos = GitRepos()
@@ -176,15 +178,39 @@ public enum Crawler {
                 // DirectoryWalk supplies this bit from WIN32_FIND_DATAW without asking Foundation.
                 let values: URLResourceValues? = nil
                 let isDirectory = url.hasDirectoryPath
-                #else
-                let values = try? url.resourceValues(forKeys: Set(keys))
+                #elseif canImport(UniformTypeIdentifiers)
+                let values = try? url.resourceValues(forKeys: keySet)
                 let isDirectory = values?.isDirectory == true
+                #else
+                // On Linux, neither `FileSystem.isPackage` nor `Rules.classify` reads `URLResourceValues`, and
+                // `FileManager.enumerator` already sets `url.hasDirectoryPath` from `fts_read`.
+                let values: URLResourceValues? = nil
+                let isDirectory = url.hasDirectoryPath
                 #endif
                 let isPackage = FileSystem.isPackage(url, values)
                 let canonPath = canonical(url.path)
                 if isDirectory, !isPackage {
-                    if let reason = Rules.skipReason(forFolder: url, home: home, excluded: skips)
-                        ?? (options.code ? Rules.codeSkipReason(forFolder: url) : nil) {
+                    let folderSkip: String?
+                    var gitProbe: Rules.GitDirProbe = .none
+                    if let reason = Rules.skipReason(forFolder: url, home: home, realHome: realHome, excluded: skips) {
+                        folderSkip = reason
+                    } else if options.code {
+                        if Rules.codeSkippedFolderNames.contains(url.lastPathComponent) {
+                            folderSkip = "vendored or built code"
+                        } else {
+                            gitProbe = Rules.probeGitEntry(in: url.path)
+                            if gitProbe == .file {
+                                folderSkip = "submodule or worktree"
+                            } else if repos.ignoresDirectory(canonPath) {
+                                folderSkip = "ignored by git"
+                            } else {
+                                folderSkip = nil
+                            }
+                        }
+                    } else {
+                        folderSkip = nil
+                    }
+                    if let reason = folderSkip {
                         walker.skipDescendants()
                         if seenSkippedDirs.insert(canonPath).inserted {
                             report.skippedFolders[reason, default: 0] += 1
@@ -200,7 +226,9 @@ public enum Crawler {
                         }
                         #endif
                         if options.code {
-                            repos.enter(url.path, canonical: canonPath)
+                            if gitProbe == .directory {
+                                repos.enter(url.path, canonical: canonPath, hasGitDirectory: true)
+                            }
                         } else if !hasProjectAncestor(canonPath) {
                             let dir = FolderSelection.normalizedPath(url.path)
                             let dotGit = dir.hasSuffix("/") ? dir + ".git" : dir + "/.git"
@@ -228,25 +256,30 @@ public enum Crawler {
                     markProjectParent(of: url)
                 }
                 guard seenFiles.insert(canonPath).inserted else { return }
-                let classification = options.code ? Rules.classifyCode(url, options: options)
-                    : Rules.classify(url, values: values, options: options)
+                var cachedInfo: FileInfo?
+                #if os(Windows)
+                cachedInfo = walker.currentInfo
+                #endif
+                let classification: Classification
+                if options.code {
+                    let ext = url.pathExtension.lowercased()
+                    if (ext == "ts" || ext == "mts"), cachedInfo == nil {
+                        cachedInfo = FileSystem.info(of: url.path)
+                    }
+                    classification = Rules.classifyCode(url, options: options, info: cachedInfo)
+                } else {
+                    classification = Rules.classify(url, values: values, options: options)
+                }
                 switch classification {
                 case .ignore:
                     leftOut("other type", under: root.path)
                 case .skip(let reason):
                     leftOut(reason, under: root.path)
                 case .index(let kind):
-                    #if os(Windows)
-                    guard let info = walker.currentInfo ?? FileSystem.info(of: url.path), info.isRegular else {
+                    guard let info = cachedInfo ?? FileSystem.info(of: url.path), info.isRegular else {
                         leftOut("link or special file", under: root.path)
                         return
                     }
-                    #else
-                    guard let info = FileSystem.info(of: url.path), info.isRegular else {
-                        leftOut("link or special file", under: root.path)
-                        return
-                    }
-                    #endif
                     // Reading a dataless placeholder (iCloud "Optimize Mac Storage", File Providers) downloads it.
                     if info.dataless {
                         leftOut("in the cloud, not downloaded", under: root.path)
@@ -317,15 +350,15 @@ public enum Crawler {
         }
 
         if !options.includeDatasets, !options.code {
-            let datasets = Rules.datasetFolders(kept.map {
+            let result = Rules.datasetFolderKinds(kept.map {
                 (FolderSelection.normalizedPath(($0.path as NSString).deletingLastPathComponent),
                  (($0.path as NSString).lastPathComponent as NSString).deletingPathExtension, $0.kind)
             }, roots: rootPaths)
-            if !datasets.isEmpty {
-                report.datasets = datasets
+            if !result.counts.isEmpty {
+                report.datasets = result.counts
                 kept.removeAll { file in
-                    let skip = datasets[FolderSelection.normalizedPath((file.path as NSString).deletingLastPathComponent)] != nil
-                        && [.image, .audio, .video].contains(file.kind)
+                    let dir = FolderSelection.normalizedPath((file.path as NSString).deletingLastPathComponent)
+                    let skip = result.folderKinds[dir]?.contains(file.kind) == true
                     if skip { leftOut("dataset", under: foundRoot[file.path] ?? "") }
                     return skip
                 }
@@ -344,10 +377,19 @@ public enum Crawler {
 struct GitRepos {
     /// Repo folder → the files git keeps in it (paths relative to it), or nil when git couldn't say.
     private var files: [String: Set<String>?] = [:]
+    /// Repo folder → ancestor directories containing at least one kept file or unignored nested repo (for subtree pruning).
+    private var keptDirs: [String: Set<String>?] = [:]
     /// Folder → the repo it's in (nil: none), as the walk found them.
     private var repoOf: [String: String?] = [:]
     /// Symlinked chosen root → canonical real path, so paths walked through a symlink resolve against the repo root.
     private var rootAliases: [(from: String, to: String)] = []
+
+    private mutating func registerRepo(_ folder: String) {
+        guard files[folder] == nil else { return }
+        let kept = Self.normalizeKept(GitFiles.list(folder))
+        files[folder] = kept
+        keptDirs[folder] = Self.buildKeptDirs(kept)
+    }
 
     /// A chosen folder: a repo itself, or inside one (a repo's subfolder chosen on its own).
     mutating func enterRoot(path: String, real: String? = nil) {
@@ -361,9 +403,7 @@ struct GitRepos {
         while true {
             let gitEntry = folder.hasSuffix("/") ? folder + ".git" : folder + "/.git"
             if FileManager.default.fileExists(atPath: gitEntry) {
-                if files[folder] == nil {
-                    files[folder] = Self.normalizeKept(GitFiles.list(folder))
-                }
+                registerRepo(folder)
                 repoOf[normReal] = folder
                 repoOf[normPath] = folder
                 return
@@ -378,15 +418,19 @@ struct GitRepos {
 
     /// A folder the walk goes into: a repo of its own when it has a .git folder (a submodule's or a worktree's .git
     /// file keeps it out of the walk: `Rules.codeSkipReason`).
-    mutating func enter(_ path: String, canonical: String? = nil) {
+    mutating func enter(_ path: String, canonical: String? = nil, hasGitDirectory: Bool? = nil) {
         let norm = FolderSelection.normalizedPath(path)
         let canon = FolderSelection.normalizedPath(canonical ?? norm)
-        var isFolder: ObjCBool = false
-        let gitEntry = norm.hasSuffix("/") ? norm + ".git" : norm + "/.git"
-        if FileManager.default.fileExists(atPath: gitEntry, isDirectory: &isFolder), isFolder.boolValue {
-            if files[canon] == nil {
-                files[canon] = Self.normalizeKept(GitFiles.list(canon))
-            }
+        let isRepo: Bool
+        if let hasGitDirectory {
+            isRepo = hasGitDirectory
+        } else {
+            var isFolder: ObjCBool = false
+            let gitEntry = norm.hasSuffix("/") ? norm + ".git" : norm + "/.git"
+            isRepo = FileManager.default.fileExists(atPath: gitEntry, isDirectory: &isFolder) && isFolder.boolValue
+        }
+        if isRepo {
+            registerRepo(canon)
             repoOf[canon] = canon
             repoOf[norm] = canon
         }
@@ -399,6 +443,26 @@ struct GitRepos {
         #else
         return list
         #endif
+    }
+
+    /// Builds the set of relative directories inside a repo that hold at least one kept file (or unignored nested repo,
+    /// which `git ls-files` emits with a trailing `/`) so the crawler can prune entire gitignored subtrees at once.
+    private static func buildKeptDirs(_ kept: Set<String>?) -> Set<String>? {
+        guard let kept else { return nil }
+        var dirs = Set<String>()
+        for entry in kept {
+            var slice = entry[...]
+            if slice.hasSuffix("/") {
+                slice = slice.dropLast()
+                if !slice.isEmpty { dirs.insert(String(slice)) }
+            }
+            while let slash = slice.lastIndex(of: "/") {
+                slice = slice[..<slash]
+                if slice.isEmpty { break }
+                if !dirs.insert(String(slice)).inserted { break }
+            }
+        }
+        return dirs
     }
 
     private func resolveAlias(_ path: String) -> String {
@@ -428,6 +492,22 @@ struct GitRepos {
         let answer = !FolderSelection.samePath(parent, norm) && !parent.isEmpty ? repo(of: parent) : nil
         repoOf[norm] = answer
         return answer
+    }
+
+    /// Whether an entire directory subtree inside a known git repo contains zero kept files and can be skipped whole.
+    mutating func ignoresDirectory(_ path: String) -> Bool {
+        let resolved = resolveAlias(path)
+        let parent = FolderSelection.normalizedPath((resolved as NSString).deletingLastPathComponent)
+        guard let repo = repo(of: parent), let dirs = keptDirs[repo] ?? nil else { return false }
+        if FolderSelection.samePath(resolved, repo) { return false }
+        let drop = repo.hasSuffix("/") ? repo.count : repo.count + 1
+        guard resolved.count >= drop else { return false }
+        let relative = String(resolved.dropFirst(drop))
+        #if os(Windows)
+        return !dirs.contains(relative.lowercased())
+        #else
+        return !dirs.contains(relative)
+        #endif
     }
 
     /// Whether git ignores the file at `path` (in a repo whose files git listed).

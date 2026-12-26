@@ -10,7 +10,7 @@ import DigUpKit
 final class IndexSchedule {
     private var hours: IndexHours?
     private let onChange: (Date?) -> Void
-    private var timer: Timer?
+    nonisolated(unsafe) private var timer: Timer?   // touched only on the main thread and in deinit
     nonisolated(unsafe) private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     /// When indexing may run again (outside the hours), or nil (inside them, or no hours set).
     private(set) var waitsUntil: Date?
@@ -33,6 +33,7 @@ final class IndexSchedule {
     }
 
     deinit {
+        timer?.invalidate()
         for (center, observer) in observers { center.removeObserver(observer) }
     }
 

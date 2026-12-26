@@ -360,4 +360,50 @@ import Testing
         let query = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"
         #expect(try searcher.search(query, queryVector: nil).map(\.path) == ["/notes/half.txt"])
     }
+
+    @Test func unspacedCJKSnippetCentersAroundLateMatchAndRespectsBackwardWordCount() {
+        // Match past character 400 in an unspaced Japanese chunk must remain centered and highlighted (not truncated).
+        let prefix = String(repeating: "あ", count: 500)
+        let suffix = String(repeating: "い", count: 500)
+        let longCJK = prefix + "東京タワー" + suffix
+        let snippet = SearchText.snippet(longCJK, terms: ["東京"])
+        #expect(snippet != nil)
+        #expect(snippet?.contains("«東京»") == true)
+        #expect((snippet?.count ?? 9999) <= 400)
+
+        // Backwards word count off-by-one fix: words=3 allows 1 preceding word (`beforeLimit = 1`).
+        let spaced = "alpha beta gamma target delta epsilon"
+        let small = SearchText.snippet(spaced, terms: ["target"], words: 3)
+        #expect(small?.contains("gamma «target»") == true)
+        #expect(small?.contains("alpha") == false)
+    }
+
+    @Test func prefixTermsHighlightEvenWhenOriginalDiffersFromNormalized() throws {
+        // Non-breaking space or ligature forces `fts.original != nil`; auto-prefix `"grok"` -> `"Grok4"` must still highlight.
+        let text = "Model\u{00A0}picker: Grok4 (ﬁnal default)"
+        let snippet = SearchText.snippet(text, terms: ["grok"], prefixTerms: ["grok"])
+        #expect(snippet?.contains("«Grok4»") == true)
+
+        let dir = folder.appendingPathComponent("orig-prefix-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let id = try store.insert(Candidate(path: "/notes/ligature.txt", kind: .doc, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.addSegment(file: id, kind: .chunk, modality: .text, loc: 1, text: text)
+        let searcher = try Searcher(store: store, loadVectors: false)
+        let hits = try searcher.search("grok", queryVector: nil)
+        #expect(hits.map(\.path) == ["/notes/ligature.txt"])
+        #expect(hits.first?.excerpt?.contains("«Grok4»") == true)
+    }
+
+    @Test func singleScalarCJKTermsAndMediaStopwordsWork() throws {
+        #expect(Searcher.terms("猫") == ["猫"])
+        #expect(Searcher.terms("budget pdfs audio") == ["budget"])
+        #expect(Searcher.terms("budget pdfs audio", isCode: true) == ["budget", "pdfs", "audio"])
+
+        let dir = folder.appendingPathComponent("cjk1-\(UUID().uuidString)")
+        let store = try IndexStore(directory: dir)
+        let id = try store.insert(Candidate(path: "/photos/猫.jpg", kind: .image, size: 1, mtime: 1, inode: 1, device: 1))
+        try store.addSegment(file: id, kind: .image, modality: .image)
+        let searcher = try Searcher(store: store, loadVectors: false)
+        #expect(try searcher.search("猫", queryVector: nil).map(\.path) == ["/photos/猫.jpg"])
+    }
 }

@@ -96,7 +96,8 @@ public enum IntelNPU {
     /// Windows present/started PCI device).
     /// Respects `DIGUP_INTEL_NPU` (`0`/`false` disables, `ptl`/`lnl`/`arl`/`mtl`/`1` overrides for testing).
     public static func detect(environment: [String: String] = ProcessInfo.processInfo.environment) -> Device? {
-        if let override = environment["DIGUP_INTEL_NPU"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        if let override = IntelNPUBootstrap.envValue("DIGUP_INTEL_NPU", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !override.isEmpty {
             switch override {
             case "0", "false", "off", "no":
@@ -122,6 +123,21 @@ public enum IntelNPU {
         #endif
     }
 
+    /// Returns an actionable permission diagnostic when Intel NPU hardware is present on Linux (`/dev/accel/*`
+    /// with `intel_vpu`) but the current user lacks read/write access (e.g., not in the `render` group).
+    public static func accessError(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        if let override = IntelNPUBootstrap.envValue("DIGUP_INTEL_NPU", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["0", "false", "off", "no"].contains(override) {
+            return nil
+        }
+        #if os(Linux)
+        return linuxAccessError()
+        #else
+        return nil
+        #endif
+    }
+
     /// Where auto-bootstrapped Intel NPU worker files live on this computer (`<appSupport>/npu-worker`).
     public static var installedWorkerDirectory: URL {
         AppPaths.applicationSupport.appendingPathComponent("npu-worker")
@@ -130,8 +146,9 @@ public enum IntelNPU {
     /// Candidate directories searched for the Intel NPU worker, in priority order.
     static func candidateWorkerDirectories(environment: [String: String] = ProcessInfo.processInfo.environment) -> [URL] {
         var candidates: [URL] = []
-        if let chosen = environment["DIGUP_NPU_WORKER_DIR"],
-           !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let chosen = IntelNPUBootstrap.envValue("DIGUP_NPU_WORKER_DIR", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !chosen.isEmpty {
             candidates.append(URL(fileURLWithPath: chosen))
         }
         if let executable = Bundle.main.executableURL {
@@ -150,8 +167,9 @@ public enum IntelNPU {
         excluding: URL? = nil
     ) -> URL? {
         var sources: [URL] = []
-        if let chosen = environment["DIGUP_NPU_WORKER_DIR"],
-           !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let chosen = IntelNPUBootstrap.envValue("DIGUP_NPU_WORKER_DIR", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !chosen.isEmpty {
             sources.append(URL(fileURLWithPath: chosen))
         }
         if let executable = Bundle.main.executableURL {
@@ -168,6 +186,21 @@ public enum IntelNPU {
             }
         }
         return nil
+    }
+
+    /// True when a bundled/source `digup_npu_worker.py` exists and differs from the copy installed in `folder`.
+    public static func scriptSyncNeeded(
+        in folder: URL = installedWorkerDirectory,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let dest = folder.appendingPathComponent("digup_npu_worker.py")
+        guard let source = bundledWorkerScript(environment: environment, excluding: folder),
+              !samePath(source, dest),
+              let sourceData = try? Data(contentsOf: source) else {
+            return false
+        }
+        let destData = try? Data(contentsOf: dest)
+        return sourceData != destData
     }
 
     /// Where the OpenVINO Intel NPU worker (`digup_npu_worker.py`) lives.
@@ -201,8 +234,9 @@ public enum IntelNPU {
     /// The Python interpreter for an Intel NPU worker folder: `$DIGUP_NPU_PYTHON`, `.venv/`, or bundled `python/`.
     public static func pythonExecutable(in folder: URL,
                                         environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
-        if let chosen = environment["DIGUP_NPU_PYTHON"],
-           !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let chosen = IntelNPUBootstrap.envValue("DIGUP_NPU_PYTHON", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !chosen.isEmpty {
             let url = URL(fileURLWithPath: chosen)
             if isExecutableRegularFile(atPath: url.path) { return url }
         }
@@ -303,6 +337,9 @@ public enum IntelNPU {
             return ProbeResult(available: false, error: "can't run Intel NPU probe: \(error)")
         }
 
+        let job = ProcessJob(pid: process.processIdentifier)
+        defer { job.close() }
+
         let outBox = LockedDataBox()
         let errBox = LockedDataBox()
         let readGroup = DispatchGroup()
@@ -313,13 +350,19 @@ public enum IntelNPU {
 
         readGroup.enter()
         Thread.detachNewThread {
+            defer {
+                try? outReader.value.close()
+                readGroup.leave()
+            }
             outBox.set(Self.readAllData(from: outReader.value, limit: 1 << 20))
-            readGroup.leave()
         }
         readGroup.enter()
         Thread.detachNewThread {
+            defer {
+                try? errReader.value.close()
+                readGroup.leave()
+            }
             errBox.set(Self.readAllData(from: errReader.value, limit: 256 << 10))
-            readGroup.leave()
         }
         Thread.detachNewThread {
             procBox.value.waitUntilExit()
@@ -329,12 +372,10 @@ public enum IntelNPU {
         let clampedTimeout = max(0.1, timeout)
         let timedOut = exited.wait(timeout: .now() + clampedTimeout) == .timedOut
         if timedOut {
-            Self.forceTerminate(process)
+            job.terminate()
             _ = exited.wait(timeout: .now() + 2.0)
         }
         _ = readGroup.wait(timeout: .now() + 2.0)
-        try? outReader.value.close()
-        try? errReader.value.close()
 
         let errTail = Self.stderrTail(errBox.get())
         if timedOut {
@@ -377,7 +418,131 @@ public enum IntelNPU {
 
     // MARK: Shared subprocess & path helpers
 
-    static func isExecutableRegularFile(atPath path: String) -> Bool {
+    /// Tracks a spawned child process tree for clean termination (Windows Job Object, POSIX process-group / Linux descendants).
+    public final class ProcessJob: @unchecked Sendable {
+        public let pid: Int32
+        #if os(Windows)
+        private let lock = NSLock()
+        private var jobHandle: HANDLE?
+        #endif
+
+        public init(pid: Int32) {
+            self.pid = pid
+            #if os(Windows)
+            guard pid > 0, let job = CreateJobObjectW(nil, nil) else { return }
+            var info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = DWORD(0x0000_2000) // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info,
+                DWORD(MemoryLayout<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>.size)
+            )
+            guard configured else {
+                _ = CloseHandle(job)
+                return
+            }
+            let access: DWORD = 0x0100 | 0x0001 // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            guard let procHandle = OpenProcess(access, false, DWORD(pid)) else {
+                _ = CloseHandle(job)
+                return
+            }
+            let assigned = AssignProcessToJobObject(job, procHandle)
+            _ = CloseHandle(procHandle)
+            guard assigned else {
+                _ = CloseHandle(job)
+                return
+            }
+            lock.withLock { jobHandle = job }
+            #endif
+        }
+
+        deinit { close() }
+
+        public func terminate() {
+            guard pid > 0 else { return }
+            #if os(Windows)
+            let handle = lock.withLock { () -> HANDLE? in
+                let h = jobHandle
+                jobHandle = nil
+                return h
+            }
+            if let handle {
+                _ = TerminateJobObject(handle, UINT(1))
+                _ = CloseHandle(handle)
+                return
+            }
+            if let procHandle = OpenProcess(DWORD(0x0001), false, DWORD(pid)) { // PROCESS_TERMINATE
+                _ = TerminateProcess(procHandle, UINT(1))
+                _ = CloseHandle(procHandle)
+            }
+            #else
+            let descendants = IntelNPU.descendantPIDs(of: pid)
+            let isOwnGroup = getpgid(pid) == pid
+            for child in descendants { _ = kill(child, SIGTERM) }
+            _ = kill(isOwnGroup ? -pid : pid, SIGTERM)
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+            while ProcessInfo.processInfo.systemUptime < deadline, kill(pid, 0) == 0 {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            let remaining = IntelNPU.descendantPIDs(of: pid)
+            for child in Set(descendants + remaining) { _ = kill(child, SIGKILL) }
+            if kill(pid, 0) == 0 {
+                _ = kill(isOwnGroup ? -pid : pid, SIGKILL)
+            }
+            #endif
+        }
+
+        public func close() {
+            #if os(Windows)
+            let handle = lock.withLock { () -> HANDLE? in
+                let h = jobHandle
+                jobHandle = nil
+                return h
+            }
+            if let handle {
+                _ = CloseHandle(handle)
+            }
+            #endif
+        }
+    }
+
+    #if !os(Windows)
+    static func descendantPIDs(of rootPID: Int32, maxDepth: Int = 4) -> [Int32] {
+        #if os(Linux)
+        guard rootPID > 0, maxDepth > 0 else { return [] }
+        var visited: Set<Int32> = [rootPID]
+        var frontier: [Int32] = [rootPID]
+        var result: [Int32] = []
+        let fm = FileManager.default
+        for _ in 0..<maxDepth {
+            var nextFrontier: [Int32] = []
+            for parent in frontier {
+                let taskDir = "/proc/\(parent)/task"
+                guard let tids = try? fm.contentsOfDirectory(atPath: taskDir) else { continue }
+                for tid in tids {
+                    guard let text = try? String(contentsOfFile: "\(taskDir)/\(tid)/children", encoding: .utf8) else {
+                        continue
+                    }
+                    for token in text.split(whereSeparator: \.isWhitespace) {
+                        if let child = Int32(token), child > 0, visited.insert(child).inserted {
+                            result.append(child)
+                            nextFrontier.append(child)
+                        }
+                    }
+                }
+            }
+            if nextFrontier.isEmpty { break }
+            frontier = nextFrontier
+        }
+        return result
+        #else
+        return []
+        #endif
+    }
+    #endif
+
+    public static func isExecutableRegularFile(atPath path: String) -> Bool {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
             return false
@@ -394,7 +559,7 @@ public enum IntelNPU {
         return existing == IntelNPUBootstrap.runtimeStamp
     }
 
-    static func samePath(_ a: URL, _ b: URL) -> Bool {
+    public static func samePath(_ a: URL, _ b: URL) -> Bool {
         func normalize(_ url: URL) -> String {
             var p = url.resolvingSymlinksInPath().standardizedFileURL.path
             while p.count > 1 && (p.hasSuffix("/") || p.hasSuffix("\\")) {
@@ -434,7 +599,7 @@ public enum IntelNPU {
 
     /// Returns a subprocess environment safe to pass to Python/`uv`/`tar`/`curl` (strips Linux AppImage `$APPDIR`
     /// `LD_LIBRARY_PATH` and `PYTHONPATH` entries so child processes don't load bundled Ubuntu 22.04 libraries).
-    static func sanitizedSubprocessEnvironment(_ environment: [String: String]) -> [String: String] {
+    public static func sanitizedSubprocessEnvironment(_ environment: [String: String]) -> [String: String] {
         #if os(Linux)
         return stripAppImageEntries(from: environment)
         #else
@@ -443,7 +608,7 @@ public enum IntelNPU {
     }
 
     /// Drains `handle` to EOF without raising ObjC `NSException`, retaining at most `limit` bytes in memory.
-    static func readAllData(from handle: FileHandle, limit: Int) -> Data {
+    public static func readAllData(from handle: FileHandle, limit: Int) -> Data {
         var collected = Data()
         while true {
             guard let chunk = try? handle.read(upToCount: 65_536), !chunk.isEmpty else { break }
@@ -455,18 +620,30 @@ public enum IntelNPU {
         return collected
     }
 
-    /// Terminates `process`, escalating to `SIGKILL` on POSIX if it ignores `SIGTERM`.
-    static func forceTerminate(_ process: Process) {
-        guard process.isRunning else { return }
-        process.terminate()
-        #if !os(Windows)
-        let deadline = Date().addingTimeInterval(0.3)
-        while process.isRunning, Date() < deadline {
+    /// Terminates `process`, escalating to `SIGKILL` (and descendants) on POSIX if it ignores `SIGTERM`.
+    public static func forceTerminate(_ process: Process) {
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        #if os(Windows)
+        if let procHandle = OpenProcess(DWORD(0x0001), false, DWORD(pid)) {
+            _ = TerminateProcess(procHandle, UINT(1))
+            _ = CloseHandle(procHandle)
+        } else if process.isRunning {
+            process.terminate()
+        }
+        #else
+        let descendants = descendantPIDs(of: pid)
+        let isOwnGroup = getpgid(pid) == pid
+        for child in descendants { _ = kill(child, SIGTERM) }
+        _ = kill(isOwnGroup ? -pid : pid, SIGTERM)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+        while ProcessInfo.processInfo.systemUptime < deadline, kill(pid, 0) == 0 {
             Thread.sleep(forTimeInterval: 0.02)
         }
-        if process.isRunning {
-            let pid = process.processIdentifier
-            if pid > 0 { kill(pid, SIGKILL) }
+        let remaining = descendantPIDs(of: pid)
+        for child in Set(descendants + remaining) { _ = kill(child, SIGKILL) }
+        if kill(pid, 0) == 0 {
+            _ = kill(isOwnGroup ? -pid : pid, SIGKILL)
         }
         #endif
     }
@@ -604,7 +781,8 @@ public enum IntelNPU {
         typealias LocateFn = @convention(c) (UnsafeMutablePointer<DWORD>?, LPCWSTR?, ULONG) -> DWORD
         typealias StatusFn = @convention(c) (UnsafeMutablePointer<ULONG>?, UnsafeMutablePointer<ULONG>?, DWORD, ULONG) -> DWORD
 
-        guard let mod = "cfgmgr32.dll".withCString(encodedAs: UTF16.self, { LoadLibraryW($0) }) else {
+        // LOAD_LIBRARY_SEARCH_SYSTEM32 (0x00000800) prevents DLL search-order hijacking.
+        guard let mod = "cfgmgr32.dll".withCString(encodedAs: UTF16.self, { LoadLibraryExW($0, nil, DWORD(0x0000_0800)) }) else {
             return nil
         }
         defer { _ = FreeLibrary(mod) }

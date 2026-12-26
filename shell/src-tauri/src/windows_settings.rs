@@ -190,7 +190,7 @@ pub fn score_entry(entry: &SettingEntry, query: &str) -> Option<f64> {
             total += 0.80;
             matched_title += 1;
         } else if kw_words.iter().any(|w| w == token) {
-            total += 0.72;
+            total += 0.78;
         } else if t_chars >= 2 && kw_words.iter().any(|w| w.starts_with(token)) {
             total += 0.64;
         } else if t_chars >= 2 && cat_words.iter().any(|w| w.starts_with(token)) {
@@ -237,7 +237,7 @@ pub fn search(query: &str, limit: usize) -> Vec<Value> {
                 "segment": "setting",
                 "title": entry.title,
                 "subtitle": entry.category,
-                "excerpt": format!("{} — {}", entry.category, entry.keywords),
+                "excerpt": format!("{} · Windows Settings", entry.category),
                 "score": score,
                 "z": 1.0,
                 "keyword_rank": index + 1,
@@ -280,6 +280,7 @@ mod tests {
         let display = search("display", 5);
         assert_eq!(display[0]["title"], "Display");
         assert_eq!(display[0]["path"], "ms-settings:display");
+        assert_eq!(display[0]["excerpt"], "System · Windows Settings");
 
         let dark = search("dark mode", 5);
         assert_eq!(dark[0]["title"], "Colors");
@@ -291,14 +292,48 @@ mod tests {
 
         let wifi = search("wifi", 5);
         assert_eq!(wifi[0]["title"], "Wi-Fi");
+        assert!(wifi[0]["score"].as_f64().unwrap() >= 0.78);
+        assert_eq!(wifi[0]["excerpt"], "Network & internet · Windows Settings");
 
         let uninstall = search("uninstall", 5);
         assert!(uninstall.iter().any(|h| h["path"] == "ms-settings:appsfeatures"));
+        assert!(uninstall[0]["score"].as_f64().unwrap() >= 0.78);
 
         let taskmgr = search("task manager", 5);
         assert_eq!(taskmgr[0]["path"], "taskmgr.exe");
 
         assert!(search("a", 5).is_empty(), "1-char queries should not flood results");
+    }
+
+    #[test]
+    fn exact_single_keyword_synonyms_clear_strong_threshold_and_clean_excerpts() {
+        for (query, expected_uri) in [
+            ("wallpaper", "ms-settings:personalization-background"),
+            ("firewall", "ms-settings:windowsdefender"),
+            ("brightness", "ms-settings:display"),
+            ("volume", "ms-settings:sound"),
+            ("bitlocker", "ms-settings:deviceencryption"),
+            ("rdp", "ms-settings:remotedesktop"),
+            ("timezone", "ms-settings:dateandtime"),
+            ("audio", "ms-settings:sound"),
+        ] {
+            let hits = search(query, 5);
+            let hit = hits
+                .iter()
+                .find(|h| h["path"] == expected_uri)
+                .unwrap_or_else(|| panic!("expected {expected_uri} for query '{query}'"));
+            let score = hit["score"].as_f64().unwrap();
+            assert!(score >= 0.78, "query '{query}' scored {score}, expected >= 0.78");
+            let excerpt = hit["excerpt"].as_str().unwrap();
+            assert!(
+                excerpt.ends_with(" · Windows Settings"),
+                "expected clean excerpt for '{query}', got '{excerpt}'"
+            );
+            assert!(
+                !excerpt.contains("—"),
+                "excerpt must not expose raw internal keyword list: '{excerpt}'"
+            );
+        }
     }
 
     #[test]

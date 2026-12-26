@@ -4,13 +4,16 @@ the libraries' own license files (llama.cpp's and PDFium's from Vendor/, ffmpeg'
 ffmpeg scripts/build-ffmpeg.sh makes, Swift's from the toolchain or scripts/licenses), and of every Rust crate the app
 is built from (Cargo's own record of them, normal dependencies only: build tools and macros don't end up in the app).
 
-    scripts/notices.py linux|windows <out.txt>
+    scripts/notices.py linux|windows <out.txt> [--target <rust-triple>]
 
 Run it from the packaging scripts, after scripts/fetch-vendor.sh, scripts/build-llama.sh and scripts/build-ffmpeg.sh.
 It stops if a license it needs is missing: the packages don't go out without their notices.
 """
+import argparse
 from email.parser import Parser
 import json
+import os
+import platform as py_platform
 import re
 import shutil
 import subprocess
@@ -73,10 +76,39 @@ def miniz_license():
     sys.exit("notices: Vendor/miniz/LICENSE is missing (run scripts/fetch-vendor.sh)")
 
 
-def rust_crates(platform):
+def llama_licenses():
+    """Read llama.cpp's LICENSE and bundled licenses from Vendor/llama/licenses first (so Vendor/llama can be cached
+    without Vendor/llama.cpp), falling back to LLAMA_SOURCE or Vendor/llama.cpp."""
+    cached = VENDOR / "llama" / "licenses"
+    if (cached / "LICENSE").is_file():
+        extras = [path for path in sorted(cached.glob("*")) if path.is_file() and path.name != "LICENSE"]
+        return need(cached / "LICENSE"), extras
+    candidates = []
+    env_source = os.environ.get("LLAMA_SOURCE")
+    if env_source:
+        candidates.append(Path(env_source))
+    candidates.append(VENDOR / "llama.cpp")
+    for source in candidates:
+        if (source / "LICENSE").is_file():
+            extras = [path for path in sorted((source / "licenses").glob("*")) if path.is_file()]
+            return need(source / "LICENSE"), extras
+    return need(cached / "LICENSE"), []
+
+
+def default_rust_target(os_name, machine=None):
+    arch = (machine or py_platform.machine()).lower()
+    rust_arch = "aarch64" if arch in ("aarch64", "arm64") else "x86_64"
+    if os_name == "linux":
+        return f"{rust_arch}-unknown-linux-gnu"
+    if os_name == "windows":
+        return f"{rust_arch}-pc-windows-msvc"
+    sys.exit(f"notices: unsupported platform {os_name!r}")
+
+
+def rust_crates(os_name, target=None):
     """The crates in the app's binary for the platform: Cargo's resolve graph from the app, through normal
     dependencies, without proc-macro crates (they run while compiling)."""
-    target = {"linux": "x86_64-unknown-linux-gnu", "windows": "x86_64-pc-windows-msvc"}[platform]
+    target = target or default_rust_target(os_name)
     metadata = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
         cwd=ROOT / "shell/src-tauri", check=True, capture_output=True, encoding="utf-8").stdout)
@@ -100,8 +132,8 @@ def rust_crates(platform):
     return sorted((packages[i] for i in seen), key=lambda package: (package["name"], package["version"]))
 
 
-def rust_section(platform):
-    crates = rust_crates(platform)
+def rust_section(os_name, target=None):
+    crates = rust_crates(os_name, target=target)
     by_text = {}   # a license file's text, its spacing aside → the text and the crates that ship it (printed once)
     without = []
     for crate in crates:
@@ -274,14 +306,18 @@ def npu_worker_sections(worker_dir):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("linux", "windows"):
-        sys.exit(__doc__)
-    platform, out = sys.argv[1], Path(sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("platform", choices=("linux", "windows"))
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--target", help="Rust target triple for cargo metadata (default: derived from host arch)")
+    args = parser.parse_args()
+
+    os_name, out = args.platform, args.out
     ffmpeg, dav1d = build_ffmpeg_versions()
-    llama = VENDOR / "llama.cpp"
+    llama_license, llama_extra = llama_licenses()
     pdfium = VENDOR / "pdfium"
     ffmpeg_licenses = VENDOR / "ffmpeg/licenses"
-    windows = platform == "windows"
+    windows = os_name == "windows"
 
     parts = [
         "DigUp for Windows and Linux includes code from these projects, under their own licenses. Thank you.",
@@ -293,8 +329,8 @@ def main():
         section("DigUp", need(ROOT / "LICENSE")),
         section("llama.cpp and ggml (https://github.com/ggml-org/llama.cpp), the embedding runtime, with one small "
                 "change in scripts/llama.cpp-no-logits.patch",
-                need(llama / "LICENSE"),
-                *[f"{path.name}:\n\n{read(path)}" for path in sorted((llama / "licenses").glob("*")) if path.is_file()]),
+                llama_license,
+                *[f"{path.name}:\n\n{read(path)}" for path in llama_extra]),
         section("Vulkan headers (https://github.com/KhronosGroup/Vulkan-Headers), compiled into ggml's Vulkan backend",
                 "Copyright 2015-2026 The Khronos Group Inc. Licensed under the Apache License, Version 2.0 or the MIT "
                 "License, at your option (texts of both are in this file)."),
@@ -341,7 +377,7 @@ def main():
                           "its copyright file in usr/share/doc inside the AppImage. "
                           "Their source is Ubuntu's: https://packages.ubuntu.com/jammy. The .deb uses your system's "
                           "own copies instead.")]
-    parts.append(rust_section(platform))
+    parts.append(rust_section(os_name, target=args.target))
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")
     print(f"{out}: {out.stat().st_size // 1024} KB")
 

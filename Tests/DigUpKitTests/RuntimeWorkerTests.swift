@@ -280,6 +280,40 @@ import Testing
         #expect(throws: WorkerError.self) { _ = try w5.embedTexts(["a"]) }
     }
 
+    @Test func fileFetcherAcceptsChunked206CaseInsensitiveAndRejectsHTMLCaptivePortals() {
+        // RFC 9110 chunked 206 with uppercase BYTES and partial end < fileBytes - 1.
+        #expect(
+            FileFetcher.validateResponse(
+                status: 206, expectedContentLength: 400, contentRange: "BYTES 200-599/1000",
+                written: 200, fileBytes: 1000, host: "cdn.example.com",
+                contentType: "application/octet-stream"
+            ) == .accept(offset: 200)
+        )
+        // Captive portal returning 200 text/html must be rejected without deleting partial.
+        let htmlDecision = FileFetcher.validateResponse(
+            status: 200, expectedContentLength: -1, contentRange: nil,
+            written: 500, fileBytes: 1000, host: "huggingface.co",
+            contentType: "text/html; charset=utf-8"
+        )
+        guard case .reject(let msg, let retry, let deletePartial) = htmlDecision else {
+            Issue.record("expected text/html captive portal to be rejected")
+            return
+        }
+        #expect(retry == true)
+        #expect(deletePartial == false)
+        #expect(msg.contains("HTML"))
+
+        // Error unwrapping preserves underlying domain/code.
+        let underlying = NSError(domain: "NSPOSIXErrorDomain", code: 54, userInfo: [NSLocalizedDescriptionKey: "Connection reset by peer"])
+        let wrapped = NSError(domain: NSURLErrorDomain, code: -1005, userInfo: [
+            NSLocalizedDescriptionKey: "The network connection was lost.",
+            NSUnderlyingErrorKey: underlying,
+        ])
+        let described = FileFetcher.describeError(wrapped)
+        #expect(described.contains("Connection reset by peer"))
+        #expect(described.contains("54"))
+    }
+
     @Test func workerReadTimeoutAndTerminateActiveStopHungChild() throws {
         let hangScript = try makeStubScript(named: "stub-hang.sh", body: """
             #!/bin/sh
@@ -287,13 +321,19 @@ import Testing
             exec sleep 15
             """)
         var config = WorkerConfig(executable: hangScript, arguments: [])
-        config.readTimeout = 0.4
+        config.startupTimeout = 5.0
+        config.rpcTimeout = 0.4
 
         let started = Date()
         let w1 = try EmbeddingWorker(config, textOnly: true)
         defer { w1.close() }
+        // Live child PID is exposed for Watchdog RSS accounting.
+        #expect(!EmbeddingWorker.activeProcessIDs().isEmpty)
         #expect(throws: WorkerError.self) { _ = try w1.embedTexts(["hung"]) }
-        #expect(Date().timeIntervalSince(started) < 5.0)
+        // Force-close on timeout must NOT pay the 3s graceful quit delay.
+        #expect(Date().timeIntervalSince(started) < 2.5)
+        // Subsequent calls after force-close immediately throw WorkerError.died.
+        #expect(throws: WorkerError.self) { _ = try w1.embedTexts(["after-timeout"]) }
 
         // terminateActive() kills live tracked workers cleanly.
         var config2 = WorkerConfig(executable: hangScript, arguments: [])
@@ -302,6 +342,46 @@ import Testing
         defer { w2.close() }
         EmbeddingWorker.terminateActive()
         #expect(throws: WorkerError.self) { _ = try w2.embedTexts(["after-terminate"]) }
+    }
+
+    @Test func workerPingAndStrictValidationRejectsZeroNormFloat16OverflowAndMismatchedErrors() throws {
+        let zeroB64 = encodeFloats([Float](repeating: 0, count: Vectors.dimension))
+        let overflowB64 = encodeFloats([Float](repeating: 100_000, count: Vectors.dimension))
+        var unit = [Float](repeating: 0, count: Vectors.dimension)
+        unit[0] = 1.0
+        let unitB64 = encodeFloats(unit)
+
+        let script = try makeStubScript(named: "stub-strict.sh", body: """
+            #!/bin/sh
+            printf '{"ready":true,"info":{"model":"t","revision":"1234567","runtime":"s","dtype":"f","dim":\(Vectors.dimension),"text_only":true}}\\n'
+            while IFS= read -r line; do
+              case "$line" in
+                *'"op":"quit"'*) exit 0 ;;
+                *'"op":"info"'*)
+                  printf '{"id":1,"ok":true,"info":{"model":"t","revision":"1234567","runtime":"s","dtype":"f","dim":\(Vectors.dimension),"text_only":true}}\\n'
+                  ;;
+                *'"zero"'*)
+                  printf '{"id":2,"ok":true,"dim":\(Vectors.dimension),"vectors":"\(zeroB64)","errors":[null]}\\n'
+                  ;;
+                *'"overflow"'*)
+                  printf '{"id":3,"ok":true,"dim":\(Vectors.dimension),"vectors":"\(overflowB64)","errors":[null]}\\n'
+                  ;;
+                *'"bad-errors"'*)
+                  printf '{"id":4,"ok":true,"dim":\(Vectors.dimension),"vectors":"\(unitB64)","errors":[null,null]}\\n'
+                  ;;
+              esac
+            done
+            """)
+        var config = WorkerConfig(executable: script, arguments: [])
+        config.readTimeout = 5
+        let worker = try EmbeddingWorker(config, textOnly: true)
+        defer { worker.close() }
+
+        let pinged = try worker.ping()
+        #expect(pinged.model == "t")
+        #expect(throws: WorkerError.self) { _ = try worker.embedTexts(["zero"]) }
+        #expect(throws: WorkerError.self) { _ = try worker.embedTexts(["overflow"]) }
+        #expect(throws: WorkerError.self) { _ = try worker.embedTexts(["bad-errors"]) }
     }
     #endif
 }

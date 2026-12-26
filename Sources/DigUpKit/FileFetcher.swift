@@ -1,3 +1,6 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -27,12 +30,22 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
     private var cancelled = false
     private var finished = false
     private var task: URLSessionDataTask?
+    private var finalDigest: String?
     // The session's delegate queue only (after `start`), except `session` read under `stateLock` on Darwin.
     private var session: URLSession?
     private var handle: FileHandle?
     private var written: Int64 = 0
+    private var responseStatus: Int = 0
+    private var responseStartOffset: Int64 = 0
+    private var responseExpectedLength: Int64 = -1
+    private var hasher: SHA256?
     private var problem: (message: String, retry: Bool)?
-    private var reported = Date.distantPast
+    private var reportedUptime: TimeInterval = -Double.infinity
+
+    /// Lowercase hex SHA-256 computed incrementally during a fresh (`offset == 0`) download, when available.
+    public var computedSHA256: String? {
+        stateLock.withLock { finalDigest }
+    }
 
     public init(file: ModelFiles.File, folder: URL, progress: @escaping @Sendable (Int64) -> Void,
          waiting: @escaping @Sendable () -> Void, done: @escaping @Sendable (Outcome) -> Void) {
@@ -49,17 +62,77 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
+    /// Parses an RFC 9110 `Content-Range: bytes <start>-<end>/<total>` header case-insensitively.
+    static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64)? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let parts = raw.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
+        let spec = parts[1].trimmingCharacters(in: .whitespaces)
+        let slashParts = spec.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+        let dashParts = slashParts[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard dashParts.count == 2,
+              let start = Int64(dashParts[0]),
+              let end = Int64(dashParts[1]),
+              let total = Int64(slashParts[1]),
+              start >= 0, end >= start, total > 0, end < total else {
+            return nil
+        }
+        return (start, end, total)
+    }
+
+    private static func isHTMLContentType(_ contentType: String?) -> Bool {
+        guard let raw = contentType else { return false }
+        let mediaType = raw.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return mediaType == "text/html" || mediaType == "application/xhtml+xml"
+    }
+
+    /// Formats a `URLSession` / `URLError` with its underlying libcurl/OS/TLS diagnostic when present.
+    static func describeError(_ error: Error) -> String {
+        let nsError = error as NSError
+        var parts = [nsError.localizedDescription]
+        if let reason = nsError.userInfo[NSLocalizedFailureReasonErrorKey] as? String,
+           !reason.isEmpty, !parts[0].contains(reason) {
+            parts.append(reason)
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            let detail = "\(underlying.domain) \(underlying.code): \(underlying.localizedDescription)"
+            if !parts[0].contains(underlying.localizedDescription) {
+                parts.append(detail)
+            } else {
+                parts.append("\(underlying.domain) \(underlying.code)")
+            }
+        } else if nsError.domain == NSURLErrorDomain {
+            parts.append("\(nsError.domain) \(nsError.code)")
+        }
+        return parts.joined(separator: " — ")
+    }
+
     /// Pure HTTP response validation used by `didReceive response` (and unit-tested directly).
     static func validateResponse(status: Int, expectedContentLength: Int64, contentRange: String?,
-                                 written: Int64, fileBytes: Int64, host: String) -> ResponseDecision {
+                                 written: Int64, fileBytes: Int64, host: String,
+                                 contentType: String? = nil) -> ResponseDecision {
+        if (status == 200 || status == 206), isHTMLContentType(contentType) {
+            return .reject(
+                message: "Unexpected HTML page from \(host) (captive portal or proxy error)",
+                retry: true,
+                deletePartial: false
+            )
+        }
         switch status {
         case 206:
-            let range = contentRange?.trimmingCharacters(in: .whitespaces) ?? ""
-            let expectedRange = "bytes \(written)-\(fileBytes - 1)/\(fileBytes)"
-            let remaining = fileBytes - written
-            let validLength = expectedContentLength < 0 || expectedContentLength == remaining
-            guard range == expectedRange, validLength else {
+            guard let parsed = parseContentRange(contentRange),
+                  parsed.start == written,
+                  parsed.total == fileBytes,
+                  parsed.end >= parsed.start,
+                  parsed.end < fileBytes else {
                 // Not where we asked: start the file over next time.
+                return .reject(message: "The download couldn't resume", retry: true, deletePartial: true)
+            }
+            let chunkBytes = parsed.end - parsed.start + 1
+            let validLength = expectedContentLength < 0 || expectedContentLength == chunkBytes
+            guard validLength else {
                 return .reject(message: "The download couldn't resume", retry: true, deletePartial: true)
             }
             return .accept(offset: written)
@@ -83,12 +156,14 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
 
     public func start() {
         if stateLock.withLock({ cancelled || finished }) { return }
-        written = Self.size(of: partial)
+        var exists = FileManager.default.fileExists(atPath: partial.path)
+        written = exists ? Self.size(of: partial) : 0
         if written > file.bytes {
             try? FileManager.default.removeItem(at: partial)
             written = 0
+            exists = false
         }
-        if written == file.bytes {
+        if exists && written == file.bytes {
             let shouldFinish = stateLock.withLock { () -> Bool in
                 guard !cancelled, !finished else { return false }
                 finished = true
@@ -98,6 +173,7 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
             return
         }
         var request = URLRequest(url: file.url)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if written > 0 { request.setValue("bytes=\(written)-", forHTTPHeaderField: "Range") }
         #if canImport(FoundationNetworking)
         let session = SharedSessionRouter.shared.session
@@ -105,10 +181,10 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         let shouldStart = stateLock.withLock { () -> Bool in
             guard !cancelled, !finished else { return false }
             self.task = dataTask
+            SharedSessionRouter.shared.register(self, for: dataTask)
             return true
         }
         guard shouldStart else { return }
-        SharedSessionRouter.shared.register(self, for: dataTask)
         dataTask.resume()
         #else
         let configuration = URLSessionConfiguration.ephemeral
@@ -139,19 +215,25 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
             cancelled = true
             return (task, session)
         }
-        currentTask?.cancel()
+        if let currentTask {
+            currentTask.cancel()
+            #if canImport(FoundationNetworking)
+            SharedSessionRouter.shared.unregister(task: currentTask)
+            #endif
+        }
         #if !canImport(FoundationNetworking)
         currentSession?.invalidateAndCancel()
         #endif
     }
 
-    // Hugging Face redirects to its CDN; the range has to come along.
+    // Hugging Face redirects to its CDN; the range and identity encoding have to come along.
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         if stateLock.withLock({ cancelled }) {
             return completionHandler(nil)
         }
         var request = request
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let range = task.originalRequest?.value(forHTTPHeaderField: "Range") {
             request.setValue(range, forHTTPHeaderField: "Range")
         }
@@ -171,6 +253,7 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         let contentRange = http?.value(forHTTPHeaderField: "Content-Range")
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type")
         let host = file.url.host ?? "server"
         switch Self.validateResponse(
             status: status,
@@ -178,10 +261,14 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
             contentRange: contentRange,
             written: written,
             fileBytes: file.bytes,
-            host: host
+            host: host,
+            contentType: contentType
         ) {
         case .accept(let offset):
             written = offset
+            responseStatus = status
+            responseStartOffset = offset
+            responseExpectedLength = response.expectedContentLength
         case .reject(let message, let retry, let deletePartial):
             if deletePartial {
                 try? FileManager.default.removeItem(at: partial)
@@ -202,6 +289,7 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
             try handle.truncate(atOffset: UInt64(written))
             try handle.seekToEnd()
             self.handle = handle
+            hasher = (written == 0) ? SHA256() : nil
             completionHandler(.allow)
         } catch {
             try? opened?.close()
@@ -223,6 +311,7 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         if Int64(data.count) > file.bytes - written {
             try? handle.close()
             self.handle = nil
+            hasher = nil
             try? FileManager.default.removeItem(at: partial)
             written = 0
             problem = ("The download sent more bytes than expected", true)
@@ -232,16 +321,18 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         do {
             try handle.write(contentsOf: data)
             written += Int64(data.count)
+            hasher?.update(data: data)
         } catch {
             try? handle.close()
             self.handle = nil
+            hasher = nil
             problem = ("Can't save the model: \(error.localizedDescription)", false)
             dataTask.cancel()
             return
         }
-        let now = Date()
-        if now.timeIntervalSince(reported) >= 0.2 {
-            reported = now
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - reportedUptime >= 0.2 {
+            reportedUptime = now
             progress(written)
         }
     }
@@ -252,9 +343,15 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         #if !canImport(FoundationNetworking)
         session.finishTasksAndInvalidate()
         #endif
+        var digestHex: String?
+        if problem == nil && error == nil && written == file.bytes, let activeHasher = hasher {
+            digestHex = activeHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+        hasher = nil
         let shouldSuppress: Bool = stateLock.withLock {
             self.task = nil
             self.session = nil
+            self.finalDigest = digestHex
             if finished { return true }
             finished = true
             return cancelled
@@ -264,10 +361,16 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         if let problem {
             done(.failed(problem.message, retry: problem.retry))
         } else if let error {
-            done(.failed(error.localizedDescription, retry: true))
+            done(.failed(Self.describeError(error), retry: true))
         } else if written == file.bytes {
             done(.downloaded(partial))
         } else {
+            // A clean EOF on an HTTP 200 with fewer bytes than expected (e.g. chunked captive portal or truncated 200)
+            // would poison a subsequent `Range:` resume if left on disk. Keep partial only for valid chunked 206.
+            if responseStatus == 200 && responseStartOffset == 0 {
+                try? FileManager.default.removeItem(at: partial)
+                written = 0
+            }
             done(.failed("The download stopped early", retry: true))
         }
     }
@@ -299,6 +402,10 @@ private final class SharedSessionRouter: NSObject, URLSessionDataDelegate, @unch
 
     func register(_ fetcher: FileFetcher, for task: URLSessionDataTask) {
         lock.withLock { handlers[task.taskIdentifier] = fetcher }
+    }
+
+    func unregister(task: URLSessionTask) {
+        _ = lock.withLock { handlers.removeValue(forKey: task.taskIdentifier) }
     }
 
     private func handler(for task: URLSessionTask) -> FileFetcher? {

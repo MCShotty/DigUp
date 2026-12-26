@@ -64,9 +64,9 @@ nonisolated struct AppSettings: Sendable {
         return AppSettings(
             roots: folders(defaults, "roots"),
             excludedFolders: folders(defaults, "excludedFolders"),
-            excludedTypes: (defaults.stringArray(forKey: "excludedTypes")
+            excludedTypes: Set((defaults.stringArray(forKey: "excludedTypes")
                 ?? defaults.string(forKey: "excludedTypes").map { [$0] } ?? [])
-                .flatMap { IndexOptions.extensions($0) }.sorted(),
+                .flatMap { IndexOptions.extensions($0) }).sorted(),
             indexDirectory: defaults.string(forKey: "indexDir").map(folderURL) ?? defaultIndexDirectory,
             modelsDirectory: defaults.string(forKey: "modelsDir").map(folderURL) ?? ModelFiles.installed,
             hotkey: defaults.string(forKey: "hotkey") ?? defaultHotkey,

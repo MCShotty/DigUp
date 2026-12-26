@@ -3,20 +3,22 @@
 <head>
   <meta charset="utf-8">
   <title>DigUp</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="window.css">
 </head>
 <body>
   <header class="top">
     <div class="bar">
-      <label class="field" id="field">
+      <div class="field" id="field">
         <span class="glass" id="glass" aria-hidden="true"></span>
         <input id="query" type="text" autocomplete="off" autocorrect="off" spellcheck="false"
-               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="content"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="results-list"
                aria-label="Search">
         <button type="button" class="clear" id="clear" title="Clear" aria-label="Clear" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M7 7 L13 13 M13 7 L7 13"/></svg>
         </button>
-      </label>
+        <button type="button" class="field-help" id="syntax-help" title="Search operators &amp; shortcuts" aria-label="Search operators and shortcuts" aria-haspopup="dialog" aria-expanded="false">?</button>
+      </div>
       <button type="button" class="tool" id="toggle-preview" aria-label="Hide Preview" aria-pressed="true">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M14.5 5 V19"/></svg>
       </button>
@@ -27,18 +29,44 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></svg>
       </button>
     </div>
-    <nav class="kinds" id="kinds" aria-label="Kinds of files"></nav>
+    <div class="subbar">
+      <nav class="kinds" id="kinds" aria-label="Kinds of files"></nav>
+      <div class="filters-bar" id="filters-bar" aria-label="Search filters">
+        <select id="filter-date" class="filter-select" aria-label="Modified date" title="Filter by modified date">
+          <option value="">Any time</option>
+          <option value="today">Today</option>
+          <option value="7d">Past 7 days</option>
+          <option value="30d">Past 30 days</option>
+          <option value="1y">Past year</option>
+        </select>
+        <select id="filter-folder" class="filter-select" aria-label="Folder" title="Filter by folder">
+          <option value="">All folders</option>
+        </select>
+        <select id="filter-sort" class="filter-select" aria-label="Sort order" title="Sort results">
+          <option value="relevance">Best match</option>
+          <option value="newest">Newest</option>
+          <option value="oldest">Oldest</option>
+          <option value="largest">Largest</option>
+          <option value="name">Name</option>
+        </select>
+        <button type="button" class="filter-clear" id="clear-filters" hidden>Clear filters</button>
+      </div>
+    </div>
+    <div class="similar-banner" id="similar-banner" hidden></div>
+    <div class="loading-bar" id="loading-bar" hidden aria-hidden="true"></div>
   </header>
 
   <div class="split">
     <main class="content" id="content"></main>
-    <aside class="side" id="side" aria-label="Preview" aria-live="polite"></aside>
+    <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize preview pane" tabindex="0" hidden></div>
+    <aside class="side" id="side" aria-label="Preview"></aside>
   </div>
 
   <footer class="status">
     <span class="ring" id="ring" hidden></span>
     <button type="button" class="status-line" id="status-line" title="Folders and indexing"></button>
     <span class="spacer"></span>
+    <span class="caveat-pill" id="caveat" hidden></span>
     <span class="count" id="count" role="status" aria-live="polite"></span>
     <button type="button" class="update" id="update" title="See what's new and update" hidden></button>
   </footer>

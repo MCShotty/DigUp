@@ -63,7 +63,10 @@ nonisolated struct CodeEditor: Identifiable, Hashable, Sendable {
 
     /// The editor chosen in Settings (`id`), or the first installed one, preferring one that's running.
     @MainActor static func chosen(_ id: String?) -> CodeEditor {
-        let installed = Self.installed
+        chosen(id, from: Self.installed)
+    }
+
+    @MainActor static func chosen(_ id: String?, from installed: [CodeEditor]) -> CodeEditor {
         if let id {
             if id.isEmpty { return defaultApp }
             if let editor = installed.first(where: { $0.id == id }) { return editor }
@@ -84,8 +87,10 @@ nonisolated struct CodeEditor: Identifiable, Hashable, Sendable {
         var command: (URL, [String])?
         switch method {
         case .fileURL(let scheme):
-            // The path as a URL path: spaces and other characters escaped, slashes kept.
-            link = URL(string: "\(scheme)://file\(url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.path):\(line):1")
+            // The path as a URL path: spaces, colons and other characters escaped, slashes kept.
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: ":")
+            link = URL(string: "\(scheme)://file\(url.path.addingPercentEncoding(withAllowedCharacters: allowed) ?? url.path):\(line):1")
             how = link?.absoluteString ?? "?"
         case .openURL(let scheme):
             var components = URLComponents(string: "\(scheme)://open")

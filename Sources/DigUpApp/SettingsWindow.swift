@@ -106,6 +106,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         addSheet.end()
         codeSheet.end()
+        state.cancelRefresh()
         window?.contentViewController = nil
         window = nil
         tabs = nil
@@ -138,6 +139,7 @@ final class SettingsState {
 
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var refreshPending = false
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     var model: AppModel { app.model }
 
@@ -156,11 +158,18 @@ final class SettingsState {
         guard !refreshPending else { return }
         refreshPending = true
         let wait = max(0, 2 - Date().timeIntervalSince(lastRefresh))
-        Task {
+        refreshTask = Task {
             try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled else { return }
             refreshPending = false
             await refresh()
         }
+    }
+
+    func cancelRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshPending = false
     }
 
     /// Ready to be drawn (debug snapshots wait for this).
@@ -246,6 +255,7 @@ private struct GeneralSettings: View {
                 }
                 LabeledContent {
                     Button("Check Now") { state.app.updates.checkNow() }
+                        .disabled(!state.app.updates.canCheck)
                 } label: {
                     Text(state.model.updateAvailable.map { "DigUp \($0) is available" }
                          ?? "DigUp \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
@@ -273,7 +283,9 @@ private struct FolderSettings: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(summaries) { summary in
-                        FolderStatusRow(summary: summary) { removing = summary }
+                        FolderStatusRow(summary: summary,
+                                        remove: { removing = summary },
+                                        loadFailed: { await state.app.engine.failedFiles(under: summary.path, code: false) })
                     }
                 } else {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity)
@@ -330,7 +342,7 @@ private struct FolderSettings: View {
             } header: {
                 Text("Skip these file types")
             } footer: {
-                Text("DigUp only reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video here; "
+                Text("DigUp only reads pictures, PDFs, documents (txt, md, typ, rtf, doc, docx, odt, xlsx, pptx, ods, odp, epub, html), audio and video here; "
                      + "code is read only in the code folders (the Code tab). Keys, certificates and password files are "
                      + "never read, nor are hidden folders like ~/.ssh.")
                     .font(.system(size: 11))
@@ -464,7 +476,10 @@ private struct IndexProgress: View {
 private struct FolderStatusRow: View {
     let summary: Engine.RootSummary
     let remove: () -> Void
+    var loadFailed: (() async -> [Engine.FailedFile])? = nil
     @State private var showingReasons = false
+    @State private var failedFiles: [Engine.FailedFile] = []
+    @State private var loadedFailed = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -503,7 +518,7 @@ private struct FolderStatusRow: View {
                      : "\(summary.indexed.formatted()) of \(summary.files.formatted()) indexed")
                     .font(.system(size: 12, weight: .medium).monospacedDigit())
                 if !states.isEmpty {
-                    if reasons.isEmpty {
+                    if reasons.isEmpty && summary.failed == 0 {
                         Text(states).font(.system(size: 11)).foregroundStyle(.secondary)
                     } else {
                         Button { showingReasons.toggle() } label: {
@@ -517,12 +532,68 @@ private struct FolderStatusRow: View {
                         .buttonStyle(.plain)
                         .help("Why some files aren't searchable")
                         .popover(isPresented: $showingReasons, arrowEdge: .bottom) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(reasons, id: \.self) { Text($0) }
+                            VStack(alignment: .leading, spacing: 6) {
+                                if !reasons.isEmpty {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(reasons, id: \.self) { Text($0) }
+                                    }
+                                }
+                                if summary.failed > 0 {
+                                    if !reasons.isEmpty { Divider().padding(.vertical, 2) }
+                                    Text("Couldn't be read")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    if !loadedFailed {
+                                        ProgressView().controlSize(.small)
+                                    } else if failedFiles.isEmpty {
+                                        Text("\(summary.failed.formatted()) \(summary.failed == 1 ? "file" : "files") couldn't be read.")
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        ScrollView {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                ForEach(failedFiles) { item in
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Button {
+                                                            NSWorkspace.shared.activateFileViewerSelecting([
+                                                                URL(fileURLWithPath: item.path),
+                                                            ])
+                                                        } label: {
+                                                            Text((item.path as NSString).lastPathComponent)
+                                                                .font(.system(size: 11.5, weight: .medium))
+                                                                .lineLimit(1)
+                                                                .truncationMode(.middle)
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                        .help("Show \(tildePath(item.path)) in Finder")
+                                                        if let detail = item.detail, !detail.isEmpty {
+                                                            Text(detail)
+                                                                .font(.system(size: 11))
+                                                                .foregroundStyle(.secondary)
+                                                                .lineLimit(2)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .frame(maxHeight: 220)
+                                    }
+                                }
                             }
                             .font(.system(size: 12))
                             .padding(12)
                             .frame(maxWidth: 360, alignment: .leading)
+                            .task {
+                                guard summary.failed > 0, let loadFailed else {
+                                    loadedFailed = true
+                                    return
+                                }
+                                loadedFailed = false
+                                let items = await loadFailed()
+                                guard !Task.isCancelled else { return }
+                                failedFiles = items
+                                loadedFailed = true
+                            }
                         }
                     }
                 }
@@ -559,6 +630,8 @@ private struct FolderStatusRow: View {
             "dataset": "in folders that look like datasets",
             "code or data file": "code or data files",
             "excluded type": "of the file types you skip",
+            "key or password file": "keys or password files",
+            "copy-protected": "copy-protected files",
         ]
         let leftOut = summary.leftOut.sorted { $0.value > $1.value }.map { reason, count in
             reason.hasPrefix("folders ") ? "\(count.formatted()) folders weren't opened (\(reason.dropFirst(8)))"
@@ -647,6 +720,8 @@ private struct CodeSettings: View {
     @Bindable var state: SettingsState
     @State private var turningOff = false
     @State private var removing: Engine.RootSummary?
+    @State private var installedEditors: [CodeEditor] = []
+    @State private var chosenEditorID = CodeEditor.defaultApp.id
 
     var body: some View {
         Form {
@@ -681,7 +756,9 @@ private struct CodeSettings: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(state.codeSummaries) { summary in
-                    FolderStatusRow(summary: summary) { removing = summary }
+                    FolderStatusRow(summary: summary,
+                                    remove: { removing = summary },
+                                    loadFailed: { await state.app.engine.failedFiles(under: summary.path, code: true) })
                 }
             } header: {
                 Text("Code folders")
@@ -735,9 +812,12 @@ private struct CodeSettings: View {
                 }
             }
             Section {
-                Picker("Open code in", selection: Binding(get: { CodeEditor.chosen(state.model.settings.codeEditor).id },
-                                                          set: { state.app.setCodeEditor($0) })) {
-                    ForEach(CodeEditor.installed) { editor in Text(editor.name).tag(editor.id) }
+                Picker("Open code in", selection: Binding(get: { chosenEditorID },
+                                                          set: {
+                                                              chosenEditorID = $0
+                                                              state.app.setCodeEditor($0)
+                                                          })) {
+                    ForEach(installedEditors) { editor in Text(editor.name).tag(editor.id) }
                     Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
                 }
             } footer: {
@@ -762,6 +842,14 @@ private struct CodeSettings: View {
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
+        .onAppear {
+            let editors = CodeEditor.installed
+            installedEditors = editors
+            chosenEditorID = CodeEditor.chosen(state.model.settings.codeEditor, from: editors).id
+        }
+        .onChange(of: state.model.settings.codeEditor) { _, newValue in
+            chosenEditorID = CodeEditor.chosen(newValue, from: installedEditors).id
+        }
         .onChange(of: state.model.status) { state.statusChanged() }
         .confirmationDialog("Turn off code search?", isPresented: $turningOff) {
             Button("Turn Off", role: .destructive) {

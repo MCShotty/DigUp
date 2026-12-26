@@ -24,6 +24,31 @@ import Testing
         #expect(result.pages[0].text.contains("Find this sentence"))
     }
 
+    @Test func blankAndPaddedPdfTitlesAreTrimmed() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DigUp-PDFTitle-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let renderedDir = folder.appendingPathComponent("rendered")
+        try FileManager.default.createDirectory(at: renderedDir, withIntermediateDirectories: true)
+
+        let blankPDF = folder.appendingPathComponent("blank-title.pdf")
+        try TextPDF.write(["Body text on page one."], to: blankPDF, info: "/Title (   )")
+        let blankResult = try PDFExtractor.pages(of: blankPDF, range: { 0..<$0 }, minText: 1, renderPixels: 400,
+                                                 to: renderedDir)
+        #expect(blankResult.title == nil)
+
+        let paddedPDF = folder.appendingPathComponent("padded-title.pdf")
+        try TextPDF.write(["Body text on page one."], to: paddedPDF, info: "/Title (  Trimmed Title  )")
+        let paddedResult = try PDFExtractor.pages(of: paddedPDF, range: { 0..<$0 }, minText: 1, renderPixels: 400,
+                                                  to: renderedDir)
+        #expect(paddedResult.title == "Trimmed Title")
+
+        #expect(throws: ExtractError.self) {
+            try PDFExtractor.renderPage(2, of: paddedPDF, pixels: 400, to: folder.appendingPathComponent("out2.jpg"))
+        }
+    }
+
     #if !canImport(PDFKit)
     @Test func renderDimensionsAndZeroPagePDFDoNotCrash() throws {
         // Non-finite, non-positive, zero-pixel, and oversized (> 250 MP) dimensions must return nil instead of trapping.
@@ -53,11 +78,14 @@ import Testing
         #expect(emptyResult.pages.isEmpty)
         #expect(Estimator.pages(of: emptyPDF.path) == 0)
 
-        // Out-of-range page indices (0, Int.max) must throw ExtractError instead of trapping Int32(number - 1).
+        // Out-of-range page indices (0, 2, Int.max) must throw ExtractError instead of trapping Int32(number - 1).
         let onePagePDF = folder.appendingPathComponent("one.pdf")
         try TextPDF.write(["Sample page"], to: onePagePDF)
         #expect(throws: ExtractError.self) {
             try PDFExtractor.renderPage(0, of: onePagePDF, pixels: 400, to: folder.appendingPathComponent("out0.jpg"))
+        }
+        #expect(throws: ExtractError.self) {
+            try PDFExtractor.renderPage(2, of: onePagePDF, pixels: 400, to: folder.appendingPathComponent("out2.jpg"))
         }
         #expect(throws: ExtractError.self) {
             try PDFExtractor.renderPage(Int.max, of: onePagePDF, pixels: 400,

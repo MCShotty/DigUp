@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: website-${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
-  cancel-in-progress: true
+  group: website-${{ github.event_name == 'pull_request' && github.ref || (github.event_name == 'release' && 'release' || 'pages') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # A release event runs on the release's tag, and Pages publishes only from main: ask for a run on main instead.

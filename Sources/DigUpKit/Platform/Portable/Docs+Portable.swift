@@ -9,9 +9,29 @@ extension DocExtractor {
         switch ext {
         case "docx":
             let zip = try ZipArchive(url)
-            return docxText(try zip.required("word/document.xml"))
+            let main = try OfficeText.mainPart(zip, default: "word/document.xml")
+            var text = docxText(try zip.required(main))
+            // Also read footnotes, endnotes, comments, headers and footers linked from the main document part.
+            if text.utf8.count < OfficeText.maxCharacters, let links = try? OfficeText.relationships(of: main, in: zip) {
+                let extraSuffixes = ["/footnotes", "/endnotes", "/comments", "/header", "/footer"]
+                let extras = links.values
+                    .filter { link in extraSuffixes.contains(where: link.type.hasSuffix) }
+                    .map(\.target)
+                    .sorted()
+                var seen = Set<String>([main])
+                for part in extras where seen.insert(part).inserted && text.utf8.count < OfficeText.maxCharacters {
+                    if let xml = try? zip.data(part) {
+                        let extra = docxText(xml)
+                        if !extra.isEmpty {
+                            text += text.isEmpty ? extra : "\n\n" + extra
+                        }
+                    }
+                }
+            }
+            return text
         case "odt":
             let zip = try ZipArchive(url)
+            if try OfficeText.isEncryptedOpenDocument(zip) { throw ExtractError.locked }
             return odtText(try zip.required("content.xml"))
         case "rtf":
             return RTF.text(try readText(url))
@@ -48,33 +68,33 @@ extension DocExtractor {
         while out.utf8.count + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
             switch event {
             case .open(let name, _, let empty):
-                switch OfficeText.local(name) {
-                case "p":
+                if scan.localEquals(name, "p") {
                     if !empty { stack.append("") }
-                case "t":
+                } else if scan.localEquals(name, "t") {
                     if !empty { inText += 1 }
-                case "br", "cr":
+                } else if scan.localEquals(name, "br") || scan.localEquals(name, "cr") {
                     if skipped == 0 { appendText("\n") }
-                case "tab":
+                } else if scan.localEquals(name, "tab") {
                     if skipped == 0 { appendText(" ") }
-                case "noBreakHyphen":
+                } else if scan.localEquals(name, "noBreakHyphen") {
                     if skipped == 0 { appendText("-") }
-                case "instrText", "delText", "del", "moveFrom", "Fallback":
+                } else if scan.localEquals(name, "instrText") || scan.localEquals(name, "delText")
+                            || scan.localEquals(name, "del") || scan.localEquals(name, "moveFrom")
+                            || scan.localEquals(name, "Fallback") {
                     if !empty { skipped += 1 }
-                default: break
                 }
             case .close(let name):
-                switch OfficeText.local(name) {
-                case "p":
+                if scan.localEquals(name, "p") {
                     if let finished = stack.popLast() {
                         bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
                         emitParagraph(finished)
                     }
-                case "t":
+                } else if scan.localEquals(name, "t") {
                     inText = max(0, inText - 1)
-                case "instrText", "delText", "del", "moveFrom", "Fallback":
+                } else if scan.localEquals(name, "instrText") || scan.localEquals(name, "delText")
+                            || scan.localEquals(name, "del") || scan.localEquals(name, "moveFrom")
+                            || scan.localEquals(name, "Fallback") {
                     skipped = max(0, skipped - 1)
-                default: break
                 }
             case .text(let range, let raw):
                 if inText > 0, skipped == 0 {
@@ -109,27 +129,27 @@ extension DocExtractor {
         while out.utf8.count + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
             switch event {
             case .open(let name, _, let empty):
-                switch OfficeText.local(name) {
-                case "p", "h":
+                if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
                     if !empty { stack.append("") }
-                case "s", "tab":
+                } else if scan.localEquals(name, "s") || scan.localEquals(name, "tab") {
                     if !stack.isEmpty, skipped == 0 { appendText(" ") }
-                case "line-break":
+                } else if scan.localEquals(name, "line-break") {
                     if !stack.isEmpty, skipped == 0 { appendText("\n") }
-                case "tracked-changes", "deletion", "creator", "date", "binary-data":
+                } else if scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "binary-data") {
                     if !empty { skipped += 1 }
-                default: break
                 }
             case .close(let name):
-                switch OfficeText.local(name) {
-                case "p", "h":
+                if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
                     if let finished = stack.popLast() {
                         bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
                         emitParagraph(finished)
                     }
-                case "tracked-changes", "deletion", "creator", "date", "binary-data":
+                } else if scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "binary-data") {
                     skipped = max(0, skipped - 1)
-                default: break
                 }
             case .text(let range, let raw):
                 if !stack.isEmpty, skipped == 0 {
@@ -205,6 +225,7 @@ final class ZipArchive {
         guard mz_zip_reader_file_stat(zip, mz_uint(index), &stat) != 0 else {
             throw ExtractError.unreadable("can't read \(name)")
         }
+        if stat.m_is_encrypted != 0 { throw ExtractError.locked }
         guard stat.m_uncomp_size <= UInt64(Self.maxEntrySize) else {
             throw ExtractError.unreadable("\(name) is \(stat.m_uncomp_size >> 20) MB, more than is read")
         }
@@ -224,18 +245,21 @@ final class ZipArchive {
     }
 }
 
-/// A zip always ends with its end-of-central-directory record, "PK\x05\x06", the anchor miniz needs to read the central
-/// directory. Without it the file is cut short and miniz can crash; a scan of the tail catches that.
+/// A zip always ends with its end-of-central-directory record, "PK\x05\x06", whose 2-byte comment length matches the
+/// remaining bytes in the file. Without a valid EOCD the file is cut short and miniz can crash.
 private func zipHasEndOfCentralDirectory(_ tail: [UInt8]) -> Bool {
     guard tail.count >= 22 else { return false }
     for i in stride(from: tail.count - 22, through: 0, by: -1) {
-        if tail[i] == 0x50, tail[i + 1] == 0x4B, tail[i + 2] == 0x05, tail[i + 3] == 0x06 { return true }
+        if tail[i] == 0x50, tail[i + 1] == 0x4B, tail[i + 2] == 0x05, tail[i + 3] == 0x06 {
+            let commentLen = Int(tail[i + 20]) | (Int(tail[i + 21]) << 8)
+            if i + 22 + commentLen == tail.count { return true }
+        }
     }
     return false
 }
 
 /// Rich Text Format, read for its words: control words dropped (paragraphs and lines kept as line breaks), escapes
-/// decoded, destination groups (fonts, colors, styles, info, pictures) skipped. Enough for search.
+/// decoded, `\binN` binary runs skipped cleanly, destination groups skipped, output capped at `OfficeText.maxCharacters`.
 enum RTF {
     private static let skippedGroups: Set<String> = [
         "fonttbl", "colortbl", "stylesheet", "info", "pict", "header", "footer", "headerl", "headerr", "footerl",
@@ -251,159 +275,266 @@ enum RTF {
     ]
 
     static func text(_ rtf: String) -> String {
-        let chars = Array(rtf.unicodeScalars)
-        var out = String.UnicodeScalarView()
+        var copy = rtf
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { bytes in
+            parse(bytes)
+        } ?? ""
+    }
+
+    private static func parse(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
+        let count = bytes.count
+        var out = ""
+        out.reserveCapacity(min(count, 1 << 20))
         var i = 0
         var skipDepth = 0              // inside a skipped group: its nesting depth
         var unicodeSkip = 1            // \ucN: characters after \uN to skip
         var unicodeSkipStack: [Int] = []
         var pendingSkip = 0
         var pendingSurrogate: UInt16?  // UTF-16 high surrogate awaiting its low surrogate
-        func isLetter(_ c: Unicode.Scalar) -> Bool { ("a"..."z").contains(c) || ("A"..."Z").contains(c) }
-        func isDigit(_ c: Unicode.Scalar) -> Bool { ("0"..."9").contains(c) }
-        while i < chars.count {
-            let c = chars[i]
+
+        func isLetter(_ b: UInt8) -> Bool { (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) }
+        func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
+        func hexValue(_ b: UInt8) -> UInt8? {
+            if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+            if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+            if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+            return nil
+        }
+        /// Parses an optional signed integer parameter after a control word, advancing `j` past digits and optional space.
+        func parseNumber(from start: Int, into j: inout Int) -> (value: Int?, positiveOverflow: Bool) {
+            var pos = start
+            var negative = false
+            if pos < count, bytes[pos] == 0x2D { negative = true; pos += 1 }
+            let digitStart = pos
+            var value: Int64 = 0
+            var overflowed = false
+            while pos < count, isDigit(bytes[pos]) {
+                let d = Int64(bytes[pos] - 0x30)
+                if !overflowed {
+                    if value > (Int64.max - d) / 10 { overflowed = true } else { value = value * 10 + d }
+                }
+                pos += 1
+            }
+            let hasDigits = pos > digitStart
+            if pos < count, bytes[pos] == 0x20 { pos += 1 }   // space delimiting a control word is consumed
+            j = pos
+            if hasDigits, overflowed { return (nil, !negative) }
+            guard hasDigits else { return (nil, false) }
+            let signed = negative ? -value : value
+            return (Int(exactly: signed), false)
+        }
+        func wordEquals(_ start: Int, _ end: Int, _ target: StaticString) -> Bool {
+            let n = target.utf8CodeUnitCount
+            guard end - start == n else { return false }
+            return target.withUTF8Buffer { buf in
+                for k in 0..<n where bytes[start + k] != buf[k] { return false }
+                return true
+            }
+        }
+        /// Skips a `\binN` control word starting after `\` at `pos`; returns the new index if matched, else nil.
+        func skipBinControlWord(afterBackslash pos: Int) -> Int? {
+            guard pos + 3 <= count, bytes[pos] == 0x62, bytes[pos + 1] == 0x69, bytes[pos + 2] == 0x6E else {
+                return nil   // "bin"
+            }
+            let afterWord = pos + 3
+            if afterWord < count, isLetter(bytes[afterWord]) { return nil }   // e.g. \binary
+            var j = afterWord
+            let (parsed, positiveOverflow) = parseNumber(from: afterWord, into: &j)
+            if positiveOverflow { return count }
+            let skipCount = max(0, parsed ?? 0)
+            return min(count, j + min(skipCount, count - j))
+        }
+
+        while i < count, out.utf8.count < OfficeText.maxCharacters {
+            let b = bytes[i]
             if skipDepth > 0 {
-                if c == "{" { skipDepth += 1 } else if c == "}" { skipDepth -= 1 } else if c == "\\" { i += 1 }
-                i += 1
+                if b == 0x7B {   // '{'
+                    skipDepth += 1
+                    i += 1
+                } else if b == 0x7D {   // '}'
+                    skipDepth -= 1
+                    i += 1
+                } else if b == 0x5C {   // '\\'
+                    if let afterBin = skipBinControlWord(afterBackslash: i + 1) {
+                        i = afterBin
+                    } else {
+                        i = min(count, i + 2)
+                    }
+                } else {
+                    i += 1
+                }
                 continue
             }
-            switch c {
-            case "{":
+            switch b {
+            case 0x7B:   // '{'
                 var j = i + 1
-                while j < chars.count, chars[j] == " " || chars[j] == "\t" || chars[j] == "\r" || chars[j] == "\n" {
+                while j < count, bytes[j] == 0x20 || bytes[j] == 0x09 || bytes[j] == 0x0D || bytes[j] == 0x0A {
                     j += 1
                 }
-                if j < chars.count, chars[j] == "\\" {
+                if j < count, bytes[j] == 0x5C {   // '\\'
                     j += 1
-                    if j < chars.count, chars[j] == "*" {   // {\* …}: a destination readers may ignore
+                    if j < count, bytes[j] == 0x2A {   // {\* …}: a destination readers may ignore
                         skipDepth = 1
                         i = j + 1
                         continue
                     }
-                    var word = ""
-                    while j < chars.count, isLetter(chars[j]), word.count < 32 {
-                        word.unicodeScalars.append(chars[j])
-                        j += 1
-                    }
-                    if skippedGroups.contains(word) {
-                        skipDepth = 1
-                        i = j
-                        continue
+                    let wordStart = j
+                    while j < count, isLetter(bytes[j]), j - wordStart < 32 { j += 1 }
+                    let wordEnd = j
+                    while j < count, isLetter(bytes[j]) { j += 1 }
+                    if wordEnd > wordStart, wordEnd - wordStart < 32 {
+                        let word = String(decoding: bytes[wordStart..<wordEnd], as: UTF8.self)
+                        if skippedGroups.contains(word) {
+                            skipDepth = 1
+                            i = j
+                            continue
+                        }
                     }
                 }
                 unicodeSkipStack.append(unicodeSkip)
                 i += 1
-            case "}":
+            case 0x7D:   // '}'
                 if let saved = unicodeSkipStack.popLast() { unicodeSkip = saved }
                 pendingSkip = 0
                 pendingSurrogate = nil
                 i += 1
-            case "\\":
+            case 0x5C:   // '\\'
                 i += 1
-                guard i < chars.count else { break }
-                let next = chars[i]
-                if next == "'" {   // \'hh: a byte in the document's code page (Windows-1252 here)
-                    if i + 2 < chars.count, let byte = UInt8(String(String.UnicodeScalarView(chars[(i + 1)...(i + 2)])), radix: 16) {
+                guard i < count else { break }
+                let next = bytes[i]
+                if next == 0x27 {   // \'hh: a byte in the document's code page (Windows-1252 here)
+                    if i + 2 < count, let hi = hexValue(bytes[i + 1]), let lo = hexValue(bytes[i + 2]) {
+                        let byte = (hi << 4) | lo
                         if pendingSkip > 0 {
                             pendingSkip -= 1
                         } else {
                             pendingSurrogate = nil
-                            out.append(windows1252(byte))
+                            out.unicodeScalars.append(windows1252(byte))
                         }
                         i += 3
                     } else {
                         i += 1
                     }
                 } else if isLetter(next) {
-                    var word = "", number = ""
+                    let wordStart = i
                     var j = i
-                    while j < chars.count, isLetter(chars[j]) { word.unicodeScalars.append(chars[j]); j += 1 }
-                    if j < chars.count, chars[j] == "-" { number = "-"; j += 1 }
-                    while j < chars.count, isDigit(chars[j]) { number.unicodeScalars.append(chars[j]); j += 1 }
-                    if j < chars.count, chars[j] == " " { j += 1 }   // the space ending a control word is part of it
-                    switch word {
-                    case "par", "line", "sect", "page", "row":
-                        pendingSurrogate = nil
-                        out.append("\n")
-                    case "tab", "cell":
-                        pendingSurrogate = nil
-                        out.append("\t")
-                    case "emdash":
-                        pendingSurrogate = nil
-                        out.append("—")
-                    case "endash":
-                        pendingSurrogate = nil
-                        out.append("–")
-                    case "lquote":
-                        pendingSurrogate = nil
-                        out.append("‘")
-                    case "rquote":
-                        pendingSurrogate = nil
-                        out.append("’")
-                    case "ldblquote":
-                        pendingSurrogate = nil
-                        out.append("“")
-                    case "rdblquote":
-                        pendingSurrogate = nil
-                        out.append("”")
-                    case "bullet":
-                        pendingSurrogate = nil
-                        out.append("•")
-                    case "uc":
-                        unicodeSkip = max(0, Int(number) ?? 1)
-                    case "u":
-                        // \uN is a signed 16-bit UTF-16 code unit (negative values wrap); surrogate pairs combine into
-                        // one scalar. Out-of-range values from broken files are ignored rather than trapping.
-                        if let value = Int(number), (-65536..<65536).contains(value) {
-                            let codeUnit = UInt16(value < 0 ? value + 65536 : value)
-                            if (0xD800...0xDBFF).contains(codeUnit) {
-                                pendingSurrogate = codeUnit
-                            } else if (0xDC00...0xDFFF).contains(codeUnit) {
-                                if let high = pendingSurrogate {
-                                    let combined = 0x10000 + ((UInt32(high - 0xD800) << 10) | UInt32(codeUnit - 0xDC00))
-                                    if let scalar = Unicode.Scalar(combined) { out.append(scalar) }
+                    while j < count, isLetter(bytes[j]) { j += 1 }
+                    let wordEnd = j
+                    let paramStart = j
+                    let (parsedNumber, positiveOverflow) = parseNumber(from: paramStart, into: &j)
+                    let wordLen = wordEnd - wordStart
+                    if wordLen <= 32 {
+                        if wordEquals(wordStart, wordEnd, "bin") {
+                            if positiveOverflow {
+                                j = count
+                            } else {
+                                let skipCount = max(0, parsedNumber ?? 0)
+                                j = min(count, j + min(skipCount, count - j))
+                            }
+                        } else if wordEquals(wordStart, wordEnd, "par") || wordEquals(wordStart, wordEnd, "line")
+                                    || wordEquals(wordStart, wordEnd, "sect") || wordEquals(wordStart, wordEnd, "page")
+                                    || wordEquals(wordStart, wordEnd, "row") {
+                            pendingSurrogate = nil
+                            out.append("\n")
+                        } else if wordEquals(wordStart, wordEnd, "tab") || wordEquals(wordStart, wordEnd, "cell") {
+                            pendingSurrogate = nil
+                            out.append("\t")
+                        } else if wordEquals(wordStart, wordEnd, "emdash") {
+                            pendingSurrogate = nil
+                            out.append("—")
+                        } else if wordEquals(wordStart, wordEnd, "endash") {
+                            pendingSurrogate = nil
+                            out.append("–")
+                        } else if wordEquals(wordStart, wordEnd, "lquote") {
+                            pendingSurrogate = nil
+                            out.append("‘")
+                        } else if wordEquals(wordStart, wordEnd, "rquote") {
+                            pendingSurrogate = nil
+                            out.append("’")
+                        } else if wordEquals(wordStart, wordEnd, "ldblquote") {
+                            pendingSurrogate = nil
+                            out.append("“")
+                        } else if wordEquals(wordStart, wordEnd, "rdblquote") {
+                            pendingSurrogate = nil
+                            out.append("”")
+                        } else if wordEquals(wordStart, wordEnd, "bullet") {
+                            pendingSurrogate = nil
+                            out.append("•")
+                        } else if wordEquals(wordStart, wordEnd, "uc") {
+                            unicodeSkip = max(0, parsedNumber ?? 1)
+                        } else if wordEquals(wordStart, wordEnd, "u") {
+                            // \uN is a signed 16-bit UTF-16 code unit (negative values wrap); surrogate pairs combine
+                            // into one scalar. Out-of-range values from broken files are ignored rather than trapping.
+                            if let value = parsedNumber, (-65536..<65536).contains(value) {
+                                let codeUnit = UInt16(value < 0 ? value + 65536 : value)
+                                if (0xD800...0xDBFF).contains(codeUnit) {
+                                    pendingSurrogate = codeUnit
+                                } else if (0xDC00...0xDFFF).contains(codeUnit) {
+                                    if let high = pendingSurrogate {
+                                        let combined = 0x10000 + ((UInt32(high - 0xD800) << 10) | UInt32(codeUnit - 0xDC00))
+                                        if let scalar = Unicode.Scalar(combined) { out.unicodeScalars.append(scalar) }
+                                    }
+                                    pendingSurrogate = nil
+                                } else {
+                                    pendingSurrogate = nil
+                                    if let scalar = Unicode.Scalar(UInt32(codeUnit)) { out.unicodeScalars.append(scalar) }
                                 }
-                                pendingSurrogate = nil
                             } else {
                                 pendingSurrogate = nil
-                                if let scalar = Unicode.Scalar(UInt32(codeUnit)) { out.append(scalar) }
                             }
-                        } else {
-                            pendingSurrogate = nil
+                            pendingSkip = unicodeSkip
                         }
-                        pendingSkip = unicodeSkip
-                    default: break
                     }
                     i = j
                 } else {
                     switch next {
-                    case "\\", "{", "}":
+                    case 0x5C:   // '\\'
                         pendingSurrogate = nil
-                        out.append(next)
-                    case "~":
+                        out.append("\\")
+                    case 0x7B:   // '{'
+                        pendingSurrogate = nil
+                        out.append("{")
+                    case 0x7D:   // '}'
+                        pendingSurrogate = nil
+                        out.append("}")
+                    case 0x7E:   // '~'
                         pendingSurrogate = nil
                         out.append(" ")
-                    case "\n", "\r":
+                    case 0x5F:   // '_' (non-breaking hyphen)
+                        pendingSurrogate = nil
+                        out.append("-")
+                    case 0x0A, 0x0D:
                         pendingSurrogate = nil
                         out.append("\n")
-                    default: break   // \-, \_, \:, \| and other symbols
+                    default: break   // \-, \:, \| and other symbols
                     }
                     i += 1
                 }
-            case "\r", "\n":
+            case 0x0D, 0x0A:
                 i += 1
             default:
+                // Advance one UTF-8 scalar if pendingSkip > 0, else bulk-copy a run of plain text bytes.
                 if pendingSkip > 0 {
                     pendingSkip -= 1
+                    i += 1
+                    while i < count, (bytes[i] & 0xC0) == 0x80 { i += 1 }
                 } else {
                     pendingSurrogate = nil
-                    out.append(c)
+                    let textStart = i
+                    i += 1
+                    let maxEnd = min(count, textStart + max(1, OfficeText.maxCharacters - out.utf8.count))
+                    while i < maxEnd {
+                        let nb = bytes[i]
+                        if nb == 0x7B || nb == 0x7D || nb == 0x5C || nb == 0x0D || nb == 0x0A { break }
+                        i += 1
+                    }
+                    while i < count, (bytes[i] & 0xC0) == 0x80 { i += 1 }
+                    out += String(decoding: bytes[textStart..<i], as: UTF8.self)
                 }
-                i += 1
             }
         }
-        return String(out)
+        return out
     }
 
     /// Windows-1252's upper half; the rest is Latin-1.

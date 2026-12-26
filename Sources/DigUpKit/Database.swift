@@ -13,40 +13,71 @@ public final class Database {
     }
 
     let handle: OpaquePointer
-    private var statementCache: [String: Statement] = [:]
+    public let isReadOnly: Bool
+    private var statementCache: [String: (statement: Statement, lastUsed: UInt64)] = [:]
+    private var statementCacheClock: UInt64 = 0
     private static let statementCacheLimit = 64
+    private var busyTimeoutMs: Int32 = 5000
 
-    public init(path: String) throws {
+    public init(path: String, readOnly: Bool = false) throws {
+        self.isReadOnly = readOnly
         var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let db else {
+        let flags: Int32 = readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let db else {
             let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "cannot open \(path)"
             sqlite3_close(db)
             throw Failure(message: message)
         }
         handle = db
-        sqlite3_busy_timeout(db, 5000)
-        // Two processes opening a new index at once (a shell starts its search and index helpers together): the switch
-        // to WAL can fail at once with "database is locked" rather than wait (SQLite's rule against deadlocks), so it's
-        // tried again for up to five seconds.
-        var tries = 0
-        while true {
-            do {
-                try execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
-                break
-            } catch where sqlite3_errcode(db) == SQLITE_BUSY && tries < 50 {
-                tries += 1
-                Thread.sleep(forTimeInterval: 0.1)
+        sqlite3_busy_timeout(db, busyTimeoutMs)
+        if readOnly {
+            try execute("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
+        } else {
+            // Two processes opening a new index at once (a shell starts its search and index helpers together): the switch
+            // to WAL can fail at once with "database is locked" rather than wait (SQLite's rule against deadlocks), so it's
+            // tried again for up to five seconds.
+            var tries = 0
+            while true {
+                do {
+                    try execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
+                    break
+                } catch where sqlite3_errcode(db) == SQLITE_BUSY && tries < 50 {
+                    tries += 1
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
             }
+            // Keyword search (bm25 over FTS5) spends most of its time pinning purgeable page-cache pages on macOS.
+            // Mapping the file skips that path; on a 64k-vector index keystroke search is ~2× faster (issue #93).
+            // A 32 MB page cache, in-memory temp store, and 64 MB WAL journal size limit keep bulk syncs fast and bound
+            // post-checkpoint `-wal` disk usage.
+            try execute("""
+                PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY;
+                PRAGMA journal_size_limit = 67108864;
+                """)
         }
-        // Keyword search (bm25 over FTS5) spends most of its time pinning purgeable page-cache pages on macOS.
-        // Mapping the file skips that path; on a 64k-vector index keystroke search is ~2× faster (issue #93).
-        // A 32 MB page cache and in-memory temp store also keep bulk syncs and scans out of disk temp files.
-        try execute("PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY;")
     }
 
     deinit {
         statementCache.removeAll()
         sqlite3_close_v2(handle)
+    }
+
+    /// Runs `body` with at least `milliseconds` of SQLite busy wait, restoring the prior timeout afterward without
+    /// invalidating cached prepared statements.
+    func withBusyTimeout<T>(_ milliseconds: Int32, _ body: () throws -> T) rethrows -> T {
+        let previous = busyTimeoutMs
+        let target = max(previous, milliseconds)
+        if target != previous {
+            busyTimeoutMs = target
+            sqlite3_busy_timeout(handle, target)
+        }
+        defer {
+            if busyTimeoutMs != previous {
+                busyTimeoutMs = previous
+                sqlite3_busy_timeout(handle, previous)
+            }
+        }
+        return try body()
     }
 
     public func execute(_ sql: String) throws {
@@ -69,6 +100,9 @@ public final class Database {
         !sql.contains(" IN (")
     }
 
+    var cachedStatementCount: Int { statementCache.count }
+    func hasCachedStatement(_ sql: String) -> Bool { statementCache[sql] != nil }
+
     /// Runs `sql` with `values` bound and calls `row` for each result row.
     public func query(_ sql: String, _ values: [SQLValue] = [], row: (Statement) throws -> Void = { _ in }) throws {
         try queryStopping(sql, values) { statement in
@@ -80,11 +114,17 @@ public final class Database {
     /// Runs `sql` with `values` bound and calls `row` for each result row until `row` returns `false` or rows end.
     func queryStopping(_ sql: String, _ values: [SQLValue] = [], row: (Statement) throws -> Bool) throws {
         let cacheable = Self.shouldCache(sql)
-        let statement = try (cacheable ? statementCache.removeValue(forKey: sql) : nil) ?? Statement(self, sql)
+        let statement = try (cacheable ? statementCache.removeValue(forKey: sql)?.statement : nil) ?? Statement(self, sql)
         defer {
             statement.reset()
-            if cacheable, statementCache.count < Self.statementCacheLimit {
-                statementCache[sql] = statement
+            if cacheable {
+                statementCacheClock &+= 1
+                if statementCache[sql] == nil, statementCache.count >= Self.statementCacheLimit {
+                    if let oldest = statementCache.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+                        statementCache.removeValue(forKey: oldest)
+                    }
+                }
+                statementCache[sql] = (statement, statementCacheClock)
             }
         }
         try statement.bind(values)
@@ -97,9 +137,18 @@ public final class Database {
 
     /// Inside another transaction, a savepoint: its failure undoes only its own writes, and the outer one goes on.
     private var transactionDepth = 0
+    /// True while a `BEGIN DEFERRED` read snapshot is active; write transactions inside it would upgrade a reader to a
+    /// writer under WAL and fail immediately with `SQLITE_BUSY` ignoring `busy_timeout`.
+    private var inReadTransaction = false
 
     @discardableResult
     public func transaction<T>(_ body: () throws -> T) throws -> T {
+        if isReadOnly {
+            throw Failure(message: "cannot start a write transaction on a read-only database")
+        }
+        if inReadTransaction {
+            throw Failure(message: "cannot start a write transaction inside a readTransaction")
+        }
         let depth = transactionDepth
         transactionDepth += 1
         defer { transactionDepth -= 1 }
@@ -124,6 +173,12 @@ public final class Database {
     /// batch transaction already wraps the work.
     @discardableResult
     public func ensureTransaction<T>(_ body: () throws -> T) throws -> T {
+        if isReadOnly {
+            throw Failure(message: "cannot start a write transaction on a read-only database")
+        }
+        if inReadTransaction {
+            throw Failure(message: "cannot start a write transaction inside a readTransaction")
+        }
         if transactionDepth > 0 { return try body() }
         return try transaction(body)
     }
@@ -134,7 +189,11 @@ public final class Database {
     public func readTransaction<T>(_ body: () throws -> T) throws -> T {
         if transactionDepth > 0 { return try body() }
         transactionDepth += 1
-        defer { transactionDepth -= 1 }
+        inReadTransaction = true
+        defer {
+            inReadTransaction = false
+            transactionDepth -= 1
+        }
         try execute("BEGIN DEFERRED")
         do {
             let result = try body()

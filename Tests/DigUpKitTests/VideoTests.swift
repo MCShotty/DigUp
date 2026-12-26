@@ -41,6 +41,21 @@ import Testing
         #expect(try ImageTests.decode(out.path).quadrants[0] == color)
     }
 
+    @Test func audioRmsAndInvalidWindowHopGuards() async throws {
+        let empty: [Int16] = []
+        let silence: [Int16] = [0, 0, 0, 0]
+        let halfScale: [Int16] = [16384, -16384, 16384, -16384]
+        #expect(AudioExtractor.rms(empty[...]) == 0)
+        #expect(AudioExtractor.rms(silence[...]) == 0)
+        #expect(abs(AudioExtractor.rms(halfScale[...]) - 0.5) < 1e-6)
+
+        let badParams: [(Double, Double)] = [(0.0, 5.0), (5.0, 0.0), (-1.0, 5.0), (.nan, 5.0)]
+        for (window, hop) in badParams {
+            let result = try await AudioExtractor.windows(of: Self.shots, window: window, hop: hop, to: folder)
+            #expect(result.pieces.isEmpty && result.duration == 0)
+        }
+    }
+
     #if !canImport(AVFoundation)
     @Test func keyframesDoNotUpscaleSmallVideos() async throws {
         let frames = try await VideoExtractor.keyframes(of: Self.shots, every: 3, maxPixel: 1024, to: folder).frames
@@ -65,6 +80,54 @@ import Testing
             try await VideoExtractor.frame(at: 1.0, of: corrupt, pixels: 320, to: staleOut)
         }
         #expect(!FileManager.default.fileExists(atPath: staleOut.path))
+    }
+
+    @Test func frameClampsPastEofAndKeyframesHandlesPercentTempdir() async throws {
+        let eofOut = folder.appendingPathComponent("eof.jpg")
+        try await VideoExtractor.frame(at: 999.0, of: Self.shots, pixels: 320, to: eofOut)
+        #expect(try ImageTests.decode(eofOut.path).quadrants[0] == "B")
+
+        let pctDir = folder.appendingPathComponent("dir%20with%02d")
+        try FileManager.default.createDirectory(at: pctDir, withIntermediateDirectories: true)
+        let frames = try await VideoExtractor.keyframes(of: Self.shots, every: 3, maxPixel: 320, maxFrames: 2,
+                                                        to: pctDir).frames
+        #expect(!frames.isEmpty && frames.count <= 2)
+    }
+
+    @Test func probeParserHandlesStreamFallbackAndAttachedPic() {
+        let webm = """
+            [STREAM]
+            codec_type=video
+            duration=N/A
+            DISPOSITION:attached_pic=0
+            TAG:DURATION=00:01:30.500000000
+            [/STREAM]
+            [FORMAT]
+            duration=N/A
+            [/FORMAT]
+            """
+        let webmProbe = MediaInfo.parseProbeOutput(webm)
+        #expect(webmProbe.video && !webmProbe.audio)
+        #expect(abs((webmProbe.duration ?? 0) - 90.5) < 1e-6)
+
+        let mp3WithCover = """
+            [STREAM]
+            codec_type=audio
+            duration=180.25
+            DISPOSITION:attached_pic=0
+            [/STREAM]
+            [STREAM]
+            codec_type=video
+            duration=N/A
+            DISPOSITION:attached_pic=1
+            [/STREAM]
+            [FORMAT]
+            duration=180.25
+            [/FORMAT]
+            """
+        let mp3Probe = MediaInfo.parseProbeOutput(mp3WithCover)
+        #expect(mp3Probe.audio && !mp3Probe.video)
+        #expect(abs((mp3Probe.duration ?? 0) - 180.25) < 1e-6)
     }
 
     @Test(.enabled(if: FFmpeg.ffmpeg != nil)) func ffmpegRunTerminatesChildWhenReadThrows() {

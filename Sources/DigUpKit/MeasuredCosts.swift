@@ -252,7 +252,7 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
     /// The fixed costs as fast as `speed` says.
     var expected: Costs {
         var costs = Costs()
-        if let kinds = speed?.kinds {
+        if let kinds = speed?.kinds, !kinds.isEmpty {
             // A PC's processor can be fifty times slower than the M4 Pro's GPU.
             for field in Self.fields {
                 let raw = kinds[field.name] ?? 1
@@ -307,6 +307,10 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         folder.appendingPathComponent("costs.json")
     }
 
+    static func corruptBackupFile(in folder: URL) -> URL {
+        folder.appendingPathComponent("costs.json.corrupt")
+    }
+
     private static func lockFile(in folder: URL) -> URL {
         folder.appendingPathComponent("costs.lock")
     }
@@ -320,17 +324,28 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         return false
     }
 
-    /// Reads `costs.json`, distinguishing "file does not exist" (`nil`) from I/O or JSON parse errors (throws) so
-    /// read-modify-write callers never wipe existing settings on a transient read error.
+    /// Reads `costs.json`, distinguishing "file does not exist" (`nil`) and empty/malformed JSON (backed up to
+    /// `costs.json.corrupt` so locked read-modify-write callers self-heal) from I/O read errors (throws) so transient
+    /// read failures never wipe existing settings.
     private static func loadStrict(from folder: URL) throws -> MeasuredCosts? {
         let url = file(in: folder)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data: Data
         do {
-            let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode(MeasuredCosts.self, from: data)
+            data = try Data(contentsOf: url)
         } catch {
             if isNoSuchFile(error) { return nil }
             throw error
+        }
+        if data.isEmpty {
+            try? data.writeReplacing(corruptBackupFile(in: folder))
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(MeasuredCosts.self, from: data)
+        } catch is DecodingError {
+            try? data.writeReplacing(corruptBackupFile(in: folder))
+            return nil
         }
     }
 
