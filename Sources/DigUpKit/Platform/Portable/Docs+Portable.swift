@@ -8,7 +8,6 @@ extension DocExtractor {
     static func richText(of url: URL, type ext: String) throws -> String {
         switch ext {
         case "docx":
-            if OfficeText.isCompoundFile(url) { throw ExtractError.locked }
             let zip = try ZipArchive(url)
             return docxText(try zip.required("word/document.xml"))
         case "odt":
@@ -163,6 +162,23 @@ final class ZipArchive {
 
     init(_ url: URL) throws {
         reader = try FileReader(url)
+        // miniz reads a bad central directory from a broken or truncated file (a .docx that is really an OLE2
+        // compound document — magic D0 CF 11 E0 —, or a zip cut short by a half-synced cloud file) and can crash
+        // rather than fail. Reject anything that isn't a well-formed zip before miniz sees it: the local header and,
+        // crucially, the end-of-central-directory record ("PK\x05\x06" in the last 64 KiB + 22 bytes; a zip without
+        // one is truncated, and that's exactly what trips miniz's reader).
+        var header = [UInt8](repeating: 0, count: 4)
+        guard reader.size >= 22, reader.read(at: 0, into: &header, count: 4) == 4,
+              header[0] == 0x50, header[1] == 0x4B else {
+            throw ExtractError.unreadable("not a zip file")
+        }
+        let maxTail: UInt64 = 65_557   // 22-byte EOCD header + max 65,535-byte archive comment
+        let eocdStart = reader.size > maxTail ? reader.size - maxTail : 0
+        var tail = [UInt8](repeating: 0, count: Int(reader.size - eocdStart))
+        let tailRead = reader.read(at: eocdStart, into: &tail, count: tail.count)
+        guard tailRead == tail.count, zipHasEndOfCentralDirectory(tail) else {
+            throw ExtractError.unreadable("not a zip file (truncated)")
+        }
         zip = UnsafeMutablePointer<mz_zip_archive>.allocate(capacity: 1)
         zip.initialize(to: mz_zip_archive())
         zip.pointee.m_pIO_opaque = reader.opaque
@@ -206,6 +222,16 @@ final class ZipArchive {
         guard ok != 0 else { throw ExtractError.unreadable("can't read \(name)") }
         return out
     }
+}
+
+/// A zip always ends with its end-of-central-directory record, "PK\x05\x06", the anchor miniz needs to read the central
+/// directory. Without it the file is cut short and miniz can crash; a scan of the tail catches that.
+private func zipHasEndOfCentralDirectory(_ tail: [UInt8]) -> Bool {
+    guard tail.count >= 22 else { return false }
+    for i in stride(from: tail.count - 22, through: 0, by: -1) {
+        if tail[i] == 0x50, tail[i + 1] == 0x4B, tail[i + 2] == 0x05, tail[i + 3] == 0x06 { return true }
+    }
+    return false
 }
 
 /// Rich Text Format, read for its words: control words dropped (paragraphs and lines kept as line breaks), escapes

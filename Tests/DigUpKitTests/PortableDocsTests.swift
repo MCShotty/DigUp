@@ -41,6 +41,47 @@ import Testing
         #expect(throws: ExtractError.self) { try Zip.entry("word/document.xml", in: huge) }
     }
 
+    @Test func fileReaderRejectsInvalidOffsetsAndStopsAtTheEndOfTheFile() throws {
+        let url = folder.appendingPathComponent("bytes.bin")
+        try Data([0x41, 0x42, 0x43]).write(to: url)
+        let reader = try FileReader(url)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 1)
+        defer { buffer.deallocate() }
+        for offset in [reader.size, reader.size + 1, UInt64(Int64.max) + 1, UInt64.max] {
+            #expect(reader.read(at: offset, into: buffer, count: 8) == 0)
+        }
+        #expect(reader.read(at: 0, into: buffer, count: 0) == 0)
+        #expect(reader.read(at: 0, into: buffer, count: -1) == 0)
+        #expect(reader.read(at: 1, into: buffer, count: 8) == 2)
+        #expect(Array(UnsafeRawBufferPointer(start: buffer, count: 2)) == [0x42, 0x43])
+        #expect(reader.read(at: 0, into: buffer, count: 3) == 3)
+        #expect(Array(UnsafeRawBufferPointer(start: buffer, count: 3)) == [0x41, 0x42, 0x43])
+    }
+
+    @Test func malformedAndTruncatedZipsAreRejectedBeforeMiniz() throws {
+        let ole = folder.appendingPathComponent("legacy.docx")
+        try Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] + [UInt8](repeating: 0, count: 64)).write(to: ole)
+        do {
+            _ = try ZipArchive(ole)
+            Issue.record("expected OLE2 file to fail ZipArchive validation")
+        } catch let error as ExtractError {
+            #expect("\(error)" == "unreadable: not a zip file")
+        }
+
+        let valid = try zip(named: "full.docx", entry: "word/document.xml",
+                            Array("<w:document><w:p>hello</w:p></w:document>".utf8))
+        let bytes = try Data(contentsOf: valid)
+        // Cut off the end-of-central-directory record while leaving a valid PK\x03\x04 local header (> 22 bytes).
+        let truncated = folder.appendingPathComponent("half.docx")
+        try bytes.prefix(max(30, bytes.count - 24)).write(to: truncated)
+        do {
+            _ = try ZipArchive(truncated)
+            Issue.record("expected truncated zip to fail EOCD validation")
+        } catch let error as ExtractError {
+            #expect("\(error)" == "unreadable: not a zip file (truncated)")
+        }
+    }
+
     /// \\uN is a signed 16-bit value; anything past that used to trap the conversion and end the helper.
     @Test func rtfUnicodeValuesOutOfRangeAreDropped() {
         let text = RTF.text("{\\rtf1 a\\u99999999999?b\\u-99999?c\\u8364?d}")

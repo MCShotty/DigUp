@@ -23,6 +23,7 @@ enum OfficeText {
         return out.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Shared with the Word reader: encrypted docx, xlsx and pptx use the same OLE container.
     static func isCompoundFile(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
