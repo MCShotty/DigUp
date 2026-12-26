@@ -13,6 +13,13 @@ const isMac = /Mac/.test(navigator.platform);
 const isWindows = /Win/.test(navigator.platform);
 // A first launch that finds code in the home folder also asks about code search, after the folders (`code`).
 let PAGES = ["welcome", "folders", "shortcut", "ready"];
+const PAGE_TITLES = {
+  welcome: "Welcome",
+  folders: "Folders",
+  code: "Code",
+  shortcut: "Shortcut",
+  ready: "Ready",
+};
 const SHORT_LIST = 6;   // subfolders shown before "Show N more"
 const CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
@@ -45,17 +52,27 @@ const NPU_STAGES = {
 
 const $ = (id) => document.getElementById(id);
 let page = 0;
+let lastRenderedPage = -1;
 let firstTime = true;
 // Each step's estimates start when its page shows, so a first launch looks at nothing before the Welcome page said
 // it would (Choose Folders… later opens on the folders page, and starts at once).
 let estimatesStarted = false;
 let codeEstimatesStarted = false;
-let codeEstimating = false;
+let codeEstimating = 0;
+let codeSaved = false;
 let saving = false;
+let loadFailed = false;
+let loadingInfo = false;
 let retryingModel = false;
+let retryingIndex = false;
+let resumingIndex = false;
 let cancelShortcut = null;
+let readyTimer = null;
+let copyCmdTimer = null;
 let gotLiveState = false;
 let gotLiveModel = false;
+let pendingEstimateRerun = false;
+let pendingCodeEstimateRerun = false;
 let info = { offered: [], chosen: [], skipped: [], hotkey: "", model: { state: "checking" }, state: {}, auto: false };
 const codeMode = new URLSearchParams(location.search).has("code");
 
@@ -105,21 +122,37 @@ function reaches(path, folder) {
     .some((part) => part.startsWith(".") || part.endsWith(".noindex") || UNWALKED.has(part));
 }
 
+function hasTextSelection() {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed);
+}
+
 // MARK: Errors & Focus helpers
 
-function showPageError(message) {
+function showPageError(message, withRetry = false) {
   const el = $("page-error");
-  if (!el) return;
-  el.textContent = String(message || "");
+  const textEl = $("page-error-text");
+  const retryBtn = $("page-error-retry");
+  if (!el || !textEl) return;
+  textEl.textContent = String(message || "");
   el.hidden = !message;
+  if (retryBtn) retryBtn.hidden = !withRetry;
 }
 
 function clearPageError() {
   const el = $("page-error");
-  if (!el) return;
-  el.textContent = "";
+  const textEl = $("page-error-text");
+  const retryBtn = $("page-error-retry");
+  if (!el || !textEl) return;
+  textEl.textContent = "";
   el.hidden = true;
+  if (retryBtn) retryBtn.hidden = true;
 }
+
+$("page-error-retry")?.addEventListener("click", () => {
+  if (loadingInfo) return;
+  start();
+});
 
 function captureFocusId(container) {
   const active = document.activeElement;
@@ -148,17 +181,17 @@ const selection = {
     return this.chosen.some((folder) => (same(path, folder) || reaches(path, folder))
       && !this.skipped.some((skip) => inside(skip, folder) && (same(path, skip) || inside(path, skip))));
   },
-  /// A folder's checkbox: mixed when some of its subfolders are skipped (it's searched) or chosen (it isn't).
+  /// A folder's checkbox: mixed when any descendant subfolder is skipped (it's searched) or chosen (it isn't).
   mark(folder) {
     if (this.isSearched(folder)) {
-      return this.skipped.some((skip) => same(parentOf(skip), folder) && !this.isSearched(skip)) ? "mixed" : "on";
+      return this.skipped.some((skip) => inside(skip, folder) && !this.isSearched(skip)) ? "mixed" : "on";
     }
-    return this.chosen.some((chosen) => same(parentOf(chosen), folder)) ? "mixed" : "off";
+    return this.chosen.some((chosen) => inside(chosen, folder)) ? "mixed" : "off";
   },
-  /// A folder and its subfolders: all of it, or none of it.
+  /// A folder and all its descendants: all of it, or none of it.
   setFolder(folder, on) {
-    this.skipped = this.skipped.filter((skip) => !same(parentOf(skip), folder));
-    this.chosen = this.chosen.filter((chosen) => !same(parentOf(chosen), folder));
+    this.skipped = this.skipped.filter((skip) => !inside(skip, folder));
+    this.chosen = this.chosen.filter((chosen) => !inside(chosen, folder));
     this.setSubfolder(folder, on);
   },
   setSubfolder(folder, on) {
@@ -193,8 +226,30 @@ let calibrated = false;          // the times are this computer's (timed with th
 let estimating = 0;
 
 function addRow(path) {
-  if (rows.some((row) => same(row, path))) return;
+  if (rows.some((row) => same(row, path))) return false;
   rows.push(canon(path));
+  return true;
+}
+
+/// Promotes any chosen subfolder whose parent has been estimated without listing it in `answer.subfolders`
+/// (e.g. hidden or empty folders chosen explicitly) so it never becomes invisible/unremovable.
+function promoteUnlistedChosenSubfolders() {
+  const promoted = [];
+  for (const chosen of selection.chosen) {
+    if (rows.some((row) => same(row, chosen))) continue;
+    const parentRow = rows.find((row) => same(parentOf(chosen), row));
+    if (!parentRow) {
+      if (addRow(chosen)) promoted.push(chosen);
+      continue;
+    }
+    const parentAns = estimates.get(key(parentRow));
+    if (!parentAns) continue; // still estimating parent
+    const subs = parentAns.subfolders || [];
+    if (!subs.some((sub) => same(sub.folder, chosen))) {
+      if (addRow(chosen)) promoted.push(chosen);
+    }
+  }
+  return promoted;
 }
 
 /// The helper's look at these folders (one answer per folder, with its subfolders), or again for all of them once
@@ -203,22 +258,44 @@ async function estimate(paths) {
   if (!paths.length) return;
   estimating += 1;
   renderFolders();
+  let promoted = [];
   try {
     const answers = await invoke("estimate", { folders: paths.map(native), code: codeMode });
-    for (const answer of answers) {
-      estimates.set(key(answer.folder), answer);
-      if (answer.readable !== false) calibrated = answer.calibrated !== false;
+    const list = Array.isArray(answers) ? answers : [];
+    const matchedKeys = new Set();
+    for (const answer of list) {
+      if (answer && answer.folder) {
+        const ak = key(answer.folder);
+        estimates.set(ak, answer);
+        matchedKeys.add(ak);
+        if (answer.readable !== false && answer.calibrated !== false) calibrated = true;
+      }
     }
-    for (const path of paths) {
-      if (!estimates.has(key(path))) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
+    // Positional fallback when the helper canonicalizes a symlinked path so `answer.folder` differs from `paths[i]`.
+    for (let i = 0; i < paths.length; i += 1) {
+      const pk = key(paths[i]);
+      if (!matchedKeys.has(pk) && list.length === paths.length && list[i]) {
+        estimates.set(pk, list[i]);
+        if (list[i].readable !== false && list[i].calibrated !== false) calibrated = true;
+      } else if (!estimates.has(pk)) {
+        estimates.set(pk, { folder: paths[i], failed: true, files: {}, seconds: 0 });
+      }
     }
+    promoted = promoteUnlistedChosenSubfolders();
   } catch {
     for (const path of paths) {
       if (!estimates.has(key(path))) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
     }
+  } finally {
+    estimating = Math.max(0, estimating - 1);
   }
-  estimating = Math.max(0, estimating - 1);
   renderFolders();
+  if (promoted.length) {
+    estimate(promoted);
+  } else if (pendingEstimateRerun && estimating === 0) {
+    pendingEstimateRerun = false;
+    if (rows.length) estimate([...rows]);
+  }
 }
 
 /// What a folder adds as checked now: all of it but its unchecked subfolders, or just its checked ones.
@@ -226,12 +303,12 @@ function partOf(row) {
   const answer = estimates.get(key(row));
   const part = { seconds: 0, later: 0, bytes: 0, files: {}, kinds: {} };
   if (!answer) return null;
-  const add = (estimate, sign) => {
-    part.seconds += sign * (estimate.seconds || 0);
-    part.bytes += sign * (estimate.bytes || 0);
-    part.later += sign * (estimate.later_seconds || 0);
-    for (const [kind, count] of Object.entries(estimate.files || {})) part.files[kind] = (part.files[kind] || 0) + sign * count;
-    for (const [kind, seconds] of Object.entries(estimate.kind_seconds || {})) {
+  const add = (est, sign) => {
+    part.seconds += sign * (est.seconds || 0);
+    part.bytes += sign * (est.bytes || 0);
+    part.later += sign * (est.later_seconds || 0);
+    for (const [kind, count] of Object.entries(est.files || {})) part.files[kind] = (part.files[kind] || 0) + sign * count;
+    for (const [kind, seconds] of Object.entries(est.kind_seconds || {})) {
       part.kinds[kind] = (part.kinds[kind] || 0) + sign * seconds;
     }
   };
@@ -316,7 +393,7 @@ function folderBox(row) {
   if (answer && !answer.failed && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
   else if (!answer) header.append(element("div", "time quiet", "Checking…"));
   header.onclick = (event) => {
-    if (event.target.closest("button, input")) return;
+    if (event.target.closest("button, input") || hasTextSelection()) return;
     clearPageError();
     selection.setFolder(row, mark !== "on");
     renderFolders();
@@ -360,7 +437,7 @@ function subfolderRow(subfolder) {
     element("span", "counts", counts),
   );
   if (calibrated) item.append(timeOf({ seconds: subfolder.seconds, later: subfolder.later_seconds }, !on, true));
-  item.onclick = (event) => { if (!event.target.closest("input")) toggle(); };
+  item.onclick = (event) => { if (!event.target.closest("input") && !hasTextSelection()) toggle(); };
   return item;
 }
 
@@ -369,6 +446,7 @@ function checkbox(mark, action, ariaLabel, focusId) {
   box.type = "checkbox";
   box.checked = mark === "on";
   box.indeterminate = mark === "mixed";
+  box.setAttribute("aria-checked", mark === "mixed" ? "mixed" : mark === "on" ? "true" : "false");
   if (ariaLabel) box.setAttribute("aria-label", ariaLabel);
   if (focusId) box.dataset.focusId = focusId;
   box.onclick = (event) => {
@@ -438,8 +516,7 @@ $("add-folder").addEventListener("click", async () => {
         open.add(key(listed));
         showAll.add(key(listed));
       } else if (!rows.some((row) => same(row, path))) {
-        addRow(path);
-        added.push(path);
+        if (addRow(path)) added.push(path);
       }
       selection.setSubfolder(path, true);
     }
@@ -454,21 +531,30 @@ $("add-folder").addEventListener("click", async () => {
 
 // MARK: The code step (a first launch that finds folders with code)
 
+const codeRows = [];
 const codeChosen = new Set();
 const codeEstimates = new Map();
+let codeCalibrated = false;
+
+function addCodeRow(path) {
+  if (codeRows.some((row) => same(row, path))) return false;
+  codeRows.push(canon(path));
+  return true;
+}
 
 function renderCode() {
   const list = $("code-list");
   const focusId = captureFocusId(list);
-  list.replaceChildren(...(info.codeOffered || []).map((folder) => {
+  const timesReady = calibrated || codeCalibrated;
+  list.replaceChildren(...codeRows.map((folder) => {
     const fKey = key(folder);
     const label = nameOf(folder);
-    const on = codeChosen.has(folder);
+    const on = codeChosen.has(fKey);
     const box = element("div", "folder-box" + (on ? "" : " off"));
     const row = element("div", "folder");
     const toggle = () => {
       clearPageError();
-      if (on) codeChosen.delete(folder); else codeChosen.add(folder);
+      if (on) codeChosen.delete(fKey); else codeChosen.add(fKey);
       renderCode();
     };
     const text = element("div", "text");
@@ -477,10 +563,11 @@ function renderCode() {
     const codeCount = answer?.files?.code || 0;
     let subtitle = native(folder);
     if (answer?.failed) subtitle = "Couldn't estimate; can still be searched.";
+    else if (answer?.readable === false) subtitle = "Can't read it";
     else if (answer) subtitle = codeCount ? `${codeCount.toLocaleString()} ${codeCount === 1 ? "file" : "files"} of code` : "No code here";
-    text.append(element("div", "counts", subtitle));
+    text.append(element("div", answer?.readable === false ? "counts problem" : (answer ? "counts" : "path"), subtitle));
     row.append(checkbox(on ? "on" : "off", toggle, `Include code folder ${label}`, `code:${fKey}`), text);
-    if (answer && !answer.failed && codeCount) {
+    if (answer && !answer.failed && answer.readable !== false && codeCount && timesReady) {
       const time = element("div", "time" + (on ? "" : " quiet"),
                            answer.seconds < 1 ? "under a second" : `about ${roughDuration(answer.seconds)}`);
       if (answer.bytes > 0) time.append(element("small", "", roughBytes(answer.bytes)));
@@ -488,7 +575,7 @@ function renderCode() {
     } else if (!answer) {
       row.append(element("div", "time quiet", "Checking…"));
     }
-    row.onclick = (event) => { if (!event.target.closest("input")) toggle(); };
+    row.onclick = (event) => { if (!event.target.closest("input") && !hasTextSelection()) toggle(); };
     box.append(row);
     return box;
   }));
@@ -496,31 +583,69 @@ function renderCode() {
   renderFooter();
 }
 
-async function estimateCode() {
-  const offered = info.codeOffered || [];
-  if (!offered.length) return;
-  codeEstimating = true;
+async function estimateCode(paths = null) {
+  const targets = (paths && paths.length) ? paths : [...codeRows];
+  if (!targets.length) return;
+  codeEstimating += 1;
   renderFooter();
   try {
-    const answers = await invoke("estimate", { folders: offered.map(native), code: true });
-    for (const answer of answers) codeEstimates.set(key(answer.folder), answer);
-    for (const folder of offered) {
-      if (!codeEstimates.has(key(folder))) {
-        codeEstimates.set(key(folder), { folder, failed: true, files: {}, seconds: 0, bytes: 0 });
+    const answers = await invoke("estimate", { folders: targets.map(native), code: true });
+    const list = Array.isArray(answers) ? answers : [];
+    const matchedKeys = new Set();
+    for (const answer of list) {
+      if (answer && answer.folder) {
+        const ak = key(answer.folder);
+        codeEstimates.set(ak, answer);
+        matchedKeys.add(ak);
+        if (answer.readable !== false && answer.calibrated !== false) codeCalibrated = true;
+      }
+    }
+    // Positional fallback when the helper canonicalizes symlinked paths.
+    for (let i = 0; i < targets.length; i += 1) {
+      const pk = key(targets[i]);
+      if (!matchedKeys.has(pk) && list.length === targets.length && list[i]) {
+        codeEstimates.set(pk, list[i]);
+        if (list[i].readable !== false && list[i].calibrated !== false) codeCalibrated = true;
+      } else if (!codeEstimates.has(pk)) {
+        codeEstimates.set(pk, { folder: targets[i], failed: true, files: {}, seconds: 0, bytes: 0 });
       }
     }
   } catch {
-    for (const folder of offered) {
+    for (const folder of targets) {
       if (!codeEstimates.has(key(folder))) {
         codeEstimates.set(key(folder), { folder, failed: true, files: {}, seconds: 0, bytes: 0 });
       }
     }
   } finally {
-    codeEstimating = false;
+    codeEstimating = Math.max(0, codeEstimating - 1);
   }
   if (PAGES[page] === "code") renderCode();
   else renderFooter();
+  if (pendingCodeEstimateRerun && codeEstimating === 0) {
+    pendingCodeEstimateRerun = false;
+    if (codeRows.length) estimateCode([...codeRows]);
+  }
 }
+
+$("add-code-folder")?.addEventListener("click", async () => {
+  const button = $("add-code-folder");
+  clearPageError();
+  button.disabled = true;
+  try {
+    const picked = (await invoke("pick_folders")).map(canon);
+    const added = [];
+    for (const path of picked) {
+      if (addCodeRow(path)) added.push(path);
+      codeChosen.add(key(path));
+    }
+    renderCode();
+    if (added.length) estimateCode(added);
+  } catch (error) {
+    showPageError(error);
+  } finally {
+    button.disabled = false;
+  }
+});
 
 // MARK: Pages
 
@@ -533,16 +658,22 @@ function renderStepHeader() {
   }
   header.hidden = false;
   $("setup-step-label").textContent = `Step ${page + 1} of ${PAGES.length}`;
-  const dots = $("setup-step-dots");
-  dots.replaceChildren(...PAGES.map((_, index) => {
-    const cls = index < page ? "setup-step-dot done" : index === page ? "setup-step-dot current" : "setup-step-dot";
-    return element("span", cls);
-  }));
+  const crumbs = $("setup-breadcrumbs");
+  if (crumbs) {
+    crumbs.replaceChildren(...PAGES.map((name, index) => {
+      const li = element("li", "setup-crumb" + (index < page ? " done" : index === page ? " current" : ""));
+      if (index === page) li.setAttribute("aria-current", "step");
+      li.append(element("span", "setup-crumb-dot"), document.createTextNode(PAGE_TITLES[name] || name));
+      return li;
+    }));
+  }
 }
 
-function render() {
-  if (PAGES[page] !== "shortcut") stopShortcutRecording();
-  clearPageError();
+function render(focusHeading = false) {
+  const pageChanged = page !== lastRenderedPage;
+  lastRenderedPage = page;
+  if (PAGES[page] !== "shortcut") stopShortcutRecording(false);
+  if (!loadFailed) clearPageError();
   PAGES.forEach((name, index) => { $(name).hidden = index !== page; });
   renderStepHeader();
   $("back").hidden = firstTime ? page === 0 || page === PAGES.length - 1 : false;
@@ -557,16 +688,28 @@ function render() {
   }
   if (PAGES[page] === "code" && !codeEstimatesStarted) {
     codeEstimatesStarted = true;
-    estimateCode();
+    estimateCode([...codeRows]);
+  }
+  syncReadyTimer();
+  if (pageChanged) {
+    const mainEl = $("setup-main") || document.querySelector("main");
+    if (mainEl) mainEl.scrollTop = 0;
+    if (focusHeading) {
+      const activeSection = $(PAGES[page]);
+      const heading = activeSection && activeSection.querySelector("h1[tabindex], h2[tabindex]");
+      if (heading) heading.focus({ preventScroll: true });
+    }
   }
 }
 
 function renderFooter() {
   const current = PAGES[page];
   const hasFolders = selection.folders().length > 0;
-  $("next").disabled = saving || (current === "folders" && !hasFolders);
-  $("back").disabled = saving;
-  if (saving) {
+  $("next").disabled = loadFailed || loadingInfo || saving || (current === "folders" && !hasFolders);
+  $("back").disabled = saving || loadingInfo;
+  if (loadingInfo) {
+    $("next").textContent = "Loading…";
+  } else if (saving) {
     $("next").textContent = current === "ready" ? "Finishing…" : "Saving…";
   } else if (!firstTime) {
     $("next").textContent = "Save";
@@ -597,17 +740,21 @@ function renderFooter() {
     else summary = "Times show once DigUp has timed this computer";
   }
   if (current === "code") {
-    if (!codeChosen.size) {
+    const selectedCodeFolders = codeRows.filter((folder) => codeChosen.has(key(folder)));
+    if (!selectedCodeFolders.length) {
       summary = "Code search stays off for now";
     } else {
-      const chosenAnswers = [...codeChosen].map((folder) => codeEstimates.get(key(folder)));
-      const waiting = codeEstimating || chosenAnswers.some((answer) => !answer);
+      const chosenAnswers = selectedCodeFolders.map((folder) => codeEstimates.get(key(folder)));
+      const waiting = codeEstimating > 0 || chosenAnswers.some((answer) => !answer);
+      const timesReady = calibrated || codeCalibrated;
       if (waiting) {
         summary = "Looking at your code folders…";
+      } else if (!timesReady) {
+        summary = `${selectedCodeFolders.length} ${selectedCodeFolders.length === 1 ? "folder" : "folders"} selected · times show once DigUp has timed this computer`;
       } else {
-        const valid = chosenAnswers.filter((answer) => answer && !answer.failed);
+        const valid = chosenAnswers.filter((answer) => answer && !answer.failed && answer.readable !== false);
         if (!valid.length) {
-          summary = `${codeChosen.size} ${codeChosen.size === 1 ? "folder" : "folders"} selected`;
+          summary = `${selectedCodeFolders.length} ${selectedCodeFolders.length === 1 ? "folder" : "folders"} selected`;
         } else {
           const seconds = valid.reduce((sum, answer) => sum + (answer.seconds || 0), 0);
           const size = valid.reduce((sum, answer) => sum + (answer.bytes || 0), 0);
@@ -625,8 +772,8 @@ function renderFooter() {
 }
 
 $("next").addEventListener("click", async () => {
-  if (saving) return;
-  stopShortcutRecording();
+  if (saving || loadFailed || loadingInfo) return;
+  stopShortcutRecording(false);
   clearPageError();
   const name = PAGES[page];
   if (name === "folders") {
@@ -649,12 +796,13 @@ $("next").addEventListener("click", async () => {
     }
   }
   if (name === "code") {
-    const folders = [...codeChosen];
-    if (folders.length) {
+    const folders = codeRows.filter((folder) => codeChosen.has(key(folder)));
+    if (folders.length > 0 || codeSaved) {
       saving = true;
       renderFooter();
       try {
         await invoke("set_code_folders", { folders: folders.map(native), skipped: [] });
+        codeSaved = folders.length > 0;
       } catch (error) {
         saving = false;
         renderFooter();
@@ -677,19 +825,19 @@ $("next").addEventListener("click", async () => {
     return;
   }
   page += 1;
-  render();
+  render(true);
 });
 
 $("back").addEventListener("click", () => {
-  if (saving) return;
-  stopShortcutRecording();
+  if (saving || loadingInfo) return;
+  stopShortcutRecording(false);
   clearPageError();
   if (!firstTime) {
     invoke("close_window").catch(() => {});
     return;
   }
   page = Math.max(0, page - 1);
-  render();
+  render(true);
 });
 
 /// Debug runs (--debug-setup): every offered folder, every page, then Done.
@@ -711,6 +859,30 @@ const progress = {
   rest: null,                // the rest of long files: {done, total, files}
 };
 
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function setAttr(el, name, value) {
+  if (!el) return;
+  if (value == null) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+  } else {
+    const str = String(value);
+    if (el.getAttribute(name) !== str) el.setAttribute(name, str);
+  }
+}
+
+function formatPausedUntil(epochSec) {
+  const targetMs = Number(epochSec) * 1000;
+  if (!Number.isFinite(targetMs) || targetMs <= 0) return "";
+  const diffMin = Math.ceil((targetMs - Date.now()) / 60000);
+  if (diffMin <= 0) return "Resumes soon";
+  if (diffMin < 60) return `Resumes in ${diffMin}m`;
+  const d = new Date(targetMs);
+  return `Resumes at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+}
+
 function expectedModelSizeText() {
   const expected = info.expectedModelBytes;
   if (expected > 0) return roughBytes(expected);
@@ -719,9 +891,19 @@ function expectedModelSizeText() {
 
 function renderWelcomeModelSize() {
   const el = $("welcome-model-size");
-  if (!el) return;
-  const size = expectedModelSizeText();
-  el.textContent = info.hasIntelNpu ? `about ${size}, including Intel NPU support` : `about ${size}`;
+  if (el) {
+    const size = expectedModelSizeText();
+    el.textContent = info.hasIntelNpu ? `about ${size}, including Intel NPU support` : `about ${size}`;
+  }
+  const pill = $("welcome-hw-pill");
+  if (pill) {
+    const size = expectedModelSizeText();
+    const label = info.hasIntelNpu
+      ? `Intel NPU detected · ~${size} model`
+      : `On-device AI · ~${size} one-time download`;
+    pill.replaceChildren(element("span", "hw-pill-dot"), document.createTextNode(label));
+    pill.hidden = false;
+  }
 }
 
 function renderNpuStageTrack(stageKey) {
@@ -733,22 +915,63 @@ function renderNpuStageTrack(stageKey) {
     return;
   }
   track.hidden = false;
+  setAttr(track, "aria-valuenow", stage.step);
+  setAttr(track, "aria-valuetext", `${stage.label} (Step ${stage.step} of 4)`);
   const segs = track.querySelectorAll(".npu-stage-seg");
   segs.forEach((seg, idx) => {
     const stepNum = idx + 1;
-    seg.className = "npu-stage-seg" + (stepNum < stage.step ? " done" : stepNum === stage.step ? " active" : "");
+    const nextCls = "npu-stage-seg" + (stepNum < stage.step ? " done" : stepNum === stage.step ? " active" : "");
+    if (seg.className !== nextCls) seg.className = nextCls;
   });
+}
+
+function needsReadyTick() {
+  if (PAGES[page] !== "ready") return false;
+  const { state, model } = progress;
+  if (model?.state === "downloading") return true;
+  if (state?.paused) return Boolean(state.pausedUntil);
+  if (state?.heldUntil) return false;
+  return state?.activity === "indexing" || state?.activity === "finishing";
+}
+
+function stopReadyTimer() {
+  if (readyTimer) {
+    clearInterval(readyTimer);
+    readyTimer = null;
+  }
+}
+
+function syncReadyTimer() {
+  if (needsReadyTick()) {
+    if (!readyTimer) {
+      readyTimer = setInterval(() => {
+        if (!needsReadyTick()) {
+          stopReadyTimer();
+          return;
+        }
+        renderProgress();
+      }, 1000);
+    }
+  } else {
+    stopReadyTimer();
+  }
 }
 
 function renderProgress() {
   const { state, model } = progress;
+  const titleEl = $("ready-title");
   const what = $("progress-what"), left = $("progress-left"), bar = $("bar"), fill = $("bar-fill");
-  const noteEl = $("progress-note"), actionsEl = $("progress-actions"), retryBtn = $("retry-model");
-  let fraction = null, busy = false, done = false, isError = false, label = "", time = "", note = "";
+  const noteEl = $("progress-note"), actionsEl = $("progress-actions");
+  const retryModelBtn = $("retry-model"), retryIdxBtn = $("retry-indexing"), resumeBtn = $("resume-indexing"), diagBtn = $("open-diagnostics");
+  let title = "You're all set";
+  let fraction = null, busy = false, done = false, isWarn = false, isError = false;
+  let label = "", time = "", note = "";
   let showNpuTrack = false;
-  let showRetry = false;
+  let showRetryModel = false, showRetryIdx = false, retryIdxLabel = "Retry Indexing";
+  let showResume = false, showDiag = false;
 
   if (model.state === "npu_setup") {
+    title = "Setting up DigUp…";
     const stage = NPU_STAGES[model.stage];
     label = stage ? stage.label : "Setting up Intel NPU";
     time = stage ? `Step ${stage.step} of 4` : "";
@@ -758,6 +981,7 @@ function renderProgress() {
       ? stage.note
       : "Installing the Intel NPU runtime once, so DigUp can accelerate indexing on your NPU.";
   } else if (model.state === "checking") {
+    title = "Setting up DigUp…";
     const verifying = Number(model.total) > 0;
     label = verifying ? "Verifying the model download" : "Checking model files";
     busy = true;
@@ -765,6 +989,7 @@ function renderProgress() {
       ? "Checking SHA-256 integrity of the downloaded model files…"
       : "Checking whether the AI model is already installed on this computer…";
   } else if (model.state === "downloading") {
+    title = "Setting up DigUp…";
     label = "Downloading the model";
     fraction = model.total ? Math.max(0, Math.min(1, model.bytes / model.total)) : 0;
     const pct = Math.max(0, Math.min(100, Math.floor(fraction * 100)));
@@ -775,19 +1000,49 @@ function renderProgress() {
     note = `${sizeText}, once. DigUp starts reading your files when it's in; until then, search finds files by name.`;
     if (model.problem) note = `${model.problem}; trying again.`;
   } else if (model.state === "waiting") {
+    title = "Setting up DigUp…";
     label = "Waiting for the network to download the model";
     busy = true;
     note = "DigUp will resume automatically once your internet connection is back.";
   } else if (model.state === "failed") {
-    label = "The model couldn't download";
+    title = "Action needed";
+    const isNpuFailure = Boolean(model.stage) || /npu|openvino|python|\buv\b/i.test(model.message || "");
+    label = isNpuFailure ? "Intel NPU setup couldn't finish" : "The model couldn't download";
     isError = true;
-    showRetry = true;
-    note = model.message || "The download stopped before finishing. Check your connection and try again.";
+    showRetryModel = true;
+    showDiag = true;
+    note = model.message || "The setup step stopped before finishing. Check your connection and try again.";
   } else if (state.measuring) {
+    title = "Setting up DigUp…";
     label = "Checking this computer's speed";
     busy = true;
     note = "DigUp times its model on this computer once, to pick the fastest device and estimate indexing time.";
+  } else if (state.activity === "failed") {
+    title = "Action needed";
+    label = state.line || "Indexing stopped";
+    isError = true;
+    showRetryIdx = true;
+    retryIdxLabel = "Retry Indexing";
+    showDiag = true;
+    note = state.lastError || "Open Settings → Diagnostics to inspect what went wrong.";
+  } else if (state.paused) {
+    title = "Indexing paused";
+    const resumeText = state.pausedUntil ? formatPausedUntil(state.pausedUntil) : "";
+    label = resumeText ? `Indexing paused · ${resumeText}` : "Indexing is paused";
+    time = state.pending > 0 ? `${state.pending.toLocaleString()} waiting` : "";
+    isWarn = true;
+    showResume = true;
+    note = "Search works on files already indexed. Resume whenever you'd like DigUp to keep reading.";
+  } else if (state.heldUntil) {
+    title = "Scheduled for later";
+    label = `Indexing scheduled for ${state.heldUntil}`;
+    time = state.pending > 0 ? `${state.pending.toLocaleString()} waiting` : "";
+    isWarn = true;
+    showRetryIdx = true;
+    retryIdxLabel = "Index Now";
+    note = `Outside your scheduled indexing hours. Search works right away; indexing begins at ${state.heldUntil}.`;
   } else if (state.activity === "indexing" && state.indexing) {
+    title = "You're all set";
     const { done: count, total } = state.indexing;
     label = "Reading your files";
     fraction = total ? Math.max(0, Math.min(1, count / total)) : 0;
@@ -795,6 +1050,7 @@ function renderProgress() {
     time = `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
     note = "You can search right away: results fill in as DigUp reads your files, newest first.";
   } else if (state.activity === "finishing") {
+    title = "You're all set";
     const rest = progress.rest || state.rest || state.finishing;
     if (rest && rest.total > 0) {
       const files = rest.files || state.unfinished || 0;
@@ -818,32 +1074,60 @@ function renderProgress() {
       }
     }
     note = "Everything is searchable; long PDFs and documents are being read past their first pages.";
+  } else if ((state.pending || 0) > 0) {
+    title = "You're all set";
+    label = `${state.pending.toLocaleString()} ${state.pending === 1 ? "file" : "files"} waiting to be indexed`;
+    busy = true;
+    note = "Indexing will continue in the background. You can search by filename right away.";
   } else if (state.activity === "idle" || (state.activity === "starting" && state.searchable > 0 && !state.pending)) {
+    title = "You're all set";
     label = state.searchable ? `${state.searchable.toLocaleString()} ${state.searchable === 1 ? "file" : "files"} indexed` : "Up to date";
     done = true;
     note = "Search from the window, or press the shortcut in any app.";
-  } else if (state.activity === "failed") {
-    label = state.line || "Indexing stopped";
-    isError = true;
-    note = state.lastError || "Open Settings → Diagnostics to inspect what went wrong.";
   } else {
+    title = "Setting up DigUp…";
     label = "Looking at your folders";
     busy = true;
+    note = "Scanning your chosen folders to start the first indexing pass.";
   }
 
-  what.textContent = label;
-  left.textContent = time;
-  bar.hidden = showNpuTrack;
-  bar.className = "bar" + (busy ? " busy" : "") + (done ? " done" : "") + (isError ? " error" : "");
-  fill.style.width = busy || done || isError ? "" : `${Math.round(100 * Math.max(0, Math.min(1, fraction ?? 0)))}%`;
+  setText(titleEl, title);
+  setText(what, label);
+  setText(left, time);
+  if (bar.hidden !== showNpuTrack) bar.hidden = showNpuTrack;
+  const barCls = "bar" + (busy ? " busy" : "") + (done ? " done" : "") + (isWarn ? " warn" : "") + (isError ? " error" : "");
+  if (bar.className !== barCls) bar.className = barCls;
+  const pct = done ? 100 : (busy || isError || isWarn || fraction == null ? null : Math.round(100 * Math.max(0, Math.min(1, fraction))));
+  const nextWidth = busy || done || isError || isWarn ? "" : `${pct ?? 0}%`;
+  if (fill.style.width !== nextWidth) fill.style.width = nextWidth;
+  setAttr(bar, "aria-valuenow", pct);
+  setAttr(bar, "aria-valuetext", time ? `${label} (${time})` : label);
   renderNpuStageTrack(showNpuTrack ? model.stage : null);
-  noteEl.textContent = note;
-  noteEl.classList.toggle("error", isError);
-  if (actionsEl) actionsEl.hidden = !showRetry;
-  if (retryBtn) {
-    retryBtn.disabled = retryingModel;
-    retryBtn.textContent = retryingModel ? "Retrying…" : "Retry Download";
+
+  setText(noteEl, note);
+  if (noteEl.classList.contains("error") !== isError) noteEl.classList.toggle("error", isError);
+
+  const anyAction = showRetryModel || showRetryIdx || showResume || showDiag;
+  if (actionsEl && actionsEl.hidden !== !anyAction) actionsEl.hidden = !anyAction;
+  if (retryModelBtn) {
+    retryModelBtn.hidden = !showRetryModel;
+    retryModelBtn.disabled = retryingModel;
+    setText(retryModelBtn, retryingModel ? "Retrying…" : "Retry Download");
   }
+  if (retryIdxBtn) {
+    retryIdxBtn.hidden = !showRetryIdx;
+    retryIdxBtn.disabled = retryingIndex;
+    setText(retryIdxBtn, retryingIndex ? "Starting…" : retryIdxLabel);
+  }
+  if (resumeBtn) {
+    resumeBtn.hidden = !showResume;
+    resumeBtn.disabled = resumingIndex;
+    setText(resumeBtn, resumingIndex ? "Resuming…" : "Resume Indexing");
+  }
+  if (diagBtn) {
+    diagBtn.hidden = !showDiag;
+  }
+  syncReadyTimer();
 }
 
 $("retry-model")?.addEventListener("click", async () => {
@@ -859,6 +1143,41 @@ $("retry-model")?.addEventListener("click", async () => {
     retryingModel = false;
     renderProgress();
   }
+});
+
+$("retry-indexing")?.addEventListener("click", async () => {
+  if (retryingIndex) return;
+  retryingIndex = true;
+  clearPageError();
+  renderProgress();
+  try {
+    await invoke("index_now");
+  } catch (error) {
+    showPageError(error);
+  } finally {
+    retryingIndex = false;
+    renderProgress();
+  }
+});
+
+$("resume-indexing")?.addEventListener("click", async () => {
+  if (resumingIndex) return;
+  resumingIndex = true;
+  clearPageError();
+  renderProgress();
+  try {
+    await invoke("pause_indexing", { paused: false });
+  } catch (error) {
+    showPageError(error);
+  } finally {
+    resumingIndex = false;
+    renderProgress();
+  }
+});
+
+$("open-diagnostics")?.addEventListener("click", () => {
+  clearPageError();
+  invoke("open_settings").catch(showPageError);
 });
 
 /// The download's bytes a second over the last few seconds.
@@ -960,9 +1279,16 @@ tauri.event.listen("helper", ({ payload }) => {
   }
 });
 
-// This computer was timed: the folders' times are its own now.
+// This computer was timed: coalesce overlapping re-estimates for both folders and code folders.
 tauri.event.listen("speed", () => {
-  if (rows.length && estimatesStarted) estimate([...rows]);
+  if (rows.length && estimatesStarted) {
+    if (estimating > 0) pendingEstimateRerun = true;
+    else estimate([...rows]);
+  }
+  if (codeRows.length && codeEstimatesStarted) {
+    if (codeEstimating > 0) pendingCodeEstimateRerun = true;
+    else estimateCode([...codeRows]);
+  }
 });
 
 // MARK: The shortcut
@@ -978,6 +1304,7 @@ function showKeys(hotkey) {
 /// Where the shortcut lives on a desktop that keeps it itself (GNOME, KDE), or the command to give it (other Wayland
 /// desktops).
 function showShortcut(shortcut) {
+  const method = shortcut?.method;
   const notes = {
     gnome: "DigUp adds it to GNOME's keyboard shortcuts. To change it later: Settings → Keyboard → View and Customize " +
       "Shortcuts → Custom Shortcuts.",
@@ -985,42 +1312,118 @@ function showShortcut(shortcut) {
     by_hand: "This desktop doesn't let apps set their own shortcuts. To open the panel with one, add a shortcut in " +
       "its keyboard settings that runs:",
   };
-  const note = notes[shortcut?.method];
+  const byHand = method === "by_hand";
+  $("keys").hidden = byHand;
+  const note = notes[method];
   $("shortcut-note").hidden = !note;
   $("shortcut-note").textContent = note || "";
-  $("shortcut-command").hidden = shortcut?.method !== "by_hand";
+  const cmdRow = $("shortcut-command-row");
+  if (cmdRow) cmdRow.hidden = !byHand;
   $("shortcut-command").textContent = shortcut?.command || "";
-  $("change-shortcut").hidden = shortcut?.method !== "grab";
+  $("change-shortcut").hidden = method !== "grab";
 }
 
-function stopShortcutRecording() {
+async function copyTextNative(text) {
+  try {
+    await invoke("copy_text", { text });
+    return;
+  } catch {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    if (!ok) throw new Error("Could not copy to clipboard");
+  }
+}
+
+$("copy-shortcut-command")?.addEventListener("click", async () => {
+  const cmd = info.shortcut?.command || $("shortcut-command").textContent || "";
+  if (!cmd) return;
+  clearPageError();
+  const btn = $("copy-shortcut-command");
+  try {
+    await copyTextNative(cmd);
+    if (copyCmdTimer) clearTimeout(copyCmdTimer);
+    btn.textContent = "Copied!";
+    copyCmdTimer = setTimeout(() => {
+      copyCmdTimer = null;
+      btn.textContent = "Copy Command";
+    }, 1800);
+  } catch (error) {
+    showPageError(error);
+  }
+});
+
+function stopShortcutRecording(restoreFocus = false) {
   if (cancelShortcut) {
     const stop = cancelShortcut;
     cancelShortcut = null;
     stop();
   }
-  if ($("recording") && !$("recording").hidden && $("change-shortcut").hidden) {
-    $("recording").textContent = "";
-    $("recording").hidden = true;
-    if (info.shortcut?.method === "grab") $("change-shortcut").hidden = false;
+  const rec = $("recording");
+  if (rec) {
+    rec.textContent = "";
+    rec.hidden = true;
+  }
+  const btn = $("change-shortcut");
+  if (btn) {
+    btn.hidden = info.shortcut?.method !== "grab";
+    if (restoreFocus && !btn.hidden) btn.focus();
   }
 }
 
 // Where DigUp grabs the shortcut itself (Windows, X11), it can be changed here (shortcut.js).
 $("change-shortcut").addEventListener("click", () => {
-  stopShortcutRecording();
+  stopShortcutRecording(false);
+  clearPageError();
   $("change-shortcut").hidden = true;
   $("recording").hidden = false;
   cancelShortcut = recordShortcut((text) => { $("recording").textContent = text; }, (shown, problem) => {
     cancelShortcut = null;
     if (shown) showKeys(shown);
-    $("recording").textContent = problem || "";
-    $("recording").hidden = !problem;
-    $("change-shortcut").hidden = info.shortcut?.method !== "grab";
+    $("recording").textContent = "";
+    $("recording").hidden = true;
+    const btn = $("change-shortcut");
+    btn.hidden = info.shortcut?.method !== "grab";
+    if (problem) showPageError(problem);
+    if (!btn.hidden && PAGES[page] === "shortcut") btn.focus();
   }) || null;
 });
 
-window.addEventListener("beforeunload", stopShortcutRecording);
+// Keyboard shortcuts: Ctrl+W / Cmd+W closes window; Esc closes modal Choose Folders or dismisses page error.
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "w") {
+    event.preventDefault();
+    invoke("close_window").catch(() => {});
+    return;
+  }
+  if (event.key === "Escape" && !cancelShortcut) {
+    if (!firstTime && !saving) {
+      event.preventDefault();
+      invoke("close_window").catch(() => {});
+    } else if (!$("page-error").hidden && !loadFailed) {
+      event.preventDefault();
+      clearPageError();
+    }
+  }
+});
+
+window.addEventListener("beforeunload", () => {
+  stopShortcutRecording(false);
+  stopReadyTimer();
+  if (copyCmdTimer) {
+    clearTimeout(copyCmdTimer);
+    copyCmdTimer = null;
+  }
+});
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -1030,16 +1433,47 @@ function element(tag, className, text) {
 }
 
 async function start() {
+  loadingInfo = true;
+  loadFailed = false;
+  clearPageError();
+  renderFooter();
   try {
     info = await invoke(codeMode ? "code_setup_info" : "setup_info");
   } catch (error) {
-    showPageError(`Couldn't load setup info: ${error}`);
+    loadingInfo = false;
+    loadFailed = true;
+    renderFooter();
+    showPageError(`Couldn't load setup info: ${error}`, true);
     return;
   }
+  loadingInfo = false;
+  loadFailed = false;
+  clearPageError();
+
+  // Reset state cleanly so retrying start() is idempotent.
+  rows.length = 0;
+  estimates.clear();
+  open.clear();
+  showAll.clear();
+  codeRows.length = 0;
+  codeChosen.clear();
+  codeEstimates.clear();
+  estimatesStarted = false;
+  codeEstimatesStarted = false;
+  calibrated = false;
+  codeCalibrated = false;
+  codeSaved = false;
+  lastRenderedPage = -1;
+
   firstTime = !info.setUp;
-  if (firstTime && info.codeOffered?.length) PAGES = ["welcome", "folders", "code", "shortcut", "ready"];
+  PAGES = (firstTime && info.codeOffered?.length)
+    ? ["welcome", "folders", "code", "shortcut", "ready"]
+    : ["welcome", "folders", "shortcut", "ready"];
+  for (const folder of info.codeOffered || []) addCodeRow(folder);
+
   if (codeMode) {
-    $("folders").querySelector("h2").textContent = "Which code should DigUp search?";
+    const titleEl = $("folders-title") || $("folders").querySelector("h2");
+    if (titleEl) titleEl.textContent = "Which code should DigUp search?";
     $("folders-subtitle").textContent = "Pick the folders with your code, and open one to leave out some of its "
       + "repositories. DigUp reads what git keeps (not dependencies or build output) into an index of its own, so "
       + "code shows up only when you search for code.";
@@ -1053,25 +1487,24 @@ async function start() {
   for (const path of info.chosen || []) if (!rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(path);
   if (firstTime && !(info.chosen || []).length) {
     selection.chosen = (info.offered || []).filter((path) => info.auto || !/[\\/]Downloads$/i.test(path)).map(canon);
+    selection.skipped = [];
   } else {
     selection.chosen = (info.chosen || []).map(canon);
     selection.skipped = (info.skipped || []).map(canon);
   }
-  // A folder with some of its subfolders chosen or skipped starts open, so it shows which.
+  // A folder with any chosen or skipped descendant starts open, so it shows which.
   for (const row of rows) {
-    if ([...selection.chosen, ...selection.skipped].some((path) => same(parentOf(path), row))) open.add(key(row));
+    if ([...selection.chosen, ...selection.skipped].some((path) => inside(path, row))) open.add(key(row));
   }
   if (!codeMode) {
     if (!gotLiveModel) showModel(info.model);
     showKeys(info.hotkey);
     showShortcut(info.shortcut);
   }
-  if (!firstTime) page = 1;   // Choose Folders…: the folders, with Save
+  page = firstTime ? 0 : 1;   // Choose Folders…: the folders, with Save
   const asked = PAGES.indexOf(new URLSearchParams(location.search).get("page"));   // dev snapshots: ?page=folders
   if (asked >= 0) page = asked;
-  render();
-  // The time left changes between events.
-  setInterval(() => { if (PAGES[page] === "ready") renderProgress(); }, 1000);
+  render(false);
   if (info.auto) setTimeout(clickThrough, 500);
 }
 

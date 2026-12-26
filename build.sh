@@ -15,6 +15,8 @@ cd "$(dirname "$0")"
 APP_NAME="DigUp"
 # ".noindex" keeps Spotlight (and the Apps list) from showing this staging copy.
 APP="build.noindex/$APP_NAME.app"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 
 # Use full Xcode's toolchain when it's installed, even if xcode-select points at the Command Line Tools.
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app ]]; then
@@ -25,8 +27,7 @@ fi
 scripts/build-llama.sh
 
 # Both executables: the app, and the `digup` CLI, which the app runs as its indexing helper and query encoder.
-swift build -c release --product DigUpApp
-swift build -c release --product digup
+swift build -c release
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
 # The app icon ("One space", moss; Resources/AppIcon/README.md): macOS 26 draws the layered AppIcon.icon (compiled into
@@ -40,9 +41,12 @@ cp "$BIN_DIR/DigUpApp" "$APP/Contents/MacOS/$APP_NAME"
 # The indexing helper lives in Helpers/: next to DigUp in MacOS/ it would collide on a case-insensitive disk.
 cp "$BIN_DIR/digup" "$APP/Contents/Helpers/digup"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-xcrun actool --compile "$APP/Contents/Resources" --platform macosx --target-device mac --minimum-deployment-target 14.0 \
-  --app-icon AppIcon --output-partial-info-plist "$(mktemp -d)/AppIcon.plist" --enable-on-demand-resources NO \
-  --development-region en "$PWD/Resources/AppIcon/AppIcon.icon" > /dev/null
+if ! xcrun actool --compile "$APP/Contents/Resources" --platform macosx --target-device mac --minimum-deployment-target 14.0 \
+  --app-icon AppIcon --output-partial-info-plist "$TMP/AppIcon.plist" --enable-on-demand-resources NO \
+  --development-region en "$PWD/Resources/AppIcon/AppIcon.icon" > "$TMP/actool.log" 2>&1; then
+  cat "$TMP/actool.log" >&2
+  exit 1
+fi
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"   # over actool's plainer fallback: ours has simplified 16 and 32 px
 cp Resources/Acknowledgements.txt "$APP/Contents/Resources/Acknowledgements.txt"
 cp Resources/AppIcon/tray.png Resources/AppIcon/tray-dim.png Resources/AppIcon/tray-paused.png "$APP/Contents/Resources/"   # the menubar's logo
@@ -55,17 +59,21 @@ ditto .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sp
 for part in XPCServices Headers PrivateHeaders Modules; do rm -rf "${FW:?}/$part" "${FW:?}/Versions/B/$part"; done
 
 PLIST="$APP/Contents/Info.plist"
-[[ -n "${BUNDLE_ID:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PLIST"
-[[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
-[[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLIST"
-[[ -n "${SPARKLE_FEED:-}" ]] && /usr/libexec/PlistBuddy -c "Set :SUFeedURL $SPARKLE_FEED" "$PLIST"
-[[ -n "${SPARKLE_KEY:-}" ]] && { /usr/libexec/PlistBuddy -c "Delete :SUPublicEDKey" "$PLIST" 2>/dev/null || true
-                                 /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $SPARKLE_KEY" "$PLIST"; }
+[[ -n "${BUNDLE_ID:-}" ]] && plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$PLIST"
+[[ -n "${VERSION:-}" ]] && plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+[[ -n "${BUILD_NUMBER:-}" ]] && plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$PLIST"
+[[ -n "${SPARKLE_FEED:-}" ]] && plutil -replace SUFeedURL -string "$SPARKLE_FEED" "$PLIST"
+[[ -n "${SPARKLE_KEY:-}" ]] && plutil -replace SUPublicEDKey -string "$SPARKLE_KEY" "$PLIST"
 
 # Nested code first, then the bundle. The helper needs no entitlements: llama.cpp compiles its Metal shaders at run
 # time through Metal's own compiler service, which the hardened runtime allows (checked 2026-10-08). The app's one
 # entitlement lets it ask QuickTime Player to open a recording at a moment.
-IDENTITY="${SIGN_ID:-$( [[ -f .sign-id ]] && head -1 .sign-id || echo - )}"
+RAW_IDENTITY="${SIGN_ID:-}"
+if [[ -z "$RAW_IDENTITY" && -f .sign-id ]]; then
+  RAW_IDENTITY=$(head -1 .sign-id)
+fi
+IDENTITY=$(printf '%s' "$RAW_IDENTITY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+IDENTITY="${IDENTITY:--}"
 TIMESTAMP=$([[ "${RELEASE:-}" == 1 ]] && echo --timestamp || echo --timestamp=none)
 codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP "$APP/Contents/Helpers/digup"
 # Sparkle comes ad-hoc signed: its helpers, then the framework, with this identity (the app may only load code signed
@@ -77,9 +85,9 @@ done
 # builds (from source, without a signing identity) may load it anyway. Signed builds and releases keep validation.
 ENTITLEMENTS=Resources/DigUp.entitlements
 if [[ "$IDENTITY" == - ]]; then
-  ENTITLEMENTS="$(mktemp -d)/DigUp.entitlements"
+  ENTITLEMENTS="$TMP/DigUp.entitlements"
   cp Resources/DigUp.entitlements "$ENTITLEMENTS"
-  /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ENTITLEMENTS"
+  plutil -replace 'com\.apple\.security\.cs\.disable-library-validation' -bool true "$ENTITLEMENTS"
 fi
 codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --entitlements "$ENTITLEMENTS" "$APP"
 echo "Signed $([[ "$IDENTITY" == - ]] && echo ad-hoc || echo "with \"$IDENTITY\"") (hardened runtime)"

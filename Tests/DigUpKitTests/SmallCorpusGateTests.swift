@@ -47,4 +47,44 @@ import Testing
         let found = try searcher.search("something described elsewhere", queryVector: query)
         #expect(found.map(\.path) == ["/small/photo-7.jpg"])
     }
+
+    @Test func smallMinorityModalityInLargeCorpusDoesNotBypassZGate() throws {
+        // 20 images + 2 text docs: global effectiveScaleCount = 22 >= 8, so the 2 text docs must NOT bypass zGate
+        // just because the text modality alone has < 8 vectors.
+        let store = try IndexStore(directory: folder.appendingPathComponent("mixed-large"))
+        var query = [Float](repeating: 0, count: Vectors.dimension)
+        query[0] = 1
+        func makeVec(_ cosine: Float) -> [Float] {
+            var v = [Float](repeating: 0, count: Vectors.dimension)
+            v[0] = cosine
+            v[1] = max(0, 1 - cosine * cosine).squareRoot()
+            return v
+        }
+        try store.db.transaction {
+            for idx in 0..<20 {
+                let id = try store.insert(Candidate(path: "/big/img-\(idx).jpg", kind: .image, size: 1, mtime: 1,
+                                                    inode: UInt64(idx + 1), device: 1))
+                try store.addSegment(file: id, kind: .image, modality: .image, vector: makeVec(0.70))
+            }
+            for idx in 0..<2 {
+                let id = try store.insert(Candidate(path: "/big/doc-\(idx).txt", kind: .doc, size: 1, mtime: 1,
+                                                    inode: UInt64(100 + idx), device: 1))
+                // Cosine 0.65 is >= smallCorpusFloor (0.60), yet below the corpus mean (0.70) so z < 0.
+                try store.addSegment(file: id, kind: .chunk, modality: .text, loc: 1, text: "quarterly ledger notes",
+                                     vector: makeVec(0.65))
+            }
+        }
+        let searcher = try Searcher(store: store)
+        let hits = try searcher.search("sunset mountain", queryVector: query)
+        #expect(hits.isEmpty)
+    }
+
+    @Test func smallCorpusMultipleHitsKeepCosineOrderAndMeaningSegment() throws {
+        // Three files all above smallCorpusFloor (0.600): lowest has z <= 0, yet ordering must strictly follow cosine
+        // and `useMeaning` must point at the semantic segment rather than falling back to `.name`.
+        let (searcher, query) = try cosineIndex([0.90, 0.80, 0.70], in: "order")
+        let hits = try searcher.search("unrelated words", queryVector: query)
+        #expect(hits.map(\.path) == ["/small/photo-0.jpg", "/small/photo-1.jpg", "/small/photo-2.jpg"])
+        #expect(hits.allSatisfy { $0.segment == .image && $0.score > 0 })
+    }
 }

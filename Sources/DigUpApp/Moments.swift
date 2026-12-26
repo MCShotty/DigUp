@@ -13,13 +13,15 @@ import SwiftUI
 extension ResultRow {
     /// The PDF page that matched (1-based).
     var page: Int? {
-        guard kind == .pdf, segment == .page || segment == .pageImage, let loc else { return nil }
+        guard kind == .pdf, segment == .page || segment == .pageImage, let loc, loc.isFinite else { return nil }
         return Int(loc)
     }
 
     /// Seconds into a recording where the match starts.
     var moment: Double? {
-        guard kind == .video || kind == .audio, segment == .frame || segment == .audio else { return nil }
+        guard kind == .video || kind == .audio, segment == .frame || segment == .audio, let loc, loc.isFinite else {
+            return nil
+        }
         return loc
     }
 
@@ -51,7 +53,8 @@ extension ResultRow {
     /// The line a code result opens at: where the name is defined or the query's words are, else where its stretch
     /// starts (a notebook's at its top: editors can't be told a cell).
     var codeLine: Int {
-        segment == .lines ? max(1, Int(focus ?? loc ?? 1)) : 1
+        guard segment == .lines, let line = focus ?? loc, line.isFinite else { return 1 }
+        return max(1, Int(line))
     }
 }
 
@@ -188,9 +191,10 @@ enum Opener {
                 end tell
             end run
             """
+        let millis = seconds.isFinite && seconds > 0 ? Int(min(seconds, 360_000_000) * 1000) : 0
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script, url.path, String(Int(seconds * 1000))]
+        process.arguments = ["-e", script, url.path, String(millis)]
         let errors = Pipe(), output = Pipe()
         process.standardError = errors
         process.standardOutput = output
@@ -230,16 +234,26 @@ final class PreviewPlayback {
     private(set) var time: Double = 0
     @ObservationIgnored private(set) var player: AVPlayer?
     @ObservationIgnored private var observer: Any?
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var ended = false
+    @ObservationIgnored private var generation = 0
     /// Debug runs keep quiet.
     @ObservationIgnored var muted = false
 
     func isCurrent(_ row: ResultRow) -> Bool { playingKey == row.previewKey }
 
-    /// Play/pause for this row; a different row starts from its moment.
+    /// Play/pause for this row; a different row (or one that reached the end) starts from its moment.
     func toggle(_ row: ResultRow) {
         if isCurrent(row), let player {
-            if isPlaying { player.pause() } else { player.play() }
-            isPlaying.toggle()
+            if isPlaying {
+                player.pause()
+                isPlaying = false
+            } else if ended {
+                play(row)
+            } else {
+                player.play()
+                isPlaying = true
+            }
             return
         }
         play(row)
@@ -247,9 +261,23 @@ final class PreviewPlayback {
 
     func play(_ row: ResultRow) {
         stop()
-        let player = AVPlayer(url: row.url)
+        generation += 1
+        let current = generation
+        let item = AVPlayerItem(url: row.url)
+        let player = AVPlayer(playerItem: item)
         player.isMuted = muted
-        let start = CMTime(seconds: row.moment ?? 0, preferredTimescale: 600)
+        let moment = (row.moment.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }) ?? 0
+        let start = CMTime(seconds: moment, preferredTimescale: 600)
+        ended = false
+        endObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == current else { return }
+                self.isPlaying = false
+                self.ended = true
+            }
+        }
         player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
             guard finished else { return }
             DispatchQueue.main.async {
@@ -260,16 +288,22 @@ final class PreviewPlayback {
         }
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
                                                   queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.time = time.seconds }
+            let seconds = time.seconds
+            guard seconds.isFinite, seconds >= 0 else { return }
+            MainActor.assumeIsolated { self?.time = seconds }
         }
         self.player = player
         playingKey = row.previewKey
-        time = row.moment ?? 0
+        time = moment
         isPlaying = true
-        log("preview: playing \(row.name) from \(ResultRow.clock(row.moment ?? 0))")
+        log("preview: playing \(row.name) from \(ResultRow.clock(moment))")
     }
 
     func stop() {
+        generation += 1
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        ended = false
         guard let player else { return }
         player.pause()
         if let observer { player.removeTimeObserver(observer) }

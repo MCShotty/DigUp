@@ -9,6 +9,7 @@ build.noindex/
 
 # Python: the reference worker's environment
 worker/.venv/
+worker/intel-npu/.venv/
 __pycache__/
 *.pyc
 

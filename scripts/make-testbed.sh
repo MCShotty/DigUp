@@ -69,7 +69,7 @@ cat > "$TB/README.md" <<'EOF'
 # DigUp testbed
 
 A sandbox for testing DigUp. Delete it whenever you like: `rm -rf ~/DigUpTestbed`.
-Rebuild it with `scripts/make-testbed.sh` in the emgemma_app repo.
+Rebuild it with `scripts/make-testbed.sh` in the DigUp repo.
 
 - `real/`: APFS clones of a random sample of your own files (screenshots, images, PDFs, docs, videos, audio).
   Clones share disk blocks with the originals, so they take no extra space; deleting them never touches the

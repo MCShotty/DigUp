@@ -11,9 +11,9 @@ import WinSDK
 /// screenshots, and stayed there), and all of it goes back to the system when this process exits.
 ///
 /// Protocol: one command per line on stdin, one JSON event per line on stdout.
-///   stdin:  sync | sync code | stop | backfill on | backfill off      (EOF = stop)
-///   stdout: {"event": "missing" | "pruned" | "scanning" | "sync" | "file" | "rest" | "summary" | "waiting" | "idle" | "error" |
-///            "exit", ...}; events about the code index say "code": true
+///   stdin:  sync | sync code | retry failed | retry failed code | stop | backfill on | backfill off   (EOF = stop)
+///   stdout: {"event": "missing" | "pruned" | "scanning" | "sync" | "requeued" | "file" | "rest" | "summary" |
+///            "waiting" | "idle" | "error" | "exit", ...}; events about the code index say "code": true
 ///
 /// The loop: sync, index what the sync just queued (if it's a few files: new files go first, on any power source),
 /// then the backfill if allowed; then the code index the same way (`--code-root`: its own sync, asked for with
@@ -50,17 +50,21 @@ final class IndexService: @unchecked Sendable {
     /// A pass's progress by index (code or not): files done and the total so far, across the runs a pass takes (a sync
     /// between runs adds files and must not start the apps' bar over). Cleared when the index goes idle.
     private var pass: [Bool: (done: Int, total: Int)] = [:]
+    /// Files committed per index since the last idle `PRAGMA optimize` + passive WAL checkpoint.
+    private var committedSinceMaintain: [Bool: Int] = [:]
     private let linger: Double
 
     private let lock = NSLock()
     private var syncRequested = true       // the first thing it does
     private var codeSyncRequested = true
+    private var retryFailedRequested = false
+    private var retryCodeFailedRequested = false
     private var stopRequested = false
     private var backfillAllowed: Bool
-    /// A sync asked for while files are being indexed waits until then. A crawl of a big folder can take minutes, and
-    /// a folder that keeps changing asks for the next one meanwhile: yielding at once, every pass went back to crawling
-    /// before a single file was read. Indexing gets at least as long as the sync before it (2 s at the least).
-    private var yieldAt = Date.distantPast
+    /// A sync asked for while files are being indexed waits until then, tracked per index (`false` main, `true` code)
+    /// so a quick code sync never clobbers a long main sync's cooldown. Indexing gets at least as long as the sync
+    /// before it (2 s at the least).
+    private var yieldAt: [Bool: Date] = [:]
     private let wake = DispatchSemaphore(value: 0)
 
     init(main: Part, code: Part?, folder: URL, model: SharedEmbedder, modelReady: @escaping () -> Bool,
@@ -109,6 +113,9 @@ final class IndexService: @unchecked Sendable {
             if lock.withLock({ () -> Bool in defer { syncRequested = false }; return syncRequested }) {
                 sync(main, into: &newFiles)
             }
+            if lock.withLock({ () -> Bool in defer { retryFailedRequested = false }; return retryFailedRequested }) {
+                retryFailed(main, into: &newFiles)
+            }
             if lock.withLock({ stopRequested }) { break }
             // The code folders are crawled with the first sync, so their counts show from the start (a big first pass
             // of the main index takes hours); their files are read once the main index has nothing waiting, below.
@@ -117,6 +124,13 @@ final class IndexService: @unchecked Sendable {
                 if lock.withLock({ () -> Bool in defer { codeSyncRequested = false }; return codeSyncRequested }) {
                     sync(code, into: &newCode)
                 }
+            }
+            if let code {
+                if lock.withLock({ () -> Bool in defer { retryCodeFailedRequested = false }; return retryCodeFailedRequested }) {
+                    retryFailed(code, into: &newCode)
+                }
+            } else {
+                lock.withLock { retryCodeFailedRequested = false }
             }
             if lock.withLock({ stopRequested }) { break }
             guard modelReady() else {
@@ -133,13 +147,16 @@ final class IndexService: @unchecked Sendable {
             if (try? main.store.pendingCount()) ?? 0 > 0, lock.withLock({ backfillAllowed }) {
                 guard run(main, only: nil) else { failed = true; break }
                 if lock.withLock({ stopRequested }) { break }
-                if lock.withLock({ syncRequested }) { continue }
+                if lock.withLock({ syncRequested || retryFailedRequested }) { continue }
             }
             // The code index once the main one has nothing waiting: its own sync (code changes come in a while after
             // they settle), what it just queued at once, the rest under the backfill's rules.
             if let code, (try? main.store.pendingCount()) ?? 1 == 0 || !lock.withLock({ backfillAllowed }) {
                 if lock.withLock({ () -> Bool in defer { codeSyncRequested = false }; return codeSyncRequested }) {
                     sync(code, into: &newCode)
+                }
+                if lock.withLock({ () -> Bool in defer { retryCodeFailedRequested = false }; return retryCodeFailedRequested }) {
+                    retryFailed(code, into: &newCode)
                 }
                 if lock.withLock({ stopRequested }) { break }
                 if !newCode.isEmpty {
@@ -151,7 +168,9 @@ final class IndexService: @unchecked Sendable {
                 if (try? code.store.pendingCount()) ?? 0 > 0, lock.withLock({ backfillAllowed }) {
                     guard run(code, only: nil) else { failed = true; break }
                     if lock.withLock({ stopRequested }) { break }
-                    if lock.withLock({ syncRequested || codeSyncRequested }) { continue }
+                    if lock.withLock({ syncRequested || codeSyncRequested || retryFailedRequested || retryCodeFailedRequested }) {
+                        continue
+                    }
                 }
             }
             // Once nothing is waiting: the rest of long PDFs and documents, the same way.
@@ -159,10 +178,24 @@ final class IndexService: @unchecked Sendable {
                (try? code?.store.pendingCount() ?? 0) ?? 1 == 0, (try? main.store.unfinishedCount().files) ?? 0 > 0 {
                 guard finishLongFiles() else { failed = true; break }
                 if lock.withLock({ stopRequested }) { break }
-                if lock.withLock({ syncRequested || codeSyncRequested }) { continue }
+                if lock.withLock({ syncRequested || codeSyncRequested || retryFailedRequested || retryCodeFailedRequested }) {
+                    continue
+                }
             }
             if lock.withLock({ stopRequested }) { break }
-            if lock.withLock({ syncRequested }) || (code != nil && lock.withLock({ codeSyncRequested })) { continue }
+            let hasPendingCommand = lock.withLock {
+                syncRequested || retryFailedRequested
+                    || (code != nil && (codeSyncRequested || retryCodeFailedRequested))
+            }
+            if hasPendingCommand || !newFiles.isEmpty || (code != nil && !newCode.isEmpty) { continue }
+            // Re-check backfill work so a `backfill off` → `backfill on` race right after yielding never emits a false
+            // "idle" or exits with pending/unfinished files still queued.
+            if lock.withLock({ backfillAllowed }),
+               parts.contains(where: { (try? $0.store.pendingCount()) ?? 0 > 0 })
+                   || (try? main.store.unfinishedCount().files) ?? 0 > 0 {
+                continue
+            }
+            maintainIdleDatabases()
             pass = [:]   // the pass is over: the next one counts from zero
             emitCounts("idle")
             // Nothing warm to keep around: leave now. Else wait a little for more work.
@@ -178,10 +211,23 @@ final class IndexService: @unchecked Sendable {
         model.close()
     }
 
+    /// Runs non-blocking SQLite maintenance (`PRAGMA optimize` and passive WAL checkpoint) before idling after large
+    /// indexing passes so planner statistics stay fresh and `-wal` frames fold back without stalling readers.
+    private func maintainIdleDatabases() {
+        for part in parts where (committedSinceMaintain[part.code] ?? 0) >= 100 {
+            committedSinceMaintain[part.code] = 0
+            try? part.store.db.execute("PRAGMA optimize;")
+            try? part.store.db.query("PRAGMA wal_checkpoint(PASSIVE)") { _ in }
+        }
+    }
+
     /// New files a run stopped before (a sync or stop came first): kept for the next round. Done: anything still
     /// pending joins the backfill.
     private func left(_ part: Part, of files: Set<Int64>) -> Set<Int64> {
-        let yielded = lock.withLock { syncRequested || stopRequested || (part.code && codeSyncRequested) }
+        let yielded = lock.withLock {
+            syncRequested || stopRequested || retryFailedRequested
+                || (part.code && (codeSyncRequested || retryCodeFailedRequested))
+        }
         return yielded ? Set((try? part.store.pending(limit: nil, only: files).map(\.id)) ?? []) : []
     }
 
@@ -198,7 +244,9 @@ final class IndexService: @unchecked Sendable {
     /// No process has this id now.
     private static func isGone(_ pid: Int32) -> Bool {
         #if os(Windows)
-        guard let process = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, DWORD(pid)) else { return true }
+        guard let process = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, DWORD(pid)) else {
+            return GetLastError() != DWORD(ERROR_ACCESS_DENIED)
+        }
         defer { CloseHandle(process) }
         var code: DWORD = 0
         return GetExitCodeProcess(process, &code) && code != 259   // STILL_ACTIVE
@@ -221,11 +269,24 @@ final class IndexService: @unchecked Sendable {
         return available
     }
 
+    private func retryFailed(_ part: Part, into newFiles: inout Set<Int64>) {
+        do {
+            _ = availableRoots(part)
+            let result = try part.store.requeueFailed()
+            if result.requeued > 0, result.ids.count <= newFilesLimit {
+                newFiles.formUnion(result.ids)
+            }
+            emit(["event": "requeued", "count": result.requeued, "code": part.code])
+        } catch {
+            emit(["event": "error", "message": "retry failed: \(error)", "code": part.code])
+        }
+    }
+
     private func sync(_ part: Part, into newFiles: inout Set<Int64>) {
         let started = Date()
         defer {
             let took = Date().timeIntervalSince(started)
-            lock.withLock { yieldAt = Date() + max(took, 2) }
+            lock.withLock { yieldAt[part.code] = Date() + max(took, 2) }
         }
         do {
             let roots = availableRoots(part)
@@ -255,16 +316,28 @@ final class IndexService: @unchecked Sendable {
     private func run(_ part: Part, only ids: Set<Int64>?) -> Bool {
         let started = Date()
         let isNew = ids != nil
-        // Cumulative over the pass: what earlier runs did, plus everything pending now (what a sync just added too).
+        // Cumulative over the pass: what earlier runs did, plus everything pending now (or just the new burst when
+        // backfill is paused/on battery so the bar never flashes `1 / 10001` before going idle).
         var soFar = pass[part.code] ?? (done: 0, total: 0)
-        soFar.total = max(soFar.total, soFar.done + ((try? part.store.pendingCount()) ?? 0))
+        let pendingTotal: Int
+        if let ids, !lock.withLock({ backfillAllowed }) {
+            pendingTotal = ids.count
+        } else {
+            pendingTotal = (try? part.store.pendingCount()) ?? 0
+        }
+        soFar.total = max(soFar.total, soFar.done + pendingTotal)
         var doneThisRun = 0
-        defer { pass[part.code] = (done: soFar.done + doneThisRun, total: soFar.total) }
+        defer {
+            pass[part.code] = (done: soFar.done + doneThisRun, total: soFar.total)
+            committedSinceMaintain[part.code, default: 0] += doneThisRun
+        }
         do {
             let states = try part.indexer.run(only: ids, shouldStop: { [self] in
                 lock.withLock {
-                    stopRequested || (!isNew && !backfillAllowed)
-                        || Date() >= yieldAt && (syncRequested || part.code && codeSyncRequested)
+                    let canYield = Date() >= (yieldAt[part.code] ?? .distantPast)
+                    return stopRequested || (!isNew && !backfillAllowed)
+                        || retryFailedRequested || (part.code && retryCodeFailedRequested)
+                        || (canYield && (syncRequested || (part.code && codeSyncRequested)))
                 }
             }, onStart: { file in
                 emit(["event": "reading", "path": file.path, "kind": file.kind.rawValue, "code": part.code])
@@ -293,8 +366,10 @@ final class IndexService: @unchecked Sendable {
         do {
             let states = try main.indexer.finishLongFiles(shouldStop: { [self] in
                 lock.withLock {
-                    stopRequested || !backfillAllowed
-                        || Date() >= yieldAt && (syncRequested || codeSyncRequested && code != nil)
+                    let canYield = Date() >= (yieldAt[false] ?? .distantPast)
+                    return stopRequested || !backfillAllowed
+                        || retryFailedRequested || (code != nil && retryCodeFailedRequested)
+                        || (canYield && (syncRequested || (codeSyncRequested && code != nil)))
                 }
             }, onStart: { file in
                 emit(["event": "reading", "path": file.path, "kind": file.kind.rawValue, "code": false])
@@ -302,6 +377,8 @@ final class IndexService: @unchecked Sendable {
                 emit(["event": "rest", "done": step.done, "total": step.total, "files": step.files, "path": step.path,
                       "kind": step.kind.rawValue, "state": step.state, "seconds": step.seconds, "note": step.note ?? ""])
             })
+            let finishedCount = states.values.reduce(0, +)
+            committedSinceMaintain[false, default: 0] += finishedCount
             if !states.isEmpty {
                 emit(["event": "summary", "rest": true, "states": states,
                       "ms": Int(Date().timeIntervalSince(started) * 1000)])
@@ -317,11 +394,12 @@ final class IndexService: @unchecked Sendable {
     private func waitForWork() -> Bool {
         let deadline = DispatchTime.now() + linger
         while wake.wait(timeout: deadline) == .success {
-            let (sync, codeSync, stop, backfill) = lock.withLock {
-                (syncRequested, codeSyncRequested, stopRequested, backfillAllowed)
+            let (sync, codeSync, retry, retryCode, stop, backfill) = lock.withLock {
+                (syncRequested, codeSyncRequested, retryFailedRequested, retryCodeFailedRequested,
+                 stopRequested, backfillAllowed)
             }
             if stop { return false }
-            if sync || codeSync && code != nil { return true }
+            if sync || (codeSync && code != nil) || retry || (retryCode && code != nil) { return true }
             if backfill, parts.contains(where: { (try? $0.store.pendingCount()) ?? 0 > 0 })
                 || (try? main.store.unfinishedCount().files) ?? 0 > 0 {
                 return true
@@ -336,6 +414,8 @@ final class IndexService: @unchecked Sendable {
                 switch line.trimmingCharacters(in: .whitespaces) {
                 case "sync": syncRequested = true
                 case "sync code": codeSyncRequested = true
+                case "retry failed": retryFailedRequested = true
+                case "retry failed code": retryCodeFailedRequested = true
                 case "stop": stopRequested = true
                 case "backfill on": backfillAllowed = true
                 case "backfill off": backfillAllowed = false

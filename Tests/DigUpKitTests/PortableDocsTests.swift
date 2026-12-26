@@ -152,7 +152,11 @@ import Testing
         #expect(FileSystem.win32Path("C:/Users/me/docs/") == "\\\\?\\C:\\Users\\me\\docs")
         #expect(FileSystem.win32Path("/C:/Users/me/docs/") == "\\\\?\\C:\\Users\\me\\docs")
         #expect(FileSystem.win32Path("C:/") == "\\\\?\\C:\\")
+        #expect(FileSystem.win32Path("C:") == "\\\\?\\C:\\")
+        #expect(FileSystem.win32Path("/C:") == "\\\\?\\C:\\")
+        #expect(FileSystem.win32Path("\\\\?\\C:") == "\\\\?\\C:\\")
         #expect(FileSystem.win32Path("\\\\server\\share\\dir\\") == "\\\\?\\UNC\\server\\share\\dir")
+        #expect(FileSystem.win32Path("\\\\?\\unc\\server\\share\\a\\..\\b\\") == "\\\\?\\UNC\\server\\share\\b")
         #expect(FileSystem.win32Path("\\\\?\\C:\\a\\b\\..\\c\\") == "\\\\?\\C:\\a\\c")
         #expect(FileSystem.win32SearchPattern("C:/") == "\\\\?\\C:\\*")
         #expect(FileSystem.win32SearchPattern("C:/Users/me/") == "\\\\?\\C:\\Users\\me\\*")
@@ -184,6 +188,103 @@ import Testing
         #endif
     }
     #endif
+
+    @Test func rtfBinControlWordNonBreakingHyphenAndOutputCap() {
+        // Unbalanced braces inside \binN (both in skipped \pict groups and normal text) must not break brace depth.
+        // 6 `}` are consumed as \bin6 payload; the 7th `}` closes the `{\pict ...}` group before `After`.
+        #expect(RTF.text("{\\rtf1 Before{\\pict\\bin6 }}}}}}}After}") == "BeforeAfter")
+        #expect(RTF.text("{\\rtf1 A\\bin4 }}}}B}") == "AB")
+        #expect(RTF.text("{\\rtf1 well\\_known}") == "well-known")
+
+        // Oversized RTF output must be capped at OfficeText.maxCharacters.
+        let oversized = "{\\rtf1 " + String(repeating: "a", count: OfficeText.maxCharacters + 2048) + "}"
+        let extracted = RTF.text(oversized)
+        #expect(extracted.utf8.count <= OfficeText.maxCharacters)
+    }
+
+    @Test func encryptedZipEntryThrowsLockedAndTrailingGarbageRejected() throws {
+        // Craft a minimal zip with bit-0 (encrypted) set on its entry.
+        let valid = try zip(named: "enc.docx", entry: "word/document.xml", Array("<w:document/>".utf8))
+        var bytes = Array(try Data(contentsOf: valid))
+        // Local file header general-purpose flags are at offset 6; central directory flags at CD+8.
+        bytes[6] |= 0x01
+        for i in 0..<(bytes.count - 10) {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4B, bytes[i + 2] == 0x01, bytes[i + 3] == 0x02 {
+                bytes[i + 8] |= 0x01
+            }
+        }
+        let encURL = folder.appendingPathComponent("zip-encrypted.docx")
+        try Data(bytes).write(to: encURL)
+        do {
+            _ = try ZipArchive(encURL).data("word/document.xml")
+            Issue.record("expected encrypted zip entry to throw ExtractError.locked")
+        } catch let error as ExtractError {
+            #expect("\(error)" == "password-protected")
+        }
+
+        // Trailing bytes past EOCD comment length must be rejected.
+        var trailing = try Data(contentsOf: valid)
+        trailing.append(contentsOf: [0x00, 0x01, 0x02, 0x03])
+        let badEocd = folder.appendingPathComponent("bad-eocd.docx")
+        try trailing.write(to: badEocd)
+        #expect(throws: ExtractError.self) { _ = try ZipArchive(badEocd) }
+    }
+
+    @Test func portableDocxResolvesMainPartViaRelsAndIncludesFootnotes() throws {
+        let url = folder.appendingPathComponent("custom-part.docx")
+        try OfficeFiles.zip([
+            ("_rels/.rels", """
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1"
+                    Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+                    Target="word/main.xml"/>
+                </Relationships>
+                """),
+            ("word/_rels/main.xml.rels", """
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId2"
+                    Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+                    Target="footnotes.xml"/>
+                </Relationships>
+                """),
+            ("word/main.xml", "<w:document><w:body><w:p><w:r><w:t>Main body</w:t></w:r></w:p></w:body></w:document>"),
+            ("word/footnotes.xml", "<w:footnotes><w:footnote><w:p><w:r><w:t>Footnote detail</w:t></w:r></w:p></w:footnote></w:footnotes>"),
+        ], to: url)
+        let text = try DocExtractor.text(of: url)
+        #expect(text.contains("Main body"))
+        #expect(text.contains("Footnote detail"))
+    }
+
+    @Test func codeExtractorHandlesUtf16BomCappedReadAndRepoTitleNormalization() throws {
+        // UTF-16LE BOM script must decode as text rather than failing the binary NUL check.
+        let ps1 = folder.appendingPathComponent("script.ps1")
+        var utf16 = Data([0xFF, 0xFE])
+        for unit in "Write-Host 'ok'\n".utf16 {
+            var le = unit.littleEndian
+            withUnsafeBytes(of: &le) { utf16.append(contentsOf: $0) }
+        }
+        try utf16.write(to: ps1)
+        let readFile = try CodeExtractor.read(ps1, options: IndexOptions())
+        #expect(readFile.pieces.first?.text == "Write-Host 'ok'")
+
+        // UTF-8 BOM must be stripped from line 1.
+        let utf8Bom = folder.appendingPathComponent("bom.swift")
+        try (Data([0xEF, 0xBB, 0xBF]) + Data("// header\nlet x = 1\n".utf8)).write(to: utf8Bom)
+        let bomFile = try CodeExtractor.read(utf8Bom, options: IndexOptions())
+        #expect(bomFile.pieces.first?.text.hasPrefix("// header") == true)
+
+        // Capped read rejects oversized files before loading the entire file.
+        let big = folder.appendingPathComponent("big.swift")
+        try Data(repeating: 0x61, count: 2048).write(to: big)
+        var smallOpts = IndexOptions()
+        smallOpts.maxCodeBytes = 512
+        #expect(throws: ExtractError.self) { _ = try CodeExtractor.read(big, options: smallOpts) }
+
+        // Windows backslashes and double slashes in repoTitle normalize cleanly.
+        #expect(CodeExtractor.repoTitle(of: "C:\\myrepo\\src\\a.py", inRepo: "C:/myrepo") == "myrepo/src/a.py")
+        #expect(CodeExtractor.repoTitle(of: "/Users/me//billing/payments/retry.py", inRepo: "/Users/me/billing")
+                == "billing/payments/retry.py")
+    }
 
     #if !canImport(CryptoKit)
     @Test func portableSHA256MatchesAcrossChunkBoundaries() {

@@ -63,9 +63,10 @@ enum Estimates {
         let paths = folders.map(\.path)
         process.terminationHandler = { process in
             let status = process.terminationStatus
+            let terminated = process.terminationReason == .uncaughtSignal
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {   // after the last lines are read
                 let left = paths.filter { !reported.contains($0) }
-                guard !left.isEmpty else { return }
+                guard !left.isEmpty, !terminated else { return }
                 log("estimate: the helper stopped (\(status)) before \(left.count) folders")
                 MainActor.assumeIsolated {
                     for folder in left {
@@ -78,7 +79,15 @@ enum Estimates {
         do {
             try process.run()
         } catch {
+            output.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            try? output.fileHandleForReading.close()
+            try? output.fileHandleForWriting.close()
             log("estimate: can't run the helper: \(error)")
+            for folder in paths {
+                update(FolderEstimate(folder: folder, seconds: 0, files: [:], pdfPages: 0, audioSeconds: 0,
+                                      videoSeconds: 0, readable: true, failed: true))
+            }
             return nil
         }
         return process

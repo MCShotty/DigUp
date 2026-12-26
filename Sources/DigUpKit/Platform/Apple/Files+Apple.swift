@@ -22,14 +22,14 @@ extension Rules {
         }
         if docExtensions.contains(ext) { return .index(.doc) }
         if codeExtensions.contains(ext) { return options.includeCode ? .index(.doc) : .skip("code or data file") }
-        guard let type else { return .ignore }
-        if type.conforms(to: .sourceCode) || type.conforms(to: .script) {
+        guard let resolved = type ?? (ext.isEmpty ? nil : UTType(filenameExtension: ext)) else { return .ignore }
+        if resolved.conforms(to: .sourceCode) || resolved.conforms(to: .script) {
             return options.includeCode ? .index(.doc) : .skip("code or data file")
         }
-        if type.conforms(to: .pdf) { return .index(.pdf) }
-        if type.conforms(to: .image) { return .index(isScreenshot(url) ? .screenshot : .image) }
-        if type.conforms(to: .movie) { return .index(.video) }
-        if type.conforms(to: .audio) { return .index(.audio) }
+        if resolved.conforms(to: .pdf) { return .index(.pdf) }
+        if resolved.conforms(to: .image) { return .index(isScreenshot(url) ? .screenshot : .image) }
+        if resolved.conforms(to: .movie) { return .index(.video) }
+        if resolved.conforms(to: .audio) { return .index(.audio) }
         return .ignore
     }
 
@@ -51,7 +51,9 @@ extension Rules {
                (try? folder.resourceValues(forKeys: [.isPackageKey]))?.isPackage == true {
                 return false
             }
-            folder.deleteLastPathComponent()
+            let parent = folder.deletingLastPathComponent()
+            guard parent.path != folder.path else { break }
+            folder = parent
         }
         if isFolder { return true }
         var options = IndexOptions()

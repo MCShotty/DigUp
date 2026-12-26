@@ -88,4 +88,46 @@ import Testing
         #expect(report.skipped["ignored by git"] == 1)
     }
     #endif
+
+    @Test func datasetFolderDropsOnlyMachineNamedKindAndKeepsPersonalPhotos() throws {
+        for i in 0..<305 {
+            try write(String(format: "mixed/clip_%06d.wav", i), "wav")
+        }
+        try write("mixed/family_dinner.jpg", "jpg")
+        try write("mixed/vacation_kyoto.jpg", "jpg")
+
+        let report = Crawler.crawl([folder], options: IndexOptions())
+        let kept = names(report)
+        #expect(kept == ["mixed/family_dinner.jpg", "mixed/vacation_kyoto.jpg"])
+        #expect(report.skipped["dataset"] == 305)
+        #expect(report.datasets.values.reduce(0, +) == 305)
+    }
+
+    @Test(.enabled(if: FileSystem.git != nil)) func codeCrawlPrunesGitignoredSubtreeButKeepsForceTrackedFile() throws {
+        let repo = folder.appendingPathComponent("mlrepo")
+        try write("mlrepo/.gitignore", "checkpoints/\nignored_with_tracked/\n")
+        try write("mlrepo/src/train.py", "print('train')\n")
+        try write("mlrepo/checkpoints/epoch1/step.py", "x = 1\n")
+        try write("mlrepo/ignored_with_tracked/sub/kept.py", "y = 2\n")
+        try write("mlrepo/ignored_with_tracked/sub/dropped.py", "z = 3\n")
+
+        func runGit(_ args: [String]) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: FileSystem.git!)
+            process.arguments = ["-C", repo.path] + args
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+        }
+        try runGit(["init", "-q"])
+        try runGit(["add", "-f", "ignored_with_tracked/sub/kept.py"])
+
+        var options = IndexOptions()
+        options.code = true
+        let report = Crawler.crawl([repo], options: options)
+        let rel = report.candidates.map { String($0.path.dropFirst(repo.path.count + 1)) }.sorted()
+        #expect(rel == ["ignored_with_tracked/sub/kept.py", "src/train.py"])
+        #expect((report.skippedFolders["ignored by git"] ?? 0) >= 1)
+    }
 }

@@ -118,7 +118,7 @@ import Testing
         #expect(c.screenshot.isFinite && c.screenshot > 0)
     }
 
-    @Test func transientCorruptFileIsNotWipedByMergeOrSetSpeed() throws {
+    @Test func corruptOrEmptyCostsFileIsBackedUpAndSelfHealed() throws {
         let dir = folder.appendingPathComponent("corrupt-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let raw = Data("{truncated".utf8)
@@ -127,9 +127,21 @@ import Testing
         var delta = MeasuredCosts()
         delta.add("image", units: 5, seconds: 1)
         MeasuredCosts.merge(delta, into: dir)
-        #expect(try Data(contentsOf: MeasuredCosts.file(in: dir)) == raw)
+        #expect(try Data(contentsOf: MeasuredCosts.corruptBackupFile(in: dir)) == raw)
+        #expect(MeasuredCosts.load(from: dir).tallies["image"] == MeasuredCosts.Tally(seconds: 1, units: 5))
 
+        // Empty 0-byte costs.json is also backed up and healed by setSpeed.
+        try Data().write(to: MeasuredCosts.file(in: dir))
         MeasuredCosts.setSpeed(MeasuredCosts.Speed(embedding: 2, ocr: 1, device: "cpu", forced: true), in: dir)
-        #expect(try Data(contentsOf: MeasuredCosts.file(in: dir)) == raw)
+        #expect(try Data(contentsOf: MeasuredCosts.corruptBackupFile(in: dir)).isEmpty)
+        let healed = MeasuredCosts.load(from: dir)
+        #expect(healed.speed?.device == "cpu" && healed.speed?.forced == true && healed.speed?.embedding == 2)
+    }
+
+    @Test func emptySpeedKindsFallsBackToEmbeddingAndOCR() {
+        var measured = MeasuredCosts()
+        measured.speed = MeasuredCosts.Speed(embedding: 3, ocr: 2, kinds: [:])
+        #expect(abs(measured.costs.image - Costs().image * 3) < 1e-9)
+        #expect(abs(measured.costs.screenshot - Costs().screenshot * 3) < 1e-9)
     }
 }

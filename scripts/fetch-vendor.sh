@@ -16,22 +16,34 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) PDFIUM=pdfium-linux-x64 ;;
   Linux-aarch64) PDFIUM=pdfium-linux-arm64 ;;
   Darwin-arm64) PDFIUM=pdfium-mac-arm64 ;;
-  MINGW*|MSYS*|CYGWIN*) PDFIUM=pdfium-win-x64 ;;
-  *) echo "no PDFium build known for $(uname -s)-$(uname -m)"; exit 1 ;;
+  MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) PDFIUM=pdfium-win-x64 ;;
+  *) echo "no PDFium build known for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 # On Windows "python3" can be the Microsoft Store's stub, which only opens the Store.
 PYTHON=python3
 python3 -c 'import zipfile' 2>/dev/null || PYTHON=python
 PINS=$("$PYTHON" -c 'import hashlib; print(hashlib.sha256(open("scripts/vendor-checksums.json", "rb").read()).hexdigest())')
 STAMP="verified-v1 $PDFIUM sqlite $SQLITE_ZIP stb $STB_COMMIT miniz $MINIZ_VERSION pdfium $PDFIUM_TAG $PINS"
-if [[ "$(cat Vendor/VENDOR 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
+pdfium_ready=1
+if [[ "$PDFIUM" == pdfium-win-* && ! -f Vendor/pdfium/lib/pdfium.lib ]]; then
+  pdfium_ready=0
+fi
+if [[ $pdfium_ready -eq 1 \
+      && -f Vendor/sqlite/sqlite3.c && -f Vendor/sqlite/include/sqlite3.h \
+      && -f Vendor/stb/stb.c && -f Vendor/stb/include/stb_image.h \
+      && -f Vendor/miniz/miniz.c && -f Vendor/miniz/LICENSE \
+      && -f Vendor/pdfium/LICENSE && -d Vendor/pdfium/lib \
+      && "$(cat Vendor/VENDOR 2>/dev/null)" == "$STAMP" ]]; then
+  exit 0
+fi
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 mkdir -p Vendor
 # Verify bytes before extracting an archive or installing a header. curl errors also fail closed.
 download() {
   local name="$1" url="$2"
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' -o "$T/$name" "$url"
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 \
+    -o "$T/$name" "$url"
   "$PYTHON" - "$name" "$T/$name" <<'PY'
 import hashlib, json, sys
 name, path = sys.argv[1:]

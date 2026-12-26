@@ -118,8 +118,11 @@ pub fn start(app: &AppHandle) {
         return;
     }
     let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(if debug { 2 } else { 60 }));
+    tauri::async_runtime::spawn(async move {
+        let initial_delay = Duration::from_secs(if debug { 2 } else { 60 });
+        if tokio::time::timeout(initial_delay, shell.shutdown_notify.notified()).await.is_ok() {
+            return;
+        }
         loop {
             if shell.quitting.load(Ordering::SeqCst) {
                 return;
@@ -129,12 +132,17 @@ pub fn start(app: &AppHandle) {
                 !settings.update_checks_off && now().saturating_sub(settings.update_checked) >= DAY
             };
             if due {
-                tauri::async_runtime::block_on(check(&app, false));
+                check(&app, false).await;
             }
             if debug {
                 return;
             }
-            std::thread::sleep(Duration::from_secs(60 * 60));
+            if tokio::time::timeout(Duration::from_secs(60 * 60), shell.shutdown_notify.notified())
+                .await
+                .is_ok()
+            {
+                return;
+            }
         }
     });
 }
@@ -305,15 +313,37 @@ pub async fn install(app: &AppHandle) {
     };
     *shell.updates.phase.lock().unwrap() = Phase::Installing;
     changed(app);
-    log(&shell, &format!("installing {} ({} bytes, signature checked)", update.version, bytes.len()));
-    match update.install(bytes) {
-        Ok(()) => {
+    let version = update.version.clone();
+    log(&shell, &format!("installing {version} ({} bytes, signature checked)", bytes.len()));
+    let install_result = tokio::task::spawn_blocking(move || update.install(bytes)).await;
+    match install_result {
+        Ok(Ok(())) => {
             log(&shell, "starting again");
-            stop_helpers(app);
-            crate::helper::end_all();
+            let restart_app = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                stop_helpers(&restart_app);
+                crate::helper::end_all();
+            })
+            .await;
             app.restart();
         }
-        Err(error) => failed(app, &format!("couldn't install {}: {error}", update.version)),
+        Ok(Err(error)) => {
+            recover_after_failed_install(app, &shell);
+            failed(app, &format!("couldn't install {version}: {error}"));
+        }
+        Err(error) => {
+            recover_after_failed_install(app, &shell);
+            failed(app, &format!("couldn't install {version}: {error}"));
+        }
+    }
+}
+
+/// If `on_before_exit` marked the shell as quitting before `update.install` returned an error, restore normal
+/// operation so indexing, searching, and folder watching keep working.
+fn recover_after_failed_install(app: &AppHandle, shell: &Arc<Shell>) {
+    if shell.quitting.swap(false, Ordering::SeqCst) {
+        shell.search.set_quitting(false);
+        crate::watch_folders(app);
     }
 }
 

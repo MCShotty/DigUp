@@ -167,6 +167,10 @@ private struct ResultList: View {
                                                       onOpen: {
                                                           controller.select(row)
                                                           controller.openSelected()
+                                                      },
+                                                      onReveal: {
+                                                          controller.select(row)
+                                                          controller.revealSelected()
                                                       }))
                         }
                         if group.total > group.rows.count {
@@ -199,6 +203,10 @@ private struct ResultList: View {
                                                           onOpen: {
                                                               controller.select(row)
                                                               controller.openSelected()
+                                                          },
+                                                          onReveal: {
+                                                              controller.select(row)
+                                                              controller.revealSelected()
                                                           }))
                             }
                         }
@@ -344,11 +352,16 @@ struct ThumbnailView: View {
         }
         .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: side > 60 ? 8 : 6, style: .continuous))
-        .task(id: url) {
-            guard !iconOnly else { return }
+        .task(id: "\(url.path)|\(Int(side))|\(iconOnly)") {
+            guard !iconOnly else {
+                image = nil
+                return
+            }
             image = Thumbnails.shared.cached(url, side: side)
             if image == nil {
-                image = await Thumbnails.shared.load(url, side: side, scale: scale)
+                let loaded = await Thumbnails.shared.load(url, side: side, scale: scale)
+                guard !Task.isCancelled else { return }
+                image = loaded
             }
         }
     }
@@ -432,6 +445,7 @@ struct FileDragArea: NSViewRepresentable {
     var openTitle = "Open"
     let onClick: () -> Void
     let onOpen: () -> Void
+    var onReveal: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> FileDragView { FileDragView() }
 
@@ -440,6 +454,7 @@ struct FileDragArea: NSViewRepresentable {
         view.openTitle = openTitle
         view.onClick = onClick
         view.onOpen = onOpen
+        view.onReveal = onReveal
     }
 }
 
@@ -448,6 +463,7 @@ final class FileDragView: NSView, NSDraggingSource {
     var openTitle = "Open"
     var onClick: () -> Void = {}
     var onOpen: () -> Void = {}
+    var onReveal: (() -> Void)?
     private var mouseDownEvent: NSEvent?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -487,7 +503,9 @@ final class FileDragView: NSView, NSDraggingSource {
         onClick()
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(openTitle) { [onOpen] in onOpen() })
-        menu.addItem(ActionMenuItem("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) })
+        menu.addItem(ActionMenuItem("Show in Finder") { [onReveal] in
+            if let onReveal { onReveal() } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        })
         menu.addItem(.separator())
         menu.addItem(ActionMenuItem("Copy") {
             NSPasteboard.general.clearContents()

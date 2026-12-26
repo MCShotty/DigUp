@@ -36,7 +36,7 @@ let portableTargets: [Target] = [
     // SQLite with FTS5 (Windows has no system SQLite, Linux's may lack FTS5 or its headers).
     .target(name: "CSQLite", path: "Vendor/sqlite", cSettings: [
         .define("SQLITE_ENABLE_FTS5"), .define("SQLITE_THREADSAFE", to: "1"), .define("SQLITE_DQS", to: "0"),
-        .define("SQLITE_OMIT_LOAD_EXTENSION"), .unsafeFlags(["-w"]),
+        .define("SQLITE_DEFAULT_MEMSTATUS", to: "0"), .define("SQLITE_OMIT_LOAD_EXTENSION"), .unsafeFlags(["-w"]),
     ]),
     // Image decoding, resizing and PNG/JPEG writing (stb_image, stb_image_resize2, stb_image_write). On Windows its file
     // names are UTF-8, opened through the wide-character calls (else a Bengali or Arabic name won't open).

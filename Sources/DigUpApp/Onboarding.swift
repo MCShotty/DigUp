@@ -146,7 +146,7 @@ final class OnboardingState {
         case .code:
             if searchCode, !codeFolders.roots.isEmpty {
                 app.applyCodeFolders(codeFolders.roots, excluded: codeFolders.skipped)
-            } else if !searchCode, model.hasCode {
+            } else if model.hasCode {
                 app.applyCodeFolders([], excluded: [])
             }
             go(to: .shortcut)
@@ -155,6 +155,12 @@ final class OnboardingState {
         case .ready:
             finish()
         }
+    }
+
+    func setHotkey(_ combo: KeyCombo) -> String? {
+        let problem = app.setHotkey(combo)
+        if problem == nil { hotkeyWorked = false }
+        return problem
     }
 
     func back() {
@@ -520,6 +526,8 @@ private struct SkipChoices: View {
 /// repos with how long reading them takes and the room their index needs, and the editor results open in.
 private struct CodeStep: View {
     @Bindable var state: OnboardingState
+    @State private var installedEditors: [CodeEditor] = []
+    @State private var chosenEditorID = CodeEditor.defaultApp.id
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -542,9 +550,12 @@ private struct CodeStep: View {
                 .scrollBounceBehavior(.basedOnSize)
                 HStack {
                     Text("Open code in")
-                    Picker("Open code in", selection: Binding(get: { CodeEditor.chosen(state.model.settings.codeEditor).id },
-                                                              set: { state.app.setCodeEditor($0) })) {
-                        ForEach(CodeEditor.installed) { editor in Text(editor.name).tag(editor.id) }
+                    Picker("Open code in", selection: Binding(get: { chosenEditorID },
+                                                              set: {
+                                                                  chosenEditorID = $0
+                                                                  state.app.setCodeEditor($0)
+                                                              })) {
+                        ForEach(installedEditors) { editor in Text(editor.name).tag(editor.id) }
                         Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
                     }
                     .labelsHidden()
@@ -556,6 +567,14 @@ private struct CodeStep: View {
             }
             Spacer(minLength: 0)
         }
+        .onAppear {
+            let editors = CodeEditor.installed
+            installedEditors = editors
+            chosenEditorID = CodeEditor.chosen(state.model.settings.codeEditor, from: editors).id
+        }
+        .onChange(of: state.model.settings.codeEditor) { _, newValue in
+            chosenEditorID = CodeEditor.chosen(newValue, from: installedEditors).id
+        }
     }
 }
 
@@ -566,7 +585,7 @@ private struct ShortcutStep: View {
         VStack(spacing: 0) {
             StepTitle(title: "Open DigUp from anywhere",
                       subtitle: "Press the shortcut in any app, describe what you're looking for, and press Return.")
-            ShortcutRecorder(combo: state.model.hotkey, apply: { state.app.setHotkey($0) },
+            ShortcutRecorder(combo: state.model.hotkey, apply: { state.setHotkey($0) },
                              listening: { state.app.hotkeyRecording($0) }, capSize: 20)
                 .padding(.top, 34)
             Group {

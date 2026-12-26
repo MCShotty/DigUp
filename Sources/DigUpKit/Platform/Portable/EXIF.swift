@@ -23,6 +23,70 @@ struct EXIF {
         return nil
     }
 
+    /// Fast header-only pixel dimensions for TIFF and WebP so `ImageExtractor.prepare` avoids spawning `ffprobe`.
+    static func dimensions(_ url: URL) -> (width: Int, height: Int)? {
+        guard let file = FileBytes(url), let start = file.bytes(0, 12) else { return nil }
+        let tiffHeaders: [[UInt8]] = [[0x49, 0x49, 0x2A, 0x00], [0x4D, 0x4D, 0x00, 0x2A]]
+        if tiffHeaders.contains(where: { start[0..<4].elementsEqual($0) }) {
+            return tiffDimensions(file)
+        }
+        if start[0..<4].elementsEqual("RIFF".utf8), start[8..<12].elementsEqual("WEBP".utf8) {
+            return webpDimensions(file)
+        }
+        return nil
+    }
+
+    private static func tiffDimensions(_ file: FileBytes) -> (width: Int, height: Int)? {
+        guard let order = file.bytes(0, 2) else { return nil }
+        let little: Bool
+        if order == [0x49, 0x49] { little = true }
+        else if order == [0x4D, 0x4D] { little = false }
+        else { return nil }
+        guard file.u16(2, little: little) == 42, let ifd0 = file.u32(4, little: little),
+              let count = file.u16(ifd0, little: little) else { return nil }
+        var width: Int?, height: Int?
+        for n in 0..<min(count, 500) {
+            guard let entry = file.offset(ifd0, by: 2 + n * 12),
+                  let tag = file.u16(entry, little: little),
+                  let type = file.u16(entry + 2, little: little) else { break }
+            if tag == 0x0100 || tag == 0x0101 {
+                let value: Int? = if type == 3 { file.u16(entry + 8, little: little) }
+                else if type == 4 { file.u32(entry + 8, little: little) }
+                else { nil }
+                if let value, value > 0 {
+                    if tag == 0x0100 { width = value } else { height = value }
+                }
+            }
+            if let w = width, let h = height { return (w, h) }
+        }
+        return nil
+    }
+
+    private static func webpDimensions(_ file: FileBytes) -> (width: Int, height: Int)? {
+        guard let name = file.bytes(12, 4), let size = file.u32(16, little: true),
+              let end = file.offset(20, by: size) else { return nil }
+        if name.elementsEqual("VP8X".utf8), size >= 10, let b = file.bytes(24, 6) {
+            let w = 1 + (Int(b[0]) | (Int(b[1]) << 8) | (Int(b[2]) << 16))
+            let h = 1 + (Int(b[3]) | (Int(b[4]) << 8) | (Int(b[5]) << 16))
+            return w > 0 && h > 0 ? (w, h) : nil
+        }
+        if name.elementsEqual("VP8L".utf8), size >= 5, file.byte(20) == 0x2F,
+           let bits = file.u32(21, little: true) {
+            let w = (bits & 0x3FFF) + 1
+            let h = ((bits >> 14) & 0x3FFF) + 1
+            return w > 0 && h > 0 ? (w, h) : nil
+        }
+        if name.elementsEqual("VP8 ".utf8), size >= 10, end <= file.size,
+           let frameTag = file.byte(20), (frameTag & 1) == 0,
+           file.bytes(23, 3) == [0x9D, 0x01, 0x2A],
+           let rawW = file.u16(26, little: true), let rawH = file.u16(28, little: true) {
+            let w = rawW & 0x3FFF
+            let h = rawH & 0x3FFF
+            return w > 0 && h > 0 ? (w, h) : nil
+        }
+        return nil
+    }
+
     /// The APP1 segment that starts with "Exif\0\0", among the headers before the image data.
     private static func jpeg(_ file: FileBytes) -> EXIF? {
         var i = 2
@@ -67,9 +131,10 @@ struct EXIF {
               let firstChild = file.offset(meta.lowerBound, by: 4), firstChild <= meta.upperBound
         else { return nil }
         let children = firstChild..<meta.upperBound   // meta is a full box: version and flags first
+        let idat = box("idat", in: children, file)
         guard let iinf = box("iinf", in: children, file), let iloc = box("iloc", in: children, file),
               let exifItem = item(ofType: "Exif", in: iinf, file),
-              let bytes = extent(ofItem: exifItem, in: iloc, file), bytes.length >= 4,
+              let bytes = extent(ofItem: exifItem, in: iloc, idat: idat, file), bytes.length >= 4,
               let afterOffset = file.offset(bytes.start, by: 4),
               let skip = file.u32(bytes.start, little: false),
               let tiff = file.offset(afterOffset, by: skip),
@@ -105,22 +170,24 @@ struct EXIF {
         var i = start
         while let body = file.offset(i, by: 8), body <= iinf.upperBound,
               let size = file.u32(i, little: false), size >= 8 {
-            if file.bytes(i + 4, 4)?.elementsEqual("infe".utf8) == true, let infeVersion = file.byte(body),
-               infeVersion >= 2 {
+            guard let end = file.offset(i, by: size), end <= iinf.upperBound else { return nil }
+            if file.bytes(i + 4, 4)?.elementsEqual("infe".utf8) == true,
+               body < end, let infeVersion = file.byte(body), infeVersion >= 2 {
                 let idSize = infeVersion == 2 ? 2 : 4
-                if file.bytes(body + 4 + idSize + 2, 4)?.elementsEqual(type.utf8) == true {
+                if let typeOffset = file.offset(body, by: 4 + idSize + 2),
+                   let typeEnd = file.offset(typeOffset, by: 4), typeEnd <= end,
+                   file.bytes(typeOffset, 4)?.elementsEqual(type.utf8) == true {
                     return file.uint(body + 4, idSize)
                 }
             }
-            guard let end = file.offset(i, by: size), end <= iinf.upperBound else { return nil }
             i = end
         }
         return nil
     }
 
-    /// Where an item's bytes start in the file, and how many there are (its first extent), from an iloc box. Nil for
-    /// bytes kept anywhere but the file itself.
-    private static func extent(ofItem wanted: Int, in iloc: Range<Int>, _ file: FileBytes)
+    /// Where an item's bytes start in the file, and how many there are (its first extent), from an iloc box. Supports
+    /// file-offset (method 0) and `idat`-relative (method 1) extents.
+    private static func extent(ofItem wanted: Int, in iloc: Range<Int>, idat: Range<Int>?, _ file: FileBytes)
         -> (start: Int, length: Int)? {
         guard iloc.upperBound - iloc.lowerBound >= 8,
               let version = file.byte(iloc.lowerBound), version <= 2,
@@ -168,18 +235,49 @@ struct EXIF {
                     else { return nil }
                     i += offsetSize + lengthSize
                     if first == nil {
-                        guard let start = file.offset(base, by: offset), file.offset(start, by: length) != nil
-                        else { return nil }
-                        first = (start, length)
+                        if method == 0 {
+                            guard let start = file.offset(base, by: offset), file.offset(start, by: length) != nil
+                            else { return nil }
+                            first = (start, length)
+                        } else if method == 1, let idat {
+                            guard let rel = file.offset(base, by: offset),
+                                  let start = file.offset(idat.lowerBound, by: rel),
+                                  let end = file.offset(start, by: length), end <= idat.upperBound
+                            else { return nil }
+                            first = (start, length)
+                        }
                     }
                 }
-                return method == 0 ? first : nil
+                return (method == 0 || method == 1) ? first : nil
             }
             i += extents * extentStride
             guard i <= iloc.upperBound else { return nil }
             if i == iloc.upperBound { break }
         }
         return nil
+    }
+
+    /// Validates an EXIF `YYYY:MM:DD HH:MM:SS` timestamp, rejecting NUL runs and zeroed dates (`0000:00:00 00:00:00`).
+    static func isValidDate(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 19,
+              bytes[4] == 0x3A, bytes[7] == 0x3A, bytes[10] == 0x20,
+              bytes[13] == 0x3A, bytes[16] == 0x3A else { return false }
+        func digits(_ start: Int, _ count: Int) -> Int? {
+            var value = 0
+            for index in start..<(start + count) {
+                let b = bytes[index]
+                guard b >= 0x30, b <= 0x39 else { return nil }
+                value = value * 10 + Int(b - 0x30)
+            }
+            return value
+        }
+        guard let year = digits(0, 4), (1900...2199).contains(year),
+              let month = digits(5, 2), (1...12).contains(month),
+              let day = digits(8, 2), (1...31).contains(day),
+              let hour = digits(11, 2), (0...23).contains(hour),
+              let minute = digits(14, 2), (0...59).contains(minute),
+              let second = digits(17, 2), (0...59).contains(second) else { return false }
+        return true
     }
 
     /// A TIFF header at `tiff` and the IFDs it points to, within `end`.
@@ -198,6 +296,7 @@ struct EXIF {
             guard at >= tiff, let after = file.offset(at, by: 4), after <= end else { return nil }
             return file.u32(at, little: little)
         }
+        guard u16(tiff + 2) == 42 else { return nil }
         /// Calls `visit(tag, type, count, valueAt)` for each entry of the IFD at `at`.
         func scan(_ at: Int, _ visit: (Int, Int, Int, Int) -> Void) {
             guard let count = u16(at) else { return }
@@ -213,7 +312,7 @@ struct EXIF {
         guard let ifd0Start = file.offset(tiff, by: ifd0), ifd0Start <= end else { return nil }
         scan(ifd0Start) { tag, type, _, at in
             if tag == 0x0112, type == 3, let value = u16(at) { exif.orientation = value }
-            if tag == 0x8769, type == 4, let offset = u32(at),
+            if tag == 0x8769, (type == 4 || type == 13), let offset = u32(at),
                let start = file.offset(tiff, by: offset), start <= end { exifIFD = start }
             if tag == 0x0142, tiff == 0 { exif.tiled = true }
         }
@@ -222,7 +321,7 @@ struct EXIF {
                 guard tag == 0x9003, type == 2, count >= 19, let offset = u32(at),
                       let start = file.offset(tiff, by: offset),
                       let after = file.offset(start, by: 19), after <= end,
-                      let text = file.bytes(start, 19) else { return }
+                      let text = file.bytes(start, 19), isValidDate(text) else { return }
                 exif.dateTimeOriginal = String(decoding: text, as: UTF8.self)
             }
         }

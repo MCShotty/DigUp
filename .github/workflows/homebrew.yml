@@ -17,7 +17,7 @@ permissions: {}
 
 jobs:
   cask:
-    if: ${{ !github.event.release.prerelease }}
+    if: ${{ github.repository == 'ARahim3/DigUp' && !github.event.release.prerelease }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,9 +29,18 @@ jobs:
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           version="${TAG#v}"
-          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "Not a release tag: $TAG"; exit 1; }
-          curl -fsSL --retry 3 -o release.dmg \
-            "https://github.com/ARahim3/DigUp/releases/download/v$version/DigUp-$version.dmg"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "Not a release tag: $TAG" >&2; exit 1; }
+          mount=""
+          cleanup() {
+            if [[ -n "$mount" && -d "$mount" ]]; then
+              hdiutil detach "$mount" -quiet >/dev/null 2>&1 || hdiutil detach -force "$mount" -quiet >/dev/null 2>&1 || true
+              rmdir "$mount" >/dev/null 2>&1 || true
+            fi
+            rm -f release.dmg
+          }
+          trap cleanup EXIT
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o release.dmg \
+            "https://github.com/ARahim3/DigUp/releases/download/$TAG/DigUp-$version.dmg"
           team=AXJ3D85GPJ
           codesign --verify --strict --verbose=2 release.dmg
           codesign -dv release.dmg 2>&1 | grep -qx "TeamIdentifier=$team"
@@ -42,10 +51,14 @@ jobs:
           codesign -dv "$mount/DigUp.app" 2>&1 | grep -qx "TeamIdentifier=$team"
           xcrun stapler validate "$mount/DigUp.app"
           hdiutil detach "$mount" > /dev/null
+          rmdir "$mount"
+          mount=""
           sha256=$(shasum -a 256 release.dmg | cut -d' ' -f1)
-          rm release.dmg
+          rm -f release.dmg
           sed -i '' -e "s/^  version \".*\"/  version \"$version\"/" \
                     -e "s/^  sha256 \".*\"/  sha256 \"$sha256\"/" Casks/digup.rb
+          grep -qx "  version \"$version\"" Casks/digup.rb || { echo "failed to update version in Casks/digup.rb" >&2; exit 1; }
+          grep -qx "  sha256 \"$sha256\"" Casks/digup.rb || { echo "failed to update sha256 in Casks/digup.rb" >&2; exit 1; }
           if git diff --quiet; then
             echo "Casks/digup.rb is already at $version"
             git push --dry-run   # still checks that the token can push

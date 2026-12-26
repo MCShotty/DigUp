@@ -113,7 +113,13 @@ import Musl
 
     @Test func missingModelFilesInDownloadOrder() throws {
         #expect(ModelFiles.missing(in: folder) == [ModelFiles.text, ModelFiles.media])
-        _ = FileManager.default.createFile(atPath: folder.appendingPathComponent(ModelFiles.text.name).path, contents: nil)
+        let textURL = folder.appendingPathComponent(ModelFiles.text.name)
+        _ = FileManager.default.createFile(atPath: textURL.path, contents: nil)
+        // A 0-byte placeholder is still missing until it matches the exact expected byte size.
+        #expect(ModelFiles.missing(in: folder) == [ModelFiles.text, ModelFiles.media])
+        let handle = try FileHandle(forWritingTo: textURL)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: UInt64(ModelFiles.text.bytes))
         #expect(ModelFiles.missing(in: folder) == [ModelFiles.media])
         #expect(ModelFiles.totalBytes == 864_676_480)
     }
@@ -345,6 +351,252 @@ import Musl
         #expect(FileManager.default.fileExists(atPath: outDir.path))
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: outDir.path)) ?? []
         #expect(leftovers.isEmpty)
+    }
+
+    @Test func asciiLowercasedMatchesSQLiteLowerByteForByte() throws {
+        // SQLite's non-ICU LOWER() folds only ASCII A-Z, leaving non-ASCII uppercase characters (Ö, Ä, Ü, Ñ, Ж) intact.
+        let sample = "C:/Users/JÖRG/Café/Übungen/Журнал/File.PDF"
+        let folded = IndexStore.asciiLowercased(sample)
+        #expect(folded == "c:/users/jÖrg/café/Übungen/Журнал/file.pdf")
+
+        let db = try Database(path: folder.appendingPathComponent("ascii-\(UUID().uuidString).sqlite").path)
+        var sqliteLower = ""
+        try db.query("SELECT LOWER(?)", [.text(sample)]) { sqliteLower = $0.text(0) ?? "" }
+        #expect(folded == sqliteLower)
+
+        // Verify range comparison matches SQLite LOWER() for a Windows-style path with non-ASCII uppercase letters.
+        try db.execute("CREATE TABLE p(path TEXT NOT NULL)")
+        try db.run("INSERT INTO p(path) VALUES(?)", [.text("C:\\Users\\JÖRG\\Docs\\report.pdf")])
+        let from = IndexStore.asciiLowercased("C:/Users/JÖRG/Docs/")
+        let to = IndexStore.asciiLowercased("C:/Users/JÖRG/Docs/\u{10FFFF}")
+        var matched = 0
+        try db.query("""
+            SELECT COUNT(*) FROM p
+            WHERE LOWER(replace(path, '\\', '/')) >= ? AND LOWER(replace(path, '\\', '/')) < ?
+            """, [.text(from), .text(to)]) { matched = Int($0.int(0)) }
+        #expect(matched == 1)
+    }
+
+    #if !os(Windows)
+    @Test func prunePreservesFilesBehindDanglingSymlinkedRoot() throws {
+        let base = URL(fileURLWithPath: FolderSelection.realPath(folder.path))
+            .appendingPathComponent("dangle-\(UUID().uuidString)")
+        let drive = base.appendingPathComponent("USBDrive/Photos")
+        let link = base.appendingPathComponent("link_drive")
+        let other = base.appendingPathComponent("Removed")
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: drive)
+
+        let store = try IndexStore(directory: base.appendingPathComponent("index"))
+        let photoPath = drive.appendingPathComponent("beach.jpg").path
+        let removedPath = other.appendingPathComponent("old.jpg").path
+        try store.insert(Candidate(path: photoPath, kind: .image, size: 100, mtime: 1, inode: 1, device: 1))
+        try store.insert(Candidate(path: removedPath, kind: .image, size: 100, mtime: 1, inode: 2, device: 1))
+
+        // Unplug the target drive so `link` becomes a dangling symlink.
+        try FileManager.default.removeItem(at: base.appendingPathComponent("USBDrive"))
+        #expect(FolderSelection.realPath(link.path) == drive.path)
+
+        // Pruning while keeping `link` must remove `other` but preserve the unplugged symlinked drive's indexed rows.
+        #expect(try store.prune(keepingUnder: [link.path]) == 1)
+        #expect(try store.files(under: [link.path]).map(\.path) == [photoPath])
+    }
+    #endif
+
+    @Test func databaseRejectsWriteInsideReadTransactionAndUsesLRUCache() throws {
+        let db = try Database(path: folder.appendingPathComponent("dbguard-\(UUID().uuidString).sqlite").path)
+        try db.execute("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT)")
+        try db.run("INSERT INTO kv(k, v) VALUES(1, 'a')")
+
+        #expect(throws: Database.Failure.self) {
+            try db.readTransaction {
+                try db.transaction {
+                    try db.run("INSERT INTO kv(k, v) VALUES(2, 'b')")
+                }
+            }
+        }
+        #expect(throws: Database.Failure.self) {
+            try db.readTransaction {
+                try db.ensureTransaction {
+                    try db.run("INSERT INTO kv(k, v) VALUES(3, 'c')")
+                }
+            }
+        }
+        // Nested readTransaction inside readTransaction is allowed and observes a consistent snapshot.
+        let count = try db.readTransaction {
+            try db.readTransaction {
+                var n = 0
+                try db.query("SELECT COUNT(*) FROM kv") { n = Int($0.int(0)) }
+                return n
+            }
+        }
+        #expect(count == 1)
+
+        // LRU statement cache keeps hot queries and evicts the least-recently-used entry past capacity (64).
+        let hotSQL = "SELECT v FROM kv WHERE k = 1 /* hot */"
+        try db.query(hotSQL) { _ in }
+        for i in 0..<70 {
+            let sql = "SELECT \(i) FROM kv"
+            try db.query(sql) { _ in }
+            if i == 30 { try db.query(hotSQL) { _ in } }   // touch hotSQL so it stays recent
+        }
+        #expect(db.cachedStatementCount == 64)
+        #expect(db.hasCachedStatement(hotSQL))
+        #expect(!db.hasCachedStatement("SELECT 0 FROM kv"))
+    }
+
+    @Test func redundantSegmentsFileIndexIsDroppedOnCreateAndOpen() throws {
+        let dir = folder.appendingPathComponent("idxdrop-\(UUID().uuidString)")
+        var store: IndexStore? = try IndexStore(directory: dir)
+        var hasOld = false
+        try store!.db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'segments_file'") { _ in
+            hasOld = true
+        }
+        #expect(!hasOld)
+        // Simulate an older DB that still has `segments_file`; reopening must drop it cleanly.
+        try store!.db.execute("CREATE INDEX segments_file ON segments(file);")
+        store = nil
+        let reopened = try IndexStore(directory: dir)
+        hasOld = false
+        try reopened.db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'segments_file'") { _ in
+            hasOld = true
+        }
+        #expect(!hasOld)
+    }
+
+    @Test func detailedIssuesAndRequeueFailed() throws {
+        let store = try IndexStore(directory: folder.appendingPathComponent("issues-\(UUID().uuidString)"))
+        let f1 = try store.insert(Candidate(path: "/rootA/bad1.pdf", kind: .pdf, size: 1200, mtime: 10, inode: 1, device: 1))
+        let f2 = try store.insert(Candidate(path: "/rootA/bad2.jpg", kind: .image, size: 800, mtime: 20, inode: 2, device: 1))
+        let f3 = try store.insert(Candidate(path: "/rootB/bad3.pdf", kind: .pdf, size: 500, mtime: 30, inode: 3, device: 1))
+        let s1 = try store.insert(Candidate(path: "/rootA/tiny.png", kind: .image, size: 50, mtime: 40, inode: 4, device: 1))
+        let ok = try store.insert(Candidate(path: "/rootA/good.txt", kind: .doc, size: 300, mtime: 50, inode: 5, device: 1))
+
+        try store.addSegment(file: f1, kind: .page, modality: .text, loc: 1, text: "stale page", vector: FakeEmbedder.vector(for: "p"))
+        try store.finish(f1, state: "failed", detail: "corrupt PDF")
+        try store.finish(f2, state: "failed", detail: "unreadable image")
+        try store.finish(f3, state: "failed", detail: "corrupt PDF")
+        try store.finish(s1, state: "skipped", detail: "small image 32×32")
+        try store.finish(ok, state: "done")
+
+        let allFailed = try store.failedFilesDetailed(limit: 2, offset: 0)
+        #expect(allFailed.total == 3)
+        #expect(allFailed.byReason == ["corrupt PDF": 2, "unreadable image": 1])
+        #expect(allFailed.items.count == 2)
+        let page2 = try store.failedFilesDetailed(limit: 2, offset: 2)
+        #expect(page2.items.count == 1)
+
+        let rootAPDFs = try store.failedFilesDetailed(under: "/rootA", kind: .pdf)
+        #expect(rootAPDFs.total == 1)
+        #expect(rootAPDFs.items.map(\.id) == [f1])
+        #expect(rootAPDFs.items.first?.indexedAt != nil)
+
+        let skipped = try store.skippedFilesDetailed(under: "/rootA")
+        #expect(skipped.total == 1)
+        #expect(skipped.byReason == ["small image 32×32": 1])
+        #expect(skipped.items.map(\.path) == ["/rootA/tiny.png"])
+
+        // Requeue a single failed file by path; its non-name segments must be dropped while its name segment stays.
+        let single = try store.requeueFailed(paths: ["/rootA/bad1.pdf"])
+        #expect(single.requeued == 1 && single.ids == [f1])
+        var segKinds: [String] = []
+        try store.db.query("SELECT kind FROM segments WHERE file = ?", [.int(f1)]) { segKinds.append($0.text(0) ?? "") }
+        #expect(segKinds == ["name"])
+
+        // Requeue remaining failed PDFs (only f3 left).
+        let byKind = try store.requeueFailed(kind: .pdf)
+        #expect(byKind.requeued == 1 && byKind.ids == [f3])
+
+        // Requeue everything remaining (f2), leaving done/skipped untouched.
+        let rest = try store.requeueFailed()
+        #expect(rest.requeued == 1 && rest.ids == [f2])
+        #expect(try store.failedFilesDetailed().total == 0)
+        #expect(try store.skippedFilesDetailed().total == 1)
+        #expect(try store.pendingCount() == 3)
+    }
+
+    @Test func breakdownStorageHealthCompactAndRootSummary() throws {
+        let store = try IndexStore(directory: folder.appendingPathComponent("stats-\(UUID().uuidString)"))
+        let shot = try store.insert(Candidate(path: "/work/shot.png", kind: .screenshot, size: 2000, mtime: 1, inode: 1, device: 1))
+        let pdf = try store.insert(Candidate(path: "/work/book.pdf", kind: .pdf, size: 5000, mtime: 2, inode: 2, device: 1))
+        let bad = try store.insert(Candidate(path: "/work/bad.pdf", kind: .pdf, size: 1000, mtime: 3, inode: 3, device: 1))
+        let skip = try store.insert(Candidate(path: "/work/empty.txt", kind: .doc, size: 0, mtime: 4, inode: 4, device: 1))
+        let pend = try store.insert(Candidate(path: "/other/todo.txt", kind: .doc, size: 400, mtime: 5, inode: 5, device: 1))
+        _ = pend
+
+        let vec = FakeEmbedder.vector(for: "hello")
+        try store.addSegment(file: shot, kind: .image, modality: .image, vector: vec)
+        try store.addSegment(file: shot, kind: .ocr, modality: .text, text: "hello screen", vector: nil)
+        try store.finish(shot, state: "done")
+
+        try store.addSegment(file: pdf, kind: .page, modality: .text, loc: 1, text: "chapter one", vector: vec)
+        try store.finish(pdf, state: "partial", info: ["pages": "100", "read_to": "30", "read_end": "100"])
+        try store.finish(bad, state: "failed", detail: "corrupt")
+        try store.finish(skip, state: "skipped", detail: "no text")
+
+        let breakdown = try store.breakdown()
+        #expect(breakdown.map(\.kind) == [.screenshot, .pdf, .doc])
+        let shotRow = try #require(breakdown.first { $0.kind == .screenshot })
+        #expect(shotRow.files == 1 && shotRow.searchable == 1 && shotRow.segments == 2 && shotRow.vectors == 1)
+        #expect(shotRow.sourceBytes == 2000 && shotRow.vectorBytes == Int64(Vectors.dimension * 2))
+        let pdfRow = try #require(breakdown.first { $0.kind == .pdf })
+        #expect(pdfRow.files == 2 && pdfRow.searchable == 1 && pdfRow.partial == 1 && pdfRow.failed == 1)
+        #expect(pdfRow.sourceBytes == 6000 && pdfRow.vectors == 1)
+
+        let summary = try store.rootSummary(under: "/work")
+        #expect(summary.files == 4)
+        #expect(summary.searchable == 2)
+        #expect(summary.pending == 0)
+        #expect(summary.unfinished == 1)
+        #expect(summary.failed == 1)
+        #expect(summary.skipped == 1)
+        #expect(summary.kinds == [.screenshot: 1, .pdf: 2, .doc: 1])
+        #expect(summary.skippedReasons == ["no text": 1])
+
+        let health = try store.healthCheck(deep: true)
+        #expect(health.ok)
+        #expect(health.integrity == "ok")
+        #expect(health.schemaVersion == IndexStore.schemaVersion)
+        #expect(health.orphanSegments == 0 && health.orphanFTS == 0)
+        #expect(health.missingNameSegments == 0 && health.stalePartials == 0)
+        #expect(health.storage.pageSize > 0 && health.storage.pageCount > 0)
+
+        // Introduce a stale partial (missing read_to/read_end) and verify healthCheck flags it.
+        try store.db.run("UPDATE files SET info = '{\"pages\":\"100\"}' WHERE id = ?", [.int(pdf)])
+        let unhealthy = try store.healthCheck(deep: false)
+        #expect(!unhealthy.ok)
+        #expect(unhealthy.stalePartials == 1)
+        #expect(!unhealthy.warnings.isEmpty)
+
+        // Compact runs cleanly and reports valid sizes & flags.
+        let compact = try store.compact(vacuum: true, optimizeFTS: true)
+        #expect(compact.ftsOptimized && compact.vacuumed && compact.walCheckpointed)
+        #expect(compact.bytesBefore > 0 && compact.bytesAfter > 0)
+        #expect(compact.reclaimedBytes >= 0)
+    }
+
+    @Test func readOnlyStoreOpensExistingWithoutCreatingOrWriting() throws {
+        let missingDir = folder.appendingPathComponent("ro-missing-\(UUID().uuidString)")
+        #expect(throws: Database.Failure.self) {
+            _ = try IndexStore(directory: missingDir, readOnly: true)
+        }
+        #expect(!FileManager.default.fileExists(atPath: missingDir.path))
+
+        let dir = folder.appendingPathComponent("ro-exist-\(UUID().uuidString)")
+        let rw = try IndexStore(directory: dir)
+        let id = try rw.insert(Candidate(path: "/ro/note.txt", kind: .doc, size: 120, mtime: 1, inode: 1, device: 1))
+        try rw.finish(id, state: "done")
+
+        let ro = try IndexStore(directory: dir, readOnly: true)
+        #expect(ro.db.isReadOnly)
+        #expect(try ro.counts().byKindAndState["doc"]?["done"] == 1)
+        #expect(try ro.breakdown().first?.files == 1)
+        #expect(try ro.rootSummary(under: "/ro").searchable == 1)
+        #expect(try ro.healthCheck().ok)
+        #expect(throws: Database.Failure.self) {
+            _ = try ro.insert(Candidate(path: "/ro/new.txt", kind: .doc, size: 1, mtime: 1, inode: 2, device: 1))
+        }
     }
 }
 

@@ -53,6 +53,7 @@ final class SearchPanelController {
     @ObservationIgnored private var generation = 0
     /// The generation whose final (meaning) results are showing; late keyword results must not replace them.
     @ObservationIgnored private var finalGeneration = -1
+    @ObservationIgnored private var wordTask: Task<Void, Never>?
     @ObservationIgnored private var meaningTask: Task<Void, Never>?
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var mouseMonitor: Any?
@@ -147,10 +148,12 @@ final class SearchPanelController {
         PreviewPlayback.shared.stop()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
-        Thumbnails.shared.clear()
-        Previews.shared.clear()
-        guard let window, window.isVisible, !fading else { return }
+        guard let window, window.isVisible, !fading else {
+            DispatchQueue.main.async { [weak self] in self?.app.clearCachesIfIdle() }
+            return
+        }
         fading = true
+        DispatchQueue.main.async { [weak self] in self?.app.clearCachesIfIdle() }
         window.ignoresMouseEvents = true
         NSAnimationContext.runAnimationGroup { context in
             context.duration = Self.fadeOut
@@ -181,6 +184,7 @@ final class SearchPanelController {
         let current = generation
         typedAt = Date()
         navigated = false
+        wordTask?.cancel()
         meaningTask?.cancel()
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let codeText = CodeQuery.text(of: typed)
@@ -202,21 +206,28 @@ final class SearchPanelController {
             resizeWindow()
             return
         }
+        if !code, !model.hasFolders {
+            results = .empty
+            selection = nil
+            phase = .meaning
+            resizeWindow()
+            return
+        }
         // Words now. The last word is probably half-typed, so it matches as a prefix.
-        Task {
+        wordTask = Task {
             let started = Date()
             let hits = await engine.search(text, vector: nil, prefixLast: true, code: code)
-            guard current == generation, finalGeneration != current else { return }
+            guard !Task.isCancelled, current == generation, finalGeneration != current else { return }
             show(hits, query: text, phase: .words)
             log("search \"\(typed)\": words \(hits.count) hits in \(ms(since: started))")
         }
         // Meaning results show once typing pauses, but they're computed now (embedding, then search), so they're
         // ready by then: the pause is the whole wait.
-        engine.embedAhead(text, code: code)
+        engine.embedAhead(text, code: code, scope: "panel")
         let showAt = ContinuousClock.now + Self.typingPause   // counted from the keystroke, not from when the task runs
         meaningTask = Task {
             let embedStarted = Date()
-            let vector = await engine.embedQuery(text, code: code)
+            let vector = await engine.embedQuery(text, code: code, scope: "panel")
             guard !Task.isCancelled, current == generation else { return }
             let searchStarted = Date()
             let hits = await engine.search(text, vector: vector, prefixLast: false, code: code)
@@ -240,7 +251,8 @@ final class SearchPanelController {
 
     private func show(_ hits: [SearchHit], query: String, phase: SearchPhase) {
         // Code is one group: it gets the room of all of them.
-        results = ResultSet(hits, query: query, rowsPerGroup: isCode ? Self.rowsPerGroup * 3 : Self.rowsPerGroup)
+        results = ResultSet(hits, query: query, rowsPerGroup: isCode ? Self.rowsPerGroup * 3 : Self.rowsPerGroup,
+                            isCode: isCode)
         if !navigated { showWeaker = false }
         // Follow the top hit until you pick something with the arrow keys.
         if !navigated || !rowIDs.contains(where: { $0 == selection }) {
@@ -254,6 +266,7 @@ final class SearchPanelController {
     func toggleWeaker() {
         showWeaker.toggle()
         selection = Self.weakerToggle
+        navigated = true
     }
 
     // MARK: Keys
@@ -341,22 +354,32 @@ final class SearchPanelController {
         case 49 where modifiers.isEmpty && (navigated || previewing) && selection != nil:  // Space
             if selection == Self.weakerToggle { toggleWeaker() } else { toggleQuickLook() }
             return true
-        case 16 where modifiers == .command:  // ⌘Y
-            toggleQuickLook()
-            return true
-        case 31 where modifiers == .command:  // ⌘O: the same search in the window, for a bigger look
-            openInWindow()
-            return true
-        case 8 where modifiers == .command:
-            // ⌘C copies the selected file, except right after you selected some of the query text (the panel opens
-            // with the last query selected, and arrowing to a result means you want the file).
-            let textSelected = (field?.currentEditor()?.selectedRange.length ?? 0) > 0
-            if textSelected, !navigated { return false }
-            copySelected()
-            return true
         default:
-            return false
+            break
         }
+        if modifiers == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+            switch key {
+            case "y":  // ⌘Y
+                toggleQuickLook()
+                return true
+            case "o":  // ⌘O: the same search in the window, for a bigger look
+                openInWindow()
+                return true
+            case "c":
+                // ⌘C copies the selected file, except when text is selected in the preview pane or in the query field
+                // before arrowing to a result (the panel opens with the last query selected).
+                let activeTextView = window?.firstResponder as? NSTextView
+                let previewTextSelected = activeTextView != nil && activeTextView !== field?.currentEditor()
+                    && (activeTextView?.selectedRange().length ?? 0) > 0
+                let queryTextSelected = (field?.currentEditor()?.selectedRange.length ?? 0) > 0
+                if previewTextSelected || (queryTextSelected && !navigated) { return false }
+                copySelected()
+                return true
+            default:
+                break
+            }
+        }
+        return false
     }
 
     func moveSelection(by step: Int) {
@@ -444,10 +467,9 @@ final class SearchPanelController {
     // MARK: Quick Look
 
     func toggleQuickLook() {
-        let panel = QLPreviewPanel.shared()!
-        if QLPreviewPanel.sharedPreviewPanelExists(), panel.isVisible {
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
             panel.orderOut(nil)
-        } else if selectedRow != nil {
+        } else if selectedRow != nil, let panel = QLPreviewPanel.shared() {
             updateQuickLook()
             panel.makeKeyAndOrderFront(nil)
         }
@@ -487,11 +509,12 @@ final class SearchPanelController {
 
     /// Grows or shrinks downward, keeping the search field where it is.
     private func resizeWindow() {
-        guard let window else { return }
-        let height = desiredHeight
-        guard abs(window.frame.height - height) > 0.5 else { return }
+        guard window != nil else { return }
         // Not in the middle of a SwiftUI update: resizing from inside one sizes the view wrong.
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            let height = self.desiredHeight
+            guard abs(window.frame.height - height) > 0.5 else { return }
             var frame = window.frame
             frame.origin.y += frame.height - height
             frame.size.height = height

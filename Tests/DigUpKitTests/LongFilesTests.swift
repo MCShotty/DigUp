@@ -363,6 +363,82 @@ import Testing
         #expect(try state(store, note.path).state == "failed")
     }
 
+    @Test func textPDFWithInvalidVectorsIsMarkedFailedNotDone() throws {
+        final class NaNTextEmbedder: Embedder {
+            let info = WorkerInfo(model: "nan", revision: "0000000", runtime: "test", dtype: "f32",
+                                  dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            func embedTexts(_ texts: [String]) throws -> [[Float]] {
+                texts.map { _ in Array(repeating: Float.nan, count: Vectors.dimension) }
+            }
+            func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] { [] }
+            func embedAudio(_ paths: [String]) throws -> [Embedding] { [] }
+            func close() {}
+        }
+        let pdf = try makePDF("Paper.pdf", pages: 3)
+        let store = try store()
+        let indexer = try Indexer(store: store, options: IndexOptions(), makeEmbedder: { NaNTextEmbedder() })
+        _ = try indexer.sync([files])
+        let states = try indexer.run()
+        #expect(states["failed"] == 1)
+        #expect(try state(store, pdf.path).state == "failed")
+        #expect(try places(store, pdf.path).isEmpty)
+    }
+
+    @Test func partialDocEmptiedBeforeFinishLongFilesStopsCleanlyKeepingReadChunks() throws {
+        let text = prose(characters: 150_000)
+        let url = files.appendingPathComponent("Shrunk.txt")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        try text.write(to: url, atomically: false, encoding: .utf8)
+
+        let store = try store()
+        let indexer = try indexer(store, FakeEmbedder())
+        _ = try indexer.sync([files])
+        try indexer.run()
+        #expect(try state(store, url.path).state == "partial")
+        #expect(try places(store, url.path) == Array(1...40))
+
+        // Empty the file on disk before `finishLongFiles` runs (without re-syncing).
+        try "".write(to: url, atomically: false, encoding: .utf8)
+        let states = try indexer.finishLongFiles()
+        #expect(states == ["done": 1])
+        #expect(try state(store, url.path).state == "done")
+        #expect(try places(store, url.path) == Array(1...40))
+        var detail: String?
+        try store.db.query("SELECT detail FROM files WHERE path = ?", [.text(url.path)]) { detail = $0.text(0) }
+        #expect(detail?.contains("chunk 40") == true)
+    }
+
+    @Test func smallDocsBatchIntoFewerEmbeddingCalls() throws {
+        final class CountingEmbedder: Embedder {
+            let info = WorkerInfo(model: "count", revision: "0000000", runtime: "test", dtype: "f32",
+                                  dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            var calls = 0
+            var texts = 0
+            func embedTexts(_ inputs: [String]) throws -> [[Float]] {
+                calls += 1
+                texts += inputs.count
+                return inputs.map(FakeEmbedder.vector(for:))
+            }
+            func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] { [] }
+            func embedAudio(_ paths: [String]) throws -> [Embedding] { [] }
+            func close() {}
+        }
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        for i in 0..<10 {
+            try "Short prose note number \(i) with enough English words to embed cleanly.".write(
+                to: files.appendingPathComponent("note-\(i).txt"), atomically: false, encoding: .utf8)
+        }
+        let store = try store()
+        let embedder = CountingEmbedder()
+        let indexer = try Indexer(store: store, options: IndexOptions(), makeEmbedder: { embedder })
+        _ = try indexer.sync([files])
+        let states = try indexer.run()
+        #expect(states == ["done": 10])
+        #expect(embedder.texts == 10)
+        // Job 0 warms the worker on 1 file; the remaining 9 small docs batch into 1 RPC (total 2 calls instead of 10).
+        #expect(embedder.calls == 2)
+    }
+
     // MARK: Files
 
     /// A text PDF with `pages` pages of a few sentences each; `special` puts a word on a page (from 1).

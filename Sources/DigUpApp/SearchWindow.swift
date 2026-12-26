@@ -22,10 +22,12 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
     var isVisible: Bool { window?.isVisible == true }
 
     func show(query: String? = nil, kind: ResultGroupKind? = nil) {
+        app.engine.prewarm()
         let window = self.window ?? makeWindow()
         if let query {
-            search.filter = kind
-            search.query = query
+            search.set(query: query, filter: kind)
+        } else {
+            search.resumeIfNeeded()
         }
         app.present(window)
         if !AppController.offscreen { window.makeFirstResponder(search.field) }
@@ -65,6 +67,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             QLPreviewPanel.shared().orderOut(nil)
         }
         removeKeyMonitor()
+        search.cancel()
         PreviewPlayback.shared.stop()
         window?.contentView = nil
         window = nil
@@ -102,13 +105,15 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
     }
 
     /// Arrows move through the grid (← → only once you've arrowed, so they still move the cursor while you type),
-    /// ↩ opens, ⌘↩ reveals, Space previews, ⌘C copies, Esc closes the preview or clears the search.
+    /// ↩ opens, ⌘↩ reveals, Space previews, ⌘C copies, ⌥⌘C copies path, Esc closes the preview or clears the search.
     private func handle(_ event: NSEvent) -> Bool {
         // An input method is composing (Japanese, Chinese…): ↩, the arrows and Esc are its keys until it's done.
         if (search.field?.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
         let previewing = QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        var handled = true
         switch event.keyCode {
         case 125, 126:   // ↓ ↑
             guard modifiers.isEmpty else { return false }
@@ -127,18 +132,12 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             }
         case 49 where modifiers.isEmpty && (search.navigated || previewing) && search.selectedRow != nil:   // Space
             toggleQuickLook()
-        case 16 where modifiers == .command:   // ⌘Y
-            toggleQuickLook()
         case 18...23 where modifiers == .command:   // ⌘1 all, ⌘2…⌘6 one kind
             let kinds: [ResultGroupKind?] = [nil] + ResultGroupKind.files
             let index = [18, 19, 20, 21, 23, 22].firstIndex(of: Int(event.keyCode)) ?? 0   // key codes of 1…6
-            search.filter = kinds[index]
+            search.setFilter(kinds[index])
         case 26 where modifiers == .command && app.model.hasCode:   // ⌘7: code
-            search.filter = .code
-        case 8 where modifiers == .command && search.navigated:   // ⌘C
-            guard let row = search.selectedRow else { return false }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([row.url as NSURL])
+            search.setFilter(.code)
         case 53:   // Esc
             if previewing {
                 QLPreviewPanel.shared().orderOut(nil)
@@ -148,17 +147,37 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
                 return false
             }
         default:
-            return false
+            handled = false
         }
+        if !handled, let key {
+            if modifiers == .command, key == "y" {   // ⌘Y
+                toggleQuickLook()
+                handled = true
+            } else if modifiers == .command, key == "c", search.navigated {   // ⌘C
+                // Don't hijack copying selected text from the preview pane or search field.
+                if ((window?.firstResponder as? NSTextView)?.selectedRange().length ?? 0) > 0 { return false }
+                guard let row = search.selectedRow else { return false }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([row.url as NSURL])
+                search.flash("Copied \(row.name)")
+                handled = true
+            } else if modifiers == [.command, .option], key == "c" {   // ⌥⌘C: Copy Path
+                guard let row = search.selectedRow else { return false }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(row.url.path, forType: .string)
+                search.flash("Copied path of \(row.name)")
+                handled = true
+            }
+        }
+        guard handled else { return false }
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { updateQuickLook() }
         return true
     }
 
     func toggleQuickLook() {
-        let panel = QLPreviewPanel.shared()!
-        if QLPreviewPanel.sharedPreviewPanelExists(), panel.isVisible {
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
             panel.orderOut(nil)
-        } else if search.selectedRow != nil {
+        } else if search.selectedRow != nil, let panel = QLPreviewPanel.shared() {
             updateQuickLook()
             panel.makeKeyAndOrderFront(nil)
         }
@@ -199,10 +218,10 @@ final class QuickLookWindow: NSWindow, QLPreviewPanelDataSource {
 @Observable
 final class SearchModel {
     var query = "" {
-        didSet { if query != oldValue { run() } }
+        didSet { if !suppressRun, query != oldValue { run() } }
     }
     var filter: ResultGroupKind? {
-        didSet { if filter != oldValue { run() } }
+        didSet { if !suppressRun, filter != oldValue { run() } }
     }
     private(set) var results = ResultSet.empty
     /// Results per kind for the query, whatever the filter (the counts on the kind buttons).
@@ -210,6 +229,8 @@ final class SearchModel {
     private(set) var hasResults = false
     /// What the window shows instead of results: "code:" alone (what to type), or code search that's off.
     private(set) var codePhase: SearchPhase?
+    /// Transient feedback in the status bar ("Copied …").
+    private(set) var note: String?
     var selection: String?
     var showWeaker = false
     var showsPreview = true
@@ -221,6 +242,8 @@ final class SearchModel {
     @ObservationIgnored private let engine: Engine
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var noteTask: Task<Void, Never>?
+    @ObservationIgnored private var suppressRun = false
 
     init(engine: Engine) {
         self.engine = engine
@@ -232,6 +255,50 @@ final class SearchModel {
     /// A search of code: the Code filter, or "code:" typed.
     var isCode: Bool { filter == .code || CodeQuery.text(of: query) != nil }
     var selectedRow: ResultRow? { rows.first { $0.id == selection } ?? rows.first }
+
+    private var needsSearch: Bool {
+        !hasResults && codePhase == nil && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Sets query and filter together in a single search pass.
+    func set(query: String, filter: ResultGroupKind?) {
+        guard self.query != query || self.filter != filter || (needsSearch && task == nil) else { return }
+        suppressRun = true
+        self.filter = filter
+        self.query = query
+        suppressRun = false
+        run()
+    }
+
+    /// Restarts a search that was cancelled when the window closed before results arrived.
+    func resumeIfNeeded() {
+        guard needsSearch, task == nil else { return }
+        run()
+    }
+
+    /// Switches the kind filter; leaving code mode strips any leading "code:" prefix so the click takes effect.
+    func setFilter(_ newFilter: ResultGroupKind?) {
+        var nextQuery = query
+        if newFilter != .code, let stripped = CodeQuery.text(of: query) {
+            nextQuery = stripped
+        }
+        set(query: nextQuery, filter: newFilter)
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+
+    func flash(_ text: String) {
+        note = text
+        noteTask?.cancel()
+        noteTask = Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            note = nil
+        }
+    }
 
     /// A click on a result: like the arrow keys, it makes Space and ← → act on the results.
     func select(_ row: ResultRow) {
@@ -258,7 +325,7 @@ final class SearchModel {
     func move(by step: Int) {
         let ids = rows.map(\.id)
         guard !ids.isEmpty else { return }
-        let index = selection.flatMap { ids.firstIndex(of: $0) } ?? -1
+        let index = selection.flatMap { ids.firstIndex(of: $0) } ?? 0
         selection = ids[max(0, min(ids.count - 1, index + step))]
         navigated = true
     }
@@ -285,19 +352,18 @@ final class SearchModel {
             codePhase = engine.hasCode ? .codeHint : .codeOff
             return
         }
-        engine.prewarm()
-        engine.embedAhead(text, code: code)
+        engine.embedAhead(text, code: code, scope: "window")
         let filter = self.filter
         let showAt = ContinuousClock.now + SearchPanelController.typingPause
         if code {
             task = Task {
-                let vector = await engine.embedQuery(text, code: true)
+                let vector = await engine.embedQuery(text, code: true, scope: "window")
                 guard !Task.isCancelled, current == generation else { return }
                 let hits = await engine.search(text, vector: vector, prefixLast: false, limit: 120, code: true)
                 try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
                 guard !Task.isCancelled, current == generation else { return }
                 counts = [.code: Searcher.strongCount(hits)]
-                results = ResultSet(hits, query: text)
+                results = ResultSet(hits, query: text, isCode: true)
                 showWeaker = false
                 if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
                 hasResults = true
@@ -306,7 +372,7 @@ final class SearchModel {
             return
         }
         task = Task {
-            let vector = await engine.embedQuery(text)
+            let vector = await engine.embedQuery(text, scope: "window")
             guard !Task.isCancelled, current == generation else { return }
             let all = await engine.search(text, vector: vector, prefixLast: false, limit: 120)
             let shown = filter == nil ? all : await engine.search(text, vector: vector, prefixLast: false,
@@ -418,7 +484,8 @@ struct SearchWindowView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if !model.hasFolders {
+        let trimmed = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !model.hasFolders && !model.hasCode {
             VStack(spacing: 0) {
                 BrandMark()
                 Text("Choose folders to search").font(.system(size: 20, weight: .bold)).padding(.top, 18)
@@ -433,7 +500,7 @@ struct SearchWindowView: View {
             }
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if search.query.trimmingCharacters(in: .whitespaces).isEmpty {
+        } else if trimmed.isEmpty {
             SearchHome(search: search, model: model, engine: app.engine)
         } else if let phase = search.codePhase {
             CodeOffOrHint(phase: phase, search: search) { app.chooseCodeFolders() }
@@ -441,7 +508,7 @@ struct SearchWindowView: View {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if search.results.isEmpty {
             EmptyState(symbol: search.isCode ? FileKind.code.symbol : "magnifyingglass",
-                       title: "No good matches for “\(search.query.trimmingCharacters(in: .whitespaces))”",
+                       title: "No good matches for “\(trimmed)”",
                        message: search.isCode ? "Try saying what the code does, or a name that's in it."
                            : "Try describing what's in it: what you'd see or hear, or words you remember.")
         } else if search.isCode {
@@ -462,8 +529,10 @@ struct SearchWindowView: View {
                 .lineLimit(1)
                 .help("Folders and indexing")
             Spacer()
-            if search.hasResults, !search.query.isEmpty {
-                Text(model.resultsCaveat ?? resultCount).lineLimit(1)
+            if let note = search.note {
+                Text(note).lineLimit(1)
+            } else if search.hasResults, !search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text((search.isCode ? nil : model.resultsCaveat) ?? resultCount).lineLimit(1)
             }
             if let version = model.updateAvailable {
                 Button {
@@ -505,19 +574,19 @@ private struct KindFilters: View {
     var body: some View {
         HStack(spacing: 6) {
             chip(title: "All", symbol: nil, count: nil, selected: search.filter == nil && !search.isCode) {
-                search.filter = nil
+                search.setFilter(nil)
             }
             ForEach(ResultGroupKind.files, id: \.self) { kind in
                 chip(title: kind.title, symbol: kind.symbol, count: search.isCode ? nil : search.counts[kind],
                      selected: search.filter == kind && !search.isCode) {
-                    search.filter = search.filter == kind ? nil : kind
+                    search.setFilter(search.filter == kind && !search.isCode ? nil : kind)
                 }
             }
             if showsCode {
                 Divider().frame(height: 16).padding(.horizontal, 4)
                 chip(title: "Code", symbol: FileKind.code.symbol, count: search.isCode ? search.counts[.code] : nil,
                      selected: search.isCode, shortcut: 7) {
-                    search.filter = search.filter == .code ? nil : .code
+                    search.setFilter(search.isCode ? nil : .code)
                 }
             }
         }
@@ -530,7 +599,7 @@ private struct KindFilters: View {
             HStack(spacing: 5) {
                 if let symbol { Image(systemName: symbol).font(.system(size: 10.5)) }
                 Text(title)
-                if let count, !search.query.isEmpty {
+                if let count, !search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text("\(count)").monospacedDigit().opacity(0.6)
                 }
             }
@@ -956,10 +1025,16 @@ private struct ExampleChip: View {
         .buttonStyle(.plain)
         .help("Search for “\(text)”")
         .onHover { inside in
+            guard inside != hovering else { return }
             hovering = inside
             if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
         }
-        .onDisappear { if hovering { NSCursor.pop() } }
+        .onDisappear {
+            if hovering {
+                hovering = false
+                NSCursor.pop()
+            }
+        }
     }
 }
 

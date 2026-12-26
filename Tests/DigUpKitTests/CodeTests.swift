@@ -403,4 +403,34 @@ import Testing
         #expect(abs(estimate.seconds - 21 * Costs().codeStretch) < 1e-9)
         #expect(estimate.bytes > 21 * 1600 && estimate.bytes < 200_000)
     }
+
+    @Test func smallCodeFilesBatchIntoFewerEmbeddingCalls() throws {
+        final class CountingEmbedder: Embedder {
+            let info = WorkerInfo(model: "count", revision: "0000000", runtime: "test", dtype: "f32",
+                                  dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            var calls = 0
+            var texts = 0
+            func embedTexts(_ inputs: [String]) throws -> [[Float]] {
+                calls += 1
+                texts += inputs.count
+                return inputs.map(FakeEmbedder.vector(for:))
+            }
+            func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] { [] }
+            func embedAudio(_ paths: [String]) throws -> [Embedding] { [] }
+            func close() {}
+        }
+        try write("repo/.git/HEAD", "ref: refs/heads/main\n")
+        for i in 0..<8 {
+            try write("repo/mod\(i).py", "def helper_\(i)(value):\n    return value + \(i)\n")
+        }
+        let store = try IndexStore(directory: folder.appendingPathComponent("index"), file: IndexStore.codeFile)
+        let embedder = CountingEmbedder()
+        let indexer = try Indexer(store: store, options: codeOptions, makeEmbedder: { embedder })
+        _ = try indexer.sync([folder.appendingPathComponent("repo")])
+        let states = try indexer.run()
+        #expect(states == ["done": 8])
+        #expect(embedder.texts == 8)
+        // Cold-start file 0 runs alone, remaining 7 small source files batch into 1 RPC (total 2 calls).
+        #expect(embedder.calls == 2)
+    }
 }

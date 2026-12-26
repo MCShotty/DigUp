@@ -67,7 +67,10 @@ final class Previews {
                   let page = document.page(at: max(0, number - 1)) ?? document.page(at: 0) else { return nil }
             let transform = page.transform(for: .cropBox)
             let bounds = page.bounds(for: .cropBox).applying(transform)
-            let marks = Self.places(of: words, on: page)
+            let marks = Self.places(of: words, on: page).sorted { lhs, rhs in
+                let a = lhs.applying(transform), b = rhs.applying(transform)
+                return a.maxY != b.maxY ? a.maxY > b.maxY : a.minX < b.minX
+            }
             var shown = CGRect(origin: .zero, size: bounds.size)
             if let first = marks.first?.applying(transform) {
                 let height = min(bounds.height, bounds.width / 1.5)
@@ -239,7 +242,7 @@ struct PreviewPicture: View {
         // without its controls.
         .onDisappear { if PreviewPlayback.shared.isCurrent(row) { PreviewPlayback.shared.stop() } }
         .task(id: Previews.shared.key(row, max(size.width, size.height))) {
-            guard row.segment != .chunk, row.kind != .code else { return }
+            guard row.segment != .chunk, row.kind != .code, row.kind != .audio else { return }
             let side = max(size.width, size.height)
             image = Previews.shared.cached(row, side: side)
             loaded = image != nil
@@ -386,7 +389,12 @@ struct Passage: View {
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.12),
                                                                                     lineWidth: 0.5))
         .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
-        .task(id: row.previewKey) { text = await Previews.shared.passage(row.segmentID, false) }
+        .task(id: row.segmentID) {
+            text = nil
+            let loaded = await Previews.shared.passage(row.segmentID, false)
+            guard !Task.isCancelled else { return }
+            text = loaded
+        }
     }
 
     /// "Part 2 of 5", when the document has more than one.
@@ -461,7 +469,9 @@ struct CodeLines: View {
             }
             .scrollIndicators(.never)
             .onChange(of: text) {
-                if let target = focusOffset ?? firstMarked, target > 3 { proxy.scrollTo(target - 2, anchor: .top) }
+                guard text != nil else { return }
+                let target = focusOffset ?? firstMarked ?? 0
+                proxy.scrollTo(target > 3 ? target - 2 : 0, anchor: .top)
             }
         }
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045)))
@@ -471,7 +481,12 @@ struct CodeLines: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.1),
                                                                                     lineWidth: 0.5))
-        .task(id: row.previewKey) { text = await Previews.shared.passage(row.segmentID, true) }
+        .task(id: row.segmentID) {
+            text = nil
+            let loaded = await Previews.shared.passage(row.segmentID, true)
+            guard !Task.isCancelled else { return }
+            text = loaded
+        }
     }
 
     private var lines: [String] {

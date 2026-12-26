@@ -38,24 +38,115 @@ pub struct Status {
     pub measuring: bool,
     /// Indexing is paused (Pause Indexing): nothing is read until it's resumed; search goes on.
     pub paused: bool,
+    /// When a timed pause automatically ends (Unix epoch seconds), if set.
+    pub paused_until: Option<u64>,
     /// Outside the set hours (Settings → Folders): when they begin ("01:00").
     pub held_until: Option<String>,
+    /// Startup or registration error for the global shortcut (cleared when a shortcut registers cleanly).
+    pub hotkey_error: Option<String>,
     /// Most recent fatal or sync error message reported by `index-service`.
     pub last_error: Option<String>,
     /// Basename of the file currently being read (e.g. a slow video or large PDF).
     pub current_file: Option<String>,
     /// Kind of the file currently being read ("video", "pdf", ...).
     pub current_kind: Option<String>,
+    /// Code-index counts (used when only code folders are configured, without clobbering active main indexing).
+    pub code_files: u64,
+    pub code_searchable: u64,
+    pub code_pending: u64,
+    code_only_indexing: bool,
 }
 
 impl Status {
-    /// An index-service event (`Sources/digup/IndexService.swift`); events about the code index don't count here.
+    /// An index-service event (`Sources/digup/IndexService.swift`). Code-index events update code counts, fatal
+    /// errors, and active state when no main folders are indexing, without clobbering an active main-index pass.
     pub fn apply(&mut self, event: &Value) {
-        if event["code"] == true {
-            return;
-        }
         let kind = event["event"].as_str().unwrap_or_default();
         let count = |key: &str| event[key].as_u64().unwrap_or(0);
+        if event["code"] == true {
+            if matches!(kind, "sync" | "idle" | "waiting" | "counts") && event["files"].is_u64() {
+                self.code_files = count("files");
+                self.code_searchable = count("searchable");
+                self.code_pending = count("pending");
+            }
+            let main_idle_empty = self.files == 0
+                && (self.code_only_indexing
+                    || matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Idle | Activity::Failed(_)));
+            match kind {
+                "scanning" if main_idle_empty => {
+                    self.code_only_indexing = true;
+                    self.activity = Activity::Scanning;
+                }
+                "reading" => {
+                    if self.current_file.is_none() || main_idle_empty {
+                        if let Some(path) = event["path"].as_str() {
+                            let name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path);
+                            self.current_file = Some(name.to_string());
+                            self.current_kind = event["kind"].as_str().map(String::from);
+                        }
+                    }
+                }
+                "sync" => {
+                    let new = count("new");
+                    if main_idle_empty {
+                        self.last_error = None;
+                        if new > 0 || self.code_pending > 0 {
+                            let total = if new > 0 { new } else { self.code_pending };
+                            self.code_only_indexing = true;
+                            self.activity = Activity::Indexing { done: 0, total };
+                        } else if matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Failed(_)) {
+                            self.code_only_indexing = false;
+                            self.activity = Activity::Idle;
+                        }
+                    }
+                }
+                "file" => {
+                    self.code_pending = self.code_pending.saturating_sub(1);
+                    if matches!(event["state"].as_str(), Some("done" | "partial")) {
+                        self.code_searchable += 1;
+                    }
+                    if self.code_only_indexing && self.files == 0 {
+                        self.current_file = None;
+                        self.current_kind = None;
+                        self.last_error = None;
+                        self.activity = Activity::Indexing { done: count("done"), total: count("total") };
+                    } else if !matches!(self.activity, Activity::Indexing { .. } | Activity::Finishing { .. }) {
+                        self.current_file = None;
+                        self.current_kind = None;
+                    }
+                }
+                "idle" | "waiting" => {
+                    if self.code_only_indexing || main_idle_empty {
+                        self.current_file = None;
+                        self.current_kind = None;
+                        if kind == "idle" {
+                            self.last_error = None;
+                        }
+                        self.code_only_indexing = false;
+                        self.activity = Activity::Idle;
+                    }
+                }
+                "error" => {
+                    self.current_file = None;
+                    self.current_kind = None;
+                    if let Some(msg) = event["message"].as_str() {
+                        self.last_error = Some(msg.to_string());
+                    }
+                    if event["fatal"] == true {
+                        self.code_only_indexing = false;
+                        self.activity = Activity::Failed("Indexing stopped".into());
+                    }
+                }
+                "exit" | "ended" => {
+                    if self.code_only_indexing || self.files == 0 {
+                        self.code_only_indexing = false;
+                        self.clear_active();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // Only count-bearing events carry the full index totals; "rest", "pruned", and "rescan" use "files" for
         // step/pruned/rescanned counts and omit "searchable", "pending", and "unfinished".
         if matches!(kind, "sync" | "idle" | "waiting" | "counts") && event["files"].is_u64() {
@@ -65,7 +156,10 @@ impl Status {
             self.unfinished = count("unfinished");
         }
         match kind {
-            "scanning" if !matches!(self.activity, Activity::Failed(_)) => self.activity = Activity::Scanning,
+            "scanning" => {
+                self.code_only_indexing = false;
+                self.activity = Activity::Scanning;
+            }
             "reading" => {
                 if let Some(path) = event["path"].as_str() {
                     let name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path);
@@ -74,18 +168,21 @@ impl Status {
                 }
             }
             "sync" => {
+                self.code_only_indexing = false;
                 if event["left_out"].is_object() {
                     self.left_out = event["left_out"].clone();
                 }
                 self.last_error = None;
                 let new = count("new");
-                if new > 0 {
-                    self.activity = Activity::Indexing { done: 0, total: new };
+                if new > 0 || self.pending > 0 {
+                    let total = if new > 0 { new } else { self.pending };
+                    self.activity = Activity::Indexing { done: 0, total };
                 } else if matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Failed(_)) {
                     self.activity = Activity::Idle;
                 }
             }
             "file" => {
+                self.code_only_indexing = false;
                 self.current_file = None;
                 self.current_kind = None;
                 self.last_error = None;
@@ -97,17 +194,20 @@ impl Status {
                 }
             }
             "rest" => {
+                self.code_only_indexing = false;
                 self.current_file = None;
                 self.current_kind = None;
                 self.activity = Activity::Finishing { done: count("done"), total: count("total"), files: count("files") };
             }
             "idle" => {
+                self.code_only_indexing = false;
                 self.current_file = None;
                 self.current_kind = None;
                 self.last_error = None;
                 self.activity = Activity::Idle;
             }
             "waiting" => {
+                self.code_only_indexing = false;
                 self.current_file = None;
                 self.current_kind = None;
                 self.activity = Activity::Idle;
@@ -126,11 +226,13 @@ impl Status {
                     self.last_error = Some(msg.to_string());
                 }
                 if event["fatal"] == true {
+                    self.code_only_indexing = false;
                     self.activity = Activity::Failed("Indexing stopped".into());
                 }
             }
             // The helper is gone: whatever it was doing is over.
             "exit" | "ended" => {
+                self.code_only_indexing = false;
                 self.clear_active();
             }
             _ => {}
@@ -142,6 +244,7 @@ impl Status {
     pub fn clear_active(&mut self) {
         self.current_file = None;
         self.current_kind = None;
+        self.code_only_indexing = false;
         if matches!(
             self.activity,
             Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. }
@@ -150,8 +253,28 @@ impl Status {
         }
     }
 
+    /// Clears a previous `Failed` state when starting a fresh retry pass.
+    pub fn clear_failed(&mut self) {
+        if matches!(self.activity, Activity::Failed(_)) {
+            self.activity = Activity::Scanning;
+            self.last_error = None;
+        }
+    }
+
+    fn effective_counts(&self) -> (u64, u64, u64) {
+        if self.files > 0 || self.code_files == 0 {
+            (self.files, self.searchable, self.pending)
+        } else {
+            (self.code_files, self.code_searchable, self.code_pending)
+        }
+    }
+
     /// One line for the tray and the window: "Indexing 42% · 120 of 306", "306 files indexed".
     pub fn line(&self, has_folders: bool, model: &Value) -> String {
+        self.line_at(has_folders, model, crate::hours::now_epoch_secs())
+    }
+
+    fn line_at(&self, has_folders: bool, model: &Value, now_epoch: u64) -> String {
         if !has_folders {
             return "No folders chosen yet".into();
         }
@@ -165,22 +288,34 @@ impl Status {
         if self.measuring {
             return "Checking this computer's speed…".into();
         }
+        let (_, searchable, pending) = self.effective_counts();
         // Paused or outside set hours takes precedence over any in-flight indexing activity while the helper winds down.
-        if self.paused || self.held_until.is_some() {
-            if self.pending > 0 {
-                let waiting = format!("{} {} waiting", number(self.pending), plural(self.pending, "file", "files"));
-                return match &self.held_until {
-                    _ if self.paused => format!("Paused · {waiting}"),
-                    Some(start) => format!("{waiting} · indexing from {start}"),
-                    None => format!("{waiting} to be indexed"),
-                };
+        if self.paused {
+            if let Some(until) = self.paused_until {
+                let remaining_secs = until.saturating_sub(now_epoch);
+                if remaining_secs == 0 {
+                    return "Paused · resuming…".into();
+                }
+                let mins = (remaining_secs + 59) / 60;
+                if mins < 60 {
+                    return format!("Paused · resumes in {mins}m");
+                }
+                return format!("Paused · resumes at {}", crate::hours::local_clock_for_epoch(until));
             }
-            let indexed = format!("{} {} indexed", number(self.searchable), plural(self.searchable, "file", "files"));
-            return match &self.held_until {
-                _ if self.paused => format!("{indexed} · paused"),
-                Some(start) => format!("{indexed} · indexing from {start}"),
-                None => indexed,
-            };
+            if pending > 0 {
+                let waiting = format!("{} {} waiting", number(pending), plural(pending, "file", "files"));
+                return format!("Paused · {waiting}");
+            }
+            let indexed = format!("{} {} indexed", number(searchable), plural(searchable, "file", "files"));
+            return format!("{indexed} · paused");
+        }
+        if let Some(start) = &self.held_until {
+            if pending > 0 {
+                let waiting = format!("{} {} waiting", number(pending), plural(pending, "file", "files"));
+                return format!("{waiting} · indexing from {start}");
+            }
+            let indexed = format!("{} {} indexed", number(searchable), plural(searchable, "file", "files"));
+            return format!("{indexed} · indexing from {start}");
         }
         match self.activity {
             Activity::Starting => "Starting…".into(),
@@ -190,12 +325,12 @@ impl Status {
                 let which = if files > 0 { format!("{} long {}", number(files), plural(files, "file", "files")) } else { "long files".into() };
                 format!("Reading the rest of {which} · {}%", percent(done, total))
             }
-            _ if self.pending > 0 => {
-                let waiting = format!("{} {} waiting", number(self.pending), plural(self.pending, "file", "files"));
+            _ if pending > 0 => {
+                let waiting = format!("{} {} waiting", number(pending), plural(pending, "file", "files"));
                 format!("{waiting} to be indexed")
             }
             _ => {
-                format!("{} {} indexed", number(self.searchable), plural(self.searchable, "file", "files"))
+                format!("{} {} indexed", number(searchable), plural(searchable, "file", "files"))
             }
         }
     }
@@ -208,7 +343,8 @@ impl Status {
         if model["state"] == "npu_setup" {
             return Some("Setting up Intel NPU…".into());
         }
-        if self.paused && self.pending > 0 {
+        let (_, _, pending) = self.effective_counts();
+        if self.paused && pending > 0 {
             return Some("Indexing paused".into());
         }
         if self.paused || self.held_until.is_some() {
@@ -222,8 +358,11 @@ impl Status {
 
     /// Something is under way or can't start: Index Now has nothing to add.
     pub fn busy(&self, model: &Value) -> bool {
-        model["state"] != "ready" || self.measuring || self.paused || self.held_until.is_some()
-            || matches!(self.activity, Activity::Indexing { .. } | Activity::Finishing { .. })
+        model["state"] != "ready"
+            || self.measuring
+            || self.paused
+            || self.held_until.is_some()
+            || matches!(self.activity, Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. })
     }
 
     /// 0…1 while something is under way (the download, then an indexing pass or the rest of long files).
@@ -259,13 +398,15 @@ impl Status {
                 }
             }
         }
-        (self.pending > 0).then(|| {
-            format!("{} {} indexed yet", number(self.pending), plural(self.pending, "file isn't", "files aren't"))
+        let (_, _, pending) = self.effective_counts();
+        (pending > 0).then(|| {
+            format!("{} {} indexed yet", number(pending), plural(pending, "file isn't", "files aren't"))
         })
     }
 
     /// What the pages show: the line, the progress, the caveat, and the counts.
     pub fn snapshot(&self, has_folders: bool, model: &Value) -> Value {
+        let (files, searchable, pending) = self.effective_counts();
         let indexing = match self.activity {
             Activity::Indexing { done, total } => json!({"done": done, "total": total}),
             _ => Value::Null,
@@ -280,13 +421,17 @@ impl Status {
             "caveat": self.caveat(model),
             "indexing": indexing,
             "rest": rest,
-            "files": self.files,
-            "searchable": self.searchable,
-            "pending": self.pending,
+            "files": files,
+            "searchable": searchable,
+            "pending": pending,
             "unfinished": self.unfinished,
+            "missing": self.missing,
+            "unreadable": self.unreadable,
             "measuring": self.measuring,
             "paused": self.paused,
+            "pausedUntil": self.paused_until,
             "heldUntil": self.held_until,
+            "hotkeyError": self.hotkey_error,
             "lastError": self.last_error,
             "currentFile": self.current_file,
             "currentKind": self.current_kind,
@@ -395,6 +540,77 @@ mod tests {
         held.held_until = None;
         held.paused = true;
         assert_eq!(held.line(true, &ready), "Paused · 4 files waiting");
+    }
+
+    #[test]
+    fn bulk_sync_with_zero_new_and_positive_pending_enters_indexing() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({
+            "event": "sync", "new": 0, "files": 250, "searchable": 100, "pending": 150, "unfinished": 0
+        }));
+        assert_eq!(status.activity, Activity::Indexing { done: 0, total: 150 });
+        assert!(status.busy(&ready));
+        assert_eq!(status.progress(&ready), Some(0.0));
+        assert_eq!(status.line(true, &ready), "Indexing 0% · 0 of 150");
+    }
+
+    #[test]
+    fn scanning_is_busy_and_clears_failed_on_retry() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({"event": "error", "message": "boom", "fatal": true}));
+        assert!(matches!(status.activity, Activity::Failed(_)));
+
+        status.apply(&json!({"event": "scanning"}));
+        assert_eq!(status.activity, Activity::Scanning);
+        assert!(status.busy(&ready));
+        assert_eq!(status.line(true, &ready), "Checking folders…");
+    }
+
+    #[test]
+    fn code_only_events_update_counts_and_fatal_errors() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({"event": "scanning", "code": true}));
+        assert_eq!(status.activity, Activity::Scanning);
+        status.apply(&json!({"event": "sync", "code": true, "new": 4, "files": 4, "searchable": 0, "pending": 4}));
+        assert_eq!(status.activity, Activity::Indexing { done: 0, total: 4 });
+        status.apply(&json!({"event": "reading", "code": true, "path": "/repo/src/lib.rs", "kind": "code"}));
+        assert_eq!(status.current_file.as_deref(), Some("lib.rs"));
+        status.apply(&json!({"event": "idle", "code": true, "files": 4, "searchable": 4, "pending": 0}));
+        assert_eq!(status.activity, Activity::Idle);
+        assert_eq!(status.line(true, &ready), "4 files indexed");
+        assert_eq!(status.snapshot(true, &ready)["searchable"], 4);
+
+        // Fatal error in code index is never silently dropped.
+        status.apply(&json!({"event": "error", "code": true, "message": "code db locked", "fatal": true}));
+        assert_eq!(status.activity, Activity::Failed("Indexing stopped".into()));
+        assert_eq!(status.last_error.as_deref(), Some("code db locked"));
+    }
+
+    #[test]
+    fn snapshot_includes_missing_unreadable_hotkey_error_and_timed_pause() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({"event": "missing", "folders": ["/mnt/usb"], "unreadable": ["/root/secret"]}));
+        status.hotkey_error = Some("The shortcut Ctrl+Shift+Space is taken".into());
+        status.paused = true;
+        status.paused_until = Some(1_700_001_440);
+
+        let snap = status.snapshot(true, &ready);
+        assert_eq!(snap["missing"], json!(["/mnt/usb"]));
+        assert_eq!(snap["unreadable"], json!(["/root/secret"]));
+        assert_eq!(snap["hotkeyError"], json!("The shortcut Ctrl+Shift+Space is taken"));
+        assert_eq!(snap["pausedUntil"], json!(1_700_001_440u64));
+
+        assert_eq!(status.line_at(true, &ready, 1_700_000_000), "Paused · resumes in 24m");
+        assert_eq!(status.line_at(true, &ready, 1_700_001_440), "Paused · resuming…");
+
+        status.paused_until = Some(1_700_007_200);
+        let long_line = status.line_at(true, &ready, 1_700_000_000);
+        assert!(long_line.starts_with("Paused · resumes at "), "{long_line}");
+        assert_eq!(long_line.len(), "Paused · resumes at HH:MM".len());
     }
 
     #[test]

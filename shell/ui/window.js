@@ -1,13 +1,18 @@
 // DigUp's window on Windows and Linux (tried out on the Mac first), for the searches the panel is too small for: kind
-// filters with what the query found of each kind, the results as a grid of pictures (code as a list), the selected
-// one in a preview pane with why it matched, and a status bar with indexing. Before a search it shows the home:
-// examples to try, what's indexed, the shortcut. The Mac app's search window (Sources/DigUpApp/SearchWindow.swift) is
-// the reference; the helper (`digup search-service`) does the work, and results.js has what a result says.
+// filters with what the query found of each kind, structured filters & sort, semantic Find Similar, the results as a
+// grid of pictures (code as a list), a resizable preview pane with PDF scrubber & file details, and a status bar with
+// indexing. Before a search it shows the home: pinned files, recent searches, examples, what's indexed, and shortcut.
 "use strict";
 
 const TYPING_PAUSE = 120;      // ms after the last keystroke until the search runs (the query was embedded meanwhile)
 const PREVIEW_DEBOUNCE = 45;   // ms debounce for uncached heavy preview IPC during rapid arrow navigation
+const RECENT_DWELL_MS = 2000;  // ms dwell on non-empty query with hits before recording a recent search
+const DEFAULT_PREVIEW_WIDTH = 324;
+const MIN_PREVIEW_WIDTH = 260;
+const MAX_PREVIEW_WIDTH = 520;
+const NARROW_COLLAPSE_WIDTH = 760;
 const LIMIT = 120;
+
 const FILTERS = [
   ...(isWindows ? [
     { key: "apps", title: "Apps", kinds: ["app"], icon: "app" },
@@ -19,48 +24,80 @@ const FILTERS = [
   { key: "video", title: "Video", kinds: ["video"], icon: "video" },
   { key: "audio", title: "Audio", kinds: ["audio"], icon: "audio" },
 ];
-const FILTER_OF_KIND = { app: "apps", setting: "settings", screenshot: "screenshots", image: "images",
-                         pdf: "documents", doc: "documents", video: "video", audio: "audio" };
+const FILTER_OF_KIND = {
+  app: "apps", setting: "settings", screenshot: "screenshots", image: "images",
+  pdf: "documents", doc: "documents", video: "video", audio: "audio",
+};
 const EXAMPLES = [
   ["a screenshot of an error message", "screenshots"], ["receipt", "documents"], ["whiteboard notes", "images"],
   ["someone laughing", "audio"], ["a dog on the beach", "video"], ["slides about the budget", "documents"],
 ];
+const CODE_EXAMPLES = [
+  ["retry a request with backoff", "code"], ["where the settings are saved", "code"],
+  ["parse command line arguments", "code"], ["keyboard shortcut handler", "code"],
+];
 /// What the home counts, in this order: "136 screenshots, 104 images, 25 PDFs…"
 const KIND_ORDER = ["screenshot", "image", "pdf", "doc", "audio", "video", "code"];
-const COUNTED = { screenshot: ["screenshot", "screenshots"], image: ["image", "images"], pdf: ["PDF", "PDFs"],
-                  doc: ["document", "documents"], audio: ["audio file", "audio files"], video: ["video", "videos"],
-                  code: ["code file", "code files"] };
+const COUNTED = {
+  screenshot: ["screenshot", "screenshots"], image: ["image", "images"], pdf: ["PDF", "PDFs"],
+  doc: ["document", "documents"], audio: ["audio file", "audio files"], video: ["video", "videos"],
+  code: ["code file", "code files"],
+};
 const SEARCH_ICON = '<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15 L20.5 20.5"/></svg>';
 const ALERT_ICON = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8 V12.5 M12 16 H12.01"/></svg>';
 
 const $ = (id) => document.getElementById(id);
 const $query = $("query"), $content = $("content"), $side = $("side"), $kinds = $("kinds"), $menu = $("menu");
+const $field = $("field"), $syntaxHelp = $("syntax-help"), $filtersBar = $("filters-bar");
+const $filterDate = $("filter-date"), $filterFolder = $("filter-folder"), $filterSort = $("filter-sort");
+const $clearFilters = $("clear-filters"), $similarBanner = $("similar-banner"), $loadingBar = $("loading-bar");
+const $splitter = $("splitter"), $caveat = $("caveat");
+if ($menu && !$menu.childElementCount) $menu.hidden = true;
 
 const state = {
   query: "",
   filter: null,         // a FILTERS key, "code", or null for everything
-  text: "",             // what was searched (without "code:")
+  filters: {            // F1 structured UI filters (merged with inline operators)
+    date: "",           // "" | "today" | "7d" | "30d" | "1y"
+    folder: "",         // "" | root path
+    sort: "relevance",  // "relevance" | "newest" | "oldest" | "largest" | "name"
+  },
+  similar: null,        // F2: null or { path, title, kind, segmentId, code }
+  text: "",             // what was searched (clean query without operators/code:)
   ranked: [],           // the strong results, best first
   weaker: [],           // below half the best one's score: folded
   counts: {},           // strong results of each filter for the query, whatever the filter (the chips' numbers)
   meaning: true,        // the results matched by meaning too (false: words only)
+  totalMatches: null,
+  lastMs: null,
+  warning: null,
+  warningDismissed: false,
   hasResults: false,    // the results of the query in the field are in
+  loading: false,
   codePhase: null,      // "hint": "code:" alone; "off": no code folders
   selection: null,      // a result's path
   showWeaker: false,
   showsPreview: true,
-  navigated: false,     // the selection was moved by the arrow keys or a click since the last edit: ← → move it then
+  previewWidth: DEFAULT_PREVIEW_WIDTH,
+  pdfPage: null,        // F3: currently scrubbed page for selected PDF hit
+  navigated: false,     // the selection was moved by the arrow keys or a click since the last edit
   generation: 0,
   timer: null,
   composing: false,
   error: null,
-  lastAll: null,        // cached unfiltered reply for { text, code, reply } to avoid redundant RPC on filter switch
+  lastAll: null,        // cached unfiltered reply { key, isUnfiltered, reply }
   info: { folders: [], hotkey: null, copilotKey: false, hasCode: false },
-  app: {},              // indexing and the model, from the shell (status.rs): line, progress, caveat, counts
+  app: {},              // indexing and the model, from the shell (status.rs)
   indexed: null,        // files indexed of each kind (the home)
+  history: { recent: [], pinned: [] },
 };
 let debugPending = false;
 let previewTimer = null;
+let bigPreviewTimer = null;
+let dwellTimer = null;
+let compEndTimer = null;
+let pauseCountdownTimer = null;
+let justEndedComposition = false;
 let copyFeedback = null;
 let copyTimer = null;
 let chipsHasCode = null;
@@ -68,93 +105,382 @@ let optionSeq = 0;
 let menuReturnFocus = null;
 let bigReturnFocus = null;
 let infoRefreshInFlight = false;
+let started = false;
+let sawStateEvent = false;
+let indexedSeq = 0;
+let currentPreviewText = null;
+let narrowAutoHidden = false;
+const fileInfoCache = new Map();
+
+// Dynamic popovers (appended to body so minimal test DOMs work cleanly)
+const $suggest = element("div", "suggest");
+$suggest.hidden = true;
+$suggest.setAttribute("role", "listbox");
+$suggest.setAttribute("aria-label", "Search operator suggestions");
+document.body.append($suggest);
+let suggestState = null;
+
+const $helpPopover = element("div", "help-popover");
+$helpPopover.hidden = true;
+$helpPopover.setAttribute("role", "dialog");
+$helpPopover.setAttribute("aria-label", "Search operators and keyboard shortcuts");
+document.body.append($helpPopover);
+
+const $warningBanner = element("div", "warning-banner");
+$warningBanner.hidden = true;
+if ($similarBanner?.parentElement) $similarBanner.parentElement.append($warningBanner);
+
+function setLoading(on) {
+  state.loading = Boolean(on);
+  if ($loadingBar) $loadingBar.hidden = !state.loading;
+  if ($content) $content.setAttribute("aria-busy", String(state.loading));
+}
+
+function isPinned(path) {
+  return state.history.pinned.some((item) => sameFilePath(item.path, path));
+}
+
+function applyHistory(data) {
+  if (!data || typeof data !== "object") return;
+  const recent = Array.isArray(data.recent) ? data.recent : [];
+  const pinned = Array.isArray(data.pinned) ? data.pinned : [];
+  state.history = { recent, pinned };
+  if (!isSearchActive() && state.info.folders.length) {
+    renderContent();
+  } else if (state.hasResults) {
+    syncPinBadges();
+  }
+}
+
+function syncPinBadges() {
+  for (const item of $content.querySelectorAll("[data-path]")) {
+    const pinned = isPinned(item.dataset.path);
+    const pic = item.querySelector(".picture");
+    if (pic) {
+      let badge = pic.querySelector(".pin-badge");
+      if (pinned && !badge) {
+        badge = element("span", "pin-badge");
+        badge.innerHTML = iconSvg("starFilled");
+        badge.setAttribute("aria-label", "Pinned");
+        pic.append(badge);
+      } else if (!pinned && badge) {
+        badge.remove();
+      }
+    } else {
+      const head = item.querySelector(".head");
+      if (head) {
+        let star = head.querySelector(".pin-star");
+        if (pinned && !star) {
+          star = element("span", "pin-star");
+          star.innerHTML = iconSvg("starFilled");
+          star.setAttribute("aria-label", "Pinned");
+          head.append(star);
+        } else if (!pinned && star) {
+          star.remove();
+        }
+      }
+    }
+  }
+  const pinBtn = $side.querySelector("[data-action='pin']");
+  const hit = selectedHit();
+  if (pinBtn && hit) {
+    const pinned = isPinned(hit.path);
+    pinBtn.classList.toggle("pinned", pinned);
+    pinBtn.setAttribute("aria-pressed", String(pinned));
+    pinBtn.innerHTML = iconSvg(pinned ? "starFilled" : "star");
+    pinBtn.title = `${pinned ? "Unpin" : "Pin"} (${MOD}D)`;
+    pinBtn.setAttribute("aria-label", pinned ? "Unpin file" : "Pin file");
+  }
+}
+
+function collapseQuerySelection() {
+  if (typeof $query.setSelectionRange === "function" && $query.selectionStart != null
+      && $query.selectionStart !== $query.selectionEnd) {
+    const end = $query.value.length;
+    $query.setSelectionRange(end, end);
+  }
+}
 
 // MARK: Searching
 
+function parsedCurrentQuery() {
+  return parseQueryOperators(state.query, state.info.folders);
+}
+
 function isCode() {
-  return state.filter === "code" || /^code:/i.test(state.query.trim());
+  if (state.similar) return Boolean(state.similar.code);
+  return state.filter === "code" || parsedCurrentQuery().isCode;
 }
 
 function effectiveFilter() {
   return isCode() ? "code" : state.filter;
 }
 
-/// The query or the filter changed: after a short pause in typing, the search (and the same search of one kind, for a
-/// filter), all at once. The query's meaning is embedded on every keystroke, so the pause is the whole wait.
+function hasUiFilters() {
+  return Boolean(state.filters.date || state.filters.folder || (state.filters.sort && state.filters.sort !== "relevance"));
+}
+
+function hasAnyActiveFilters() {
+  const parsed = parsedCurrentQuery();
+  return Boolean(state.filter || hasUiFilters() || parsed.hasOperators);
+}
+
+function isSearchActive() {
+  if (state.similar) return true;
+  if (state.query.trim()) return true;
+  return Boolean(state.filters.date || state.filters.folder);
+}
+
+function mergedFilterParams(parsed) {
+  const kindsFromChip = (() => {
+    if (isCode()) return null;
+    const f = FILTERS.find((item) => item.key === state.filter);
+    return f ? f.kinds : null;
+  })();
+  const kinds = kindsFromChip || (!isCode() ? parsed.filter.kinds : null);
+  const ext = parsed.filter.ext || null;
+  const folder = parsed.filter.folder || state.filters.folder || null;
+  const uiAfter = state.filters.date ? parseDateOperatorValue(state.filters.date) : null;
+  const modified_after = parsed.filter.modified_after != null ? parsed.filter.modified_after : uiAfter;
+  const modified_before = parsed.filter.modified_before != null ? parsed.filter.modified_before : null;
+  const sort = parsed.sort || (state.filters.sort && state.filters.sort !== "relevance" ? state.filters.sort : null);
+  const filterSig = JSON.stringify({ ext, folder, modified_after, modified_before, sort });
+  return { kinds, ext, folder, modified_after, modified_before, sort, filterSig };
+}
+
+function applyOptionalParams(req, params, includeKinds = true) {
+  if (includeKinds && params.kinds && params.kinds.length) req.kinds = params.kinds;
+  if (params.ext && params.ext.length) req.ext = params.ext;
+  if (params.folder) req.folder = params.folder;
+  if (params.modified_after != null) req.modified_after = params.modified_after;
+  if (params.modified_before != null) req.modified_before = params.modified_before;
+  if (params.sort) req.sort = params.sort;
+  return req;
+}
+
+function cancelDwellRecord() {
+  clearTimeout(dwellTimer);
+  dwellTimer = null;
+}
+
+function recordRecentNow() {
+  cancelDwellRecord();
+  const q = state.query.trim();
+  if (!q || state.similar) return;
+  invoke("record_recent_search", { query: q, filter: state.filter, code: isCode() }).catch(() => {});
+}
+
+function scheduleDwellRecord() {
+  cancelDwellRecord();
+  const q = state.query.trim();
+  if (!q || state.similar || (!state.ranked.length && !state.weaker.length)) return;
+  const snapshot = { query: q, filter: state.filter, code: isCode() };
+  dwellTimer = setTimeout(() => {
+    dwellTimer = null;
+    if (state.query.trim() === snapshot.query && state.hasResults && !state.similar
+        && (state.ranked.length || state.weaker.length)) {
+      invoke("record_recent_search", snapshot).catch(() => {});
+    }
+  }, RECENT_DWELL_MS);
+}
+
+/// The query, similar target, or filters changed: after a short pause in typing, runs the search.
+/// Uses single-RPC `counts_by_kind` when returned by the backend (falling back to a separate unfiltered RPC only for
+/// legacy backends that omit `counts_by_kind`), and reuses cached unfiltered `state.lastAll` when returning to All.
 function run({ immediate = false, fromFilter = false } = {}) {
   if (state.composing) return;
   const generation = ++state.generation;
   clearTimeout(state.timer);
+  cancelDwellRecord();
   state.navigated = false;
   state.error = null;
+  state.warning = null;
+  state.warningDismissed = false;
+  state.pdfPage = null;
+
   const typed = state.query.trim();
+  const parsed = parsedCurrentQuery();
   const code = isCode();
-  const text = /^code:/i.test(typed) ? typed.slice(5).trim() : typed;
+  const text = parsed.cleanQuery;
+  const params = mergedFilterParams(parsed);
+  const filterBrowse = !text && !state.similar && Boolean(
+    params.ext || params.folder || params.modified_after != null || params.modified_before != null
+    || (!code && parsed.filter.kinds),
+  );
   state.codePhase = null;
-  if (!typed || (code && (!state.info.hasCode || !text))) {
-    Object.assign(state, { ranked: [], weaker: [], counts: {}, hasResults: false, selection: null, lastAll: null });
+
+  if (!state.similar && (!isSearchActive() || (code && (!state.info.hasCode || (!text && !filterBrowse))))) {
+    setLoading(false);
+    Object.assign(state, {
+      ranked: [], weaker: [], counts: {}, hasResults: false, selection: null, lastAll: null,
+      totalMatches: null, lastMs: null,
+    });
     if (typed) state.codePhase = state.info.hasCode ? "hint" : "off";
     render();
     return;
   }
-  const filter = FILTERS.find((item) => item.key === state.filter);
-  const reuseAll = Boolean(fromFilter && state.lastAll && state.lastAll.text === text && state.lastAll.code === code);
-  if (!reuseAll) ask({ op: "embed_ahead", q: text, code }).catch(() => {});
-  // Results of an earlier query stay until these are in; with none to show, a spinner.
+
+  const chipFilter = !code ? FILTERS.find((item) => item.key === state.filter) : null;
+  const cacheKey = JSON.stringify({
+    similar: state.similar ? `${state.similar.path}|${state.similar.segmentId ?? ""}|${state.similar.code}` : null,
+    text, code, filterSig: params.filterSig,
+  });
+  const canReuseAll = Boolean(
+    fromFilter && state.lastAll && state.lastAll.key === cacheKey && state.lastAll.isUnfiltered
+    && (state.lastAll.reply.meaning || filterBrowse || Boolean(state.similar)),
+  );
+
+  if (!canReuseAll && !state.similar && text) {
+    ask({ op: "embed_ahead", q: text, code }).catch(() => {});
+  }
+
+  setLoading(true);
   renderBar();
   if (!state.hasResults) renderContent();
 
+  const applyCounts = (countsSource, shown, shownStrong, chipKey) => {
+    const counts = {};
+    if (code) {
+      counts.code = shownStrong;
+      return counts;
+    }
+    const rawMap = shown?.counts_by_kind || countsSource?.counts_by_kind;
+    if (rawMap && typeof rawMap === "object") {
+      for (const [kind, n] of Object.entries(rawMap)) {
+        const key = FILTER_OF_KIND[kind];
+        if (key) counts[key] = (counts[key] || 0) + Number(n || 0);
+      }
+    } else if (countsSource) {
+      const allHits = countsSource.hits || [];
+      const allStrong = Math.min(countsSource.strong ?? allHits.length, allHits.length);
+      for (const hit of allHits.slice(0, allStrong)) {
+        const key = FILTER_OF_KIND[hit.kind];
+        if (key) counts[key] = (counts[key] || 0) + 1;
+      }
+    }
+    if (chipKey && (!rawMap || (counts[chipKey] || 0) < shownStrong)) counts[chipKey] = shownStrong;
+    return counts;
+  };
+
   const execute = async () => {
     try {
-      let all, shown;
-      if (filter && !code) {
-        if (reuseAll) {
+      let all = null, shown = null, isUnfilteredCache = false;
+      if (state.similar) {
+        const simReq = applyOptionalParams({
+          op: "similar",
+          path: state.similar.path,
+          segment_id: state.similar.segmentId ?? undefined,
+          code: Boolean(state.similar.code),
+          limit: LIMIT,
+        }, params, true);
+        if (chipFilter && !code) {
+          shown = await ask(simReq);
+          if (shown.counts_by_kind) {
+            all = shown;
+          } else if (canReuseAll) {
+            all = state.lastAll.reply;
+            isUnfilteredCache = true;
+          } else {
+            all = await ask(applyOptionalParams({
+              op: "similar", path: state.similar.path, segment_id: state.similar.segmentId ?? undefined,
+              code: Boolean(state.similar.code), limit: LIMIT,
+            }, params, false));
+            isUnfilteredCache = true;
+          }
+        } else if (canReuseAll) {
           all = state.lastAll.reply;
-          shown = await ask({ op: "search", q: text, code, meaning: true, limit: LIMIT, kinds: filter.kinds });
+          shown = all;
+          isUnfilteredCache = true;
         } else {
-          [all, shown] = await Promise.all([
-            ask({ op: "search", q: text, code, meaning: true, limit: LIMIT }),
-            ask({ op: "search", q: text, code, meaning: true, limit: LIMIT, kinds: filter.kinds }),
-          ]);
+          all = await ask(simReq);
+          shown = all;
+          isUnfilteredCache = !params.kinds;
         }
-      } else {
-        all = await ask({ op: "search", q: text, code, meaning: true, limit: LIMIT });
+      } else if (chipFilter && !code) {
+        if (canReuseAll) {
+          all = state.lastAll.reply;
+          isUnfilteredCache = true;
+          shown = await ask(applyOptionalParams({
+            op: "search", q: text, code, meaning: Boolean(text), limit: LIMIT,
+          }, params, true));
+        } else {
+          // Single-RPC first: modern search-service returns `counts_by_kind` on filtered requests!
+          shown = await ask(applyOptionalParams({
+            op: "search", q: text, code, meaning: Boolean(text), limit: LIMIT,
+          }, params, true));
+          if (shown.counts_by_kind) {
+            all = shown;
+          } else {
+            // Legacy fallback when backend does not emit `counts_by_kind`.
+            all = await ask(applyOptionalParams({
+              op: "search", q: text, code, meaning: Boolean(text), limit: LIMIT,
+            }, params, false));
+            isUnfilteredCache = true;
+          }
+        }
+      } else if (canReuseAll && !params.kinds) {
+        // Returning from a kind chip back to "All": reuse cached unfiltered reply immediately (0 RPCs!).
+        all = state.lastAll.reply;
         shown = all;
+        isUnfilteredCache = true;
+      } else {
+        all = await ask(applyOptionalParams({
+          op: "search", q: text, code, meaning: Boolean(text), limit: LIMIT,
+        }, params, true));
+        shown = all;
+        isUnfilteredCache = !params.kinds;
       }
+
       if (generation !== state.generation) return;
-      const allHits = all.hits || [];
-      const allStrong = Math.min(all.strong ?? allHits.length, allHits.length);
+      setLoading(false);
       const shownHits = shown.hits || [];
       const shownStrong = Math.min(shown.strong ?? shownHits.length, shownHits.length);
-      const counts = {};
-      if (code) {
-        counts.code = allStrong;
-      } else if (all.counts_by_kind) {
-        for (const [kind, n] of Object.entries(all.counts_by_kind)) {
-          const key = FILTER_OF_KIND[kind];
-          if (key) counts[key] = (counts[key] || 0) + n;
-        }
-      } else {
-        for (const hit of allHits.slice(0, allStrong)) {
-          const key = FILTER_OF_KIND[hit.kind];
-          if (key) counts[key] = (counts[key] || 0) + 1;
-        }
+      const counts = applyCounts(all, shown, shownStrong, chipFilter && !code ? chipFilter.key : null);
+      if (isUnfilteredCache) {
+        state.lastAll = { key: cacheKey, isUnfiltered: true, reply: all };
+      } else if (state.lastAll?.key !== cacheKey) {
+        state.lastAll = null;
       }
-      if (filter && !code) counts[filter.key] = shownStrong;
-      state.lastAll = { text, code, reply: all };
+      if (state.similar && shown.source) {
+        state.similar = {
+          ...state.similar,
+          path: shown.source.path || state.similar.path,
+          kind: shown.source.kind || state.similar.kind,
+          title: state.similar.title || nameOf(shown.source.path || state.similar.path),
+        };
+      }
       Object.assign(state, {
-        counts, text, meaning: shown.meaning, hasResults: true, showWeaker: false,
+        counts,
+        text,
+        meaning: shown.meaning !== false,
+        totalMatches: shown.total_matches ?? null,
+        lastMs: formatSearchTiming(shown),
+        warning: shown.warning || null,
+        hasResults: true,
+        showWeaker: false,
         ranked: shownHits.slice(0, shownStrong),
         weaker: shownHits.slice(shownStrong),
       });
       if (!rows().some((hit) => hit.path === state.selection)) state.selection = rows()[0]?.path ?? null;
       render();
+      scheduleDwellRecord();
       if (debugPending) report();
     } catch (error) {
       if (generation !== state.generation) return;
-      state.error = String(error);
+      setLoading(false);
+      // Clear stale results from an earlier query so error banner + Retry CTA always surface clearly.
+      Object.assign(state, {
+        error: String(error),
+        ranked: [],
+        weaker: [],
+        hasResults: false,
+        selection: null,
+        totalMatches: null,
+        lastMs: null,
+      });
+      renderContent();
+      renderSide();
       renderStatus();
-      if (!state.hasResults) renderContent();
     }
   };
 
@@ -162,22 +488,28 @@ function run({ immediate = false, fromFilter = false } = {}) {
   else state.timer = setTimeout(execute, TYPING_PAUSE);
 }
 
-function setQuery(text) {
+function setQuery(text, { immediate = false } = {}) {
   $query.value = text;
-  queryChanged();
+  queryChanged(null, { immediate });
 }
 
-function queryChanged(event) {
+function queryChanged(event, { immediate = false } = {}) {
   if (state.composing || event?.isComposing) return;
   // compositionend already submitted this value; ignore its trailing input event.
   if (event?.type === "input" && $query.value === state.query) return;
-  closeBig();
+  closeBig({ restoreFocus: false });
+  if (state.similar && $query.value.trim()) state.similar = null;
   state.query = $query.value;
   $("clear").hidden = !state.query;
-  run();
+  updateSuggestions();
+  run({ immediate });
 }
 
 function setFilter(key) {
+  state.composing = false;
+  if (state.similar && Boolean(state.similar.code) !== (key === "code") && key === "code") {
+    state.similar = null;
+  }
   if (key === effectiveFilter()) return;
   const wasCode = isCode();
   state.filter = key;
@@ -190,6 +522,52 @@ function setFilter(key) {
   run({ immediate: true, fromFilter: !wasCode && key !== "code" });
 }
 
+function clearAllFilters({ rerun = true } = {}) {
+  state.filter = null;
+  state.filters = { date: "", folder: "", sort: "relevance" };
+  if ($filterDate) $filterDate.value = "";
+  if ($filterFolder) $filterFolder.value = "";
+  if ($filterSort) $filterSort.value = "relevance";
+  const parsed = parsedCurrentQuery();
+  if (parsed.hasOperators) {
+    $query.value = (parsed.isCode ? "code: " : "") + parsed.cleanQuery;
+    state.query = $query.value;
+    $("clear").hidden = !state.query;
+  }
+  if (rerun) run({ immediate: true });
+}
+
+function startSimilar(target) {
+  if (!target?.path) return;
+  closeBig({ restoreFocus: false });
+  closeSuggest();
+  closeHelp();
+  state.composing = false;
+  state.similar = {
+    path: target.path,
+    title: target.title || nameOf(target.path),
+    kind: target.kind || "doc",
+    segmentId: target.segmentId ?? target.segment_id ?? null,
+    code: Boolean(target.code ?? (target.kind === "code")),
+  };
+  if (state.similar.code) state.filter = "code";
+  else if (state.filter === "code") state.filter = null;
+  $query.value = "";
+  state.query = "";
+  $("clear").hidden = true;
+  state.lastAll = null;
+  run({ immediate: true });
+}
+
+function clearSimilar() {
+  if (!state.similar) return;
+  state.similar = null;
+  state.lastAll = null;
+  if (state.filter === "code" && !state.info.hasCode) state.filter = null;
+  run({ immediate: true });
+  $query.focus();
+}
+
 /// Every result shown, in order: the strong ones, then the weaker ones once they're unfolded.
 function rows() {
   return [...state.ranked, ...(state.showWeaker ? state.weaker : [])];
@@ -198,6 +576,115 @@ function rows() {
 function selectedHit() {
   const shown = rows();
   return shown.find((hit) => hit.path === state.selection) ?? shown[0] ?? null;
+}
+
+// MARK: Operator Autocomplete & ? Syntax Help (F1)
+
+function updateSuggestions() {
+  const cursor = $query.selectionStart ?? $query.value.length;
+  const next = operatorSuggestions($query.value, cursor, state.info.folders, state.info.hasCode);
+  if (!next) {
+    closeSuggest();
+    return;
+  }
+  suggestState = { ...next, active: 0 };
+  renderSuggest();
+}
+
+function closeSuggest() {
+  suggestState = null;
+  $suggest.hidden = true;
+  $suggest.replaceChildren();
+}
+
+function renderSuggest() {
+  if (!suggestState || !suggestState.items.length) {
+    closeSuggest();
+    return;
+  }
+  $suggest.replaceChildren();
+  suggestState.items.forEach((item, idx) => {
+    const btn = element("button", "suggest-item" + (idx === suggestState.active ? " active" : ""));
+    btn.type = "button";
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(idx === suggestState.active));
+    btn.append(element("span", "op-label", item.label), element("span", "op-detail", item.detail));
+    btn.onmousedown = (e) => e.preventDefault();
+    btn.onclick = () => applySuggest(idx);
+    $suggest.append(btn);
+  });
+  const rect = ($field || $query).getBoundingClientRect();
+  $suggest.style.left = `${Math.max(12, Math.round(rect.left + 28))}px`;
+  $suggest.style.top = `${Math.round(rect.bottom + 4)}px`;
+  $suggest.hidden = false;
+}
+
+function applySuggest(index) {
+  if (!suggestState) return;
+  const item = suggestState.items[index ?? suggestState.active];
+  if (!item) return;
+  const val = $query.value;
+  const nextVal = val.slice(0, suggestState.start) + item.insert + val.slice(suggestState.end);
+  const nextPos = suggestState.start + item.insert.length;
+  closeSuggest();
+  $query.value = nextVal;
+  if (typeof $query.setSelectionRange === "function") $query.setSelectionRange(nextPos, nextPos);
+  state.query = "";
+  queryChanged(null, { immediate: true });
+  $query.focus();
+}
+
+function toggleHelp() {
+  if (!$helpPopover.hidden) {
+    closeHelp();
+    return;
+  }
+  closeSuggest();
+  $helpPopover.replaceChildren();
+  const opsTitle = element("h4", "", "Search Operators");
+  const opsGrid = element("div", "help-grid");
+  const ops = [
+    ["ext:pdf", "Filter by file extension (or ext:pdf,md)"],
+    ["in:Downloads", "Limit to a folder (quote spaces)"],
+    ["after:7d", "Modified after today, 7d, 30d, 1y, YYYY-MM-DD"],
+    ["before:2026-01-01", "Modified before a date"],
+    ["kind:screenshot", "Match screenshot, image, pdf, doc, video, audio"],
+    ["sort:newest", "Sort by relevance, newest, oldest, largest, name"],
+    ["code: backoff", "Search indexed code repositories"],
+  ];
+  for (const [syntax, desc] of ops) {
+    opsGrid.append(element("code", "", syntax), element("span", "", desc));
+  }
+  const keysTitle = element("h4", "", "Keyboard Shortcuts");
+  const keysGrid = element("div", "help-grid");
+  const keys = [
+    ["Space", "Quick Look big preview"],
+    [`${MOD}1–8`, "Switch file kind filter"],
+    [`${MOD}\\`, "Toggle preview pane"],
+    [`${MOD}D`, "Pin / unpin selected file"],
+    [`${MOD}⇧S`, "Find similar files"],
+    [`${MOD}⇧C`, "Copy full file path"],
+    ["[ / ]", "Previous / next PDF page"],
+    [`${MOD}↩`, `Show in ${FILE_MANAGER}`],
+  ];
+  for (const [k, desc] of keys) {
+    keysGrid.append(element("code", "", k), element("span", "", desc));
+  }
+  $helpPopover.append(opsTitle, opsGrid, keysTitle, keysGrid);
+  const anchor = ($syntaxHelp || $field || $query).getBoundingClientRect();
+  $helpPopover.style.left = "0px";
+  $helpPopover.style.top = "0px";
+  $helpPopover.hidden = false;
+  const popRect = $helpPopover.getBoundingClientRect();
+  $helpPopover.style.left = `${Math.max(12, Math.min(anchor.right - popRect.width, innerWidth - popRect.width - 12))}px`;
+  $helpPopover.style.top = `${Math.round(anchor.bottom + 6)}px`;
+  if ($syntaxHelp) $syntaxHelp.setAttribute("aria-expanded", "true");
+}
+
+function closeHelp() {
+  if ($helpPopover.hidden) return;
+  $helpPopover.hidden = true;
+  if ($syntaxHelp) $syntaxHelp.setAttribute("aria-expanded", "false");
 }
 
 // MARK: Drawing
@@ -238,7 +725,7 @@ function makeChip(key, title, icon, action, number) {
   const button = element("button", "chip");
   button.type = "button";
   button.dataset.filterKey = key;
-  if (icon) button.insertAdjacentHTML("beforeend", ICONS[icon]);
+  if (icon) button.insertAdjacentHTML("beforeend", iconSvg(icon));
   button.append(title);
   button.title = `${title} (${MOD}${number})`;
   button.setAttribute("aria-pressed", "false");
@@ -250,7 +737,7 @@ function syncChip(button, selected, count) {
   button.classList.toggle("selected", selected);
   button.setAttribute("aria-pressed", String(selected));
   let num = button.querySelector(".number");
-  if (count != null && state.query.trim()) {
+  if (count != null && isSearchActive()) {
     if (!num) {
       num = element("span", "number");
       button.append(num);
@@ -261,12 +748,97 @@ function syncChip(button, selected, count) {
   }
 }
 
+function syncFolderFilterOptions() {
+  if (!$filterFolder) return;
+  const folders = Array.isArray(state.info.folders) ? state.info.folders : [];
+  const sig = JSON.stringify(folders);
+  if ($filterFolder.dataset.foldersSig === sig) return;
+  $filterFolder.dataset.foldersSig = sig;
+  const prev = state.filters.folder;
+  $filterFolder.replaceChildren();
+  const allOpt = element("option", "", "All folders");
+  allOpt.value = "";
+  $filterFolder.append(allOpt);
+  for (const folder of folders) {
+    const opt = element("option", "", nameOf(folder) || folder);
+    opt.value = folder;
+    opt.title = folder;
+    $filterFolder.append(opt);
+  }
+  if (prev && folders.includes(prev)) {
+    $filterFolder.value = prev;
+  } else if (prev) {
+    state.filters.folder = "";
+    $filterFolder.value = "";
+  }
+}
+
+function renderFilterBar() {
+  if (!$filtersBar) return;
+  syncFolderFilterOptions();
+  const parsed = parsedCurrentQuery();
+  if ($filterDate) {
+    $filterDate.value = state.filters.date;
+    $filterDate.classList.toggle("active", Boolean(state.filters.date || parsed.filter.modified_after != null || parsed.filter.modified_before != null));
+  }
+  if ($filterFolder) {
+    $filterFolder.value = state.filters.folder;
+    $filterFolder.classList.toggle("active", Boolean(state.filters.folder || parsed.filter.folder));
+  }
+  if ($filterSort) {
+    $filterSort.value = state.filters.sort;
+    $filterSort.classList.toggle("active", Boolean((state.filters.sort && state.filters.sort !== "relevance") || (parsed.sort && parsed.sort !== "relevance")));
+  }
+  if ($clearFilters) {
+    $clearFilters.hidden = !hasAnyActiveFilters();
+  }
+}
+
+function renderSimilarBanner() {
+  if (!$similarBanner) return;
+  if (!state.similar) {
+    $similarBanner.hidden = true;
+    $similarBanner.replaceChildren();
+    return;
+  }
+  $similarBanner.replaceChildren();
+  const icon = element("span", "similar-icon");
+  icon.innerHTML = iconSvg(state.similar.kind || "similar");
+  const label = element("span", "similar-label");
+  label.append("Similar to ", element("strong", "", state.similar.title || nameOf(state.similar.path)));
+  label.title = state.similar.path;
+  const dismiss = element("button", "", "× Back to search");
+  dismiss.type = "button";
+  dismiss.setAttribute("aria-label", "Exit similar files search");
+  dismiss.onmousedown = (e) => e.preventDefault();
+  dismiss.onclick = clearSimilar;
+  $similarBanner.append(icon, label, dismiss);
+  $similarBanner.hidden = false;
+}
+
+function renderWarningBanner() {
+  const showWarn = Boolean(state.warning && !state.warningDismissed && state.hasResults);
+  $warningBanner.hidden = !showWarn;
+  if (!showWarn) return;
+  $warningBanner.replaceChildren();
+  $warningBanner.append(element("span", "warning-text", state.warning));
+  const dismiss = element("button", "", "×");
+  dismiss.type = "button";
+  dismiss.setAttribute("aria-label", "Dismiss warning");
+  dismiss.onmousedown = (e) => e.preventDefault();
+  dismiss.onclick = () => {
+    state.warningDismissed = true;
+    $warningBanner.hidden = true;
+  };
+  $warningBanner.append(dismiss);
+}
+
 function renderBar() {
   const code = isCode();
-  $("glass").innerHTML = code ? ICONS.code : SEARCH_ICON;
+  $("glass").innerHTML = code ? iconSvg("code") : SEARCH_ICON;
   $query.placeholder = state.filter === "code" ? "Describe the code: “retry a request with backoff”, a name in it…"
-    : state.info.hasCode ? "Describe it: “zebra in a video”, “code: retry with backoff”…"
-    : "Describe it: “receipt from the hardware store”, “zebra in a video”…";
+    : state.info.hasCode ? "Describe it: “zebra in a video”, “ext:pdf after:7d”, “code: retry”…"
+    : "Describe it: “receipt from the hardware store”, “ext:pdf after:7d”…";
   if (chipsHasCode !== Boolean(state.info.hasCode) || !$kinds.childElementCount) buildKindChips();
   for (const button of $kinds.querySelectorAll(".chip")) {
     const key = button.dataset.filterKey;
@@ -279,6 +851,9 @@ function renderBar() {
       syncChip(button, selected, code ? null : state.counts[key]);
     }
   }
+  renderFilterBar();
+  renderSimilarBanner();
+  renderWarningBanner();
 }
 
 function renderContent() {
@@ -286,9 +861,8 @@ function renderContent() {
   $content.replaceChildren();
   $content.scrollTop = 0;
   optionSeq = 0;
-  const typed = state.query.trim();
   let hasList = false;
-  if (!typed) {
+  if (!isSearchActive()) {
     $content.append(state.info.folders.length ? home() : chooseFolders());
   } else if (state.codePhase) {
     $content.append(codeHintOrOff());
@@ -309,6 +883,11 @@ function renderContent() {
     hasList = true;
   }
   $query.setAttribute("aria-expanded", String(hasList));
+  if (hasList) {
+    $query.setAttribute("aria-controls", state.showWeaker && state.weaker.length ? "results-list weaker-list" : "results-list");
+  } else {
+    $query.removeAttribute("aria-controls");
+  }
   syncActiveDescendant();
 }
 
@@ -319,16 +898,24 @@ function syncActiveDescendant() {
 }
 
 function grid() {
-  const box = element("div");
-  box.setAttribute("role", "listbox");
-  box.setAttribute("aria-label", "Search results");
-  box.append(cells(state.ranked, "grid"));
+  const wrap = element("div", "results-wrap");
+  const primary = cells(state.ranked, "grid");
+  primary.id = "results-list";
+  primary.setAttribute("role", "listbox");
+  primary.setAttribute("aria-label", "Search results");
+  wrap.append(primary);
   if (state.weaker.length) {
     const slot = element("div", "weaker-slot");
-    box.append(weakerToggle(slot, false), slot);
-    if (state.showWeaker) slot.append(cells(state.weaker, "grid weaker-results"));
+    wrap.append(weakerToggle(slot, false), slot);
+    if (state.showWeaker) {
+      const weakerBox = cells(state.weaker, "grid weaker-results");
+      weakerBox.id = "weaker-list";
+      weakerBox.setAttribute("role", "listbox");
+      weakerBox.setAttribute("aria-label", "Weaker matches");
+      slot.append(weakerBox);
+    }
   }
-  return box;
+  return wrap;
 }
 
 function cells(hits, className) {
@@ -355,8 +942,14 @@ function cell(hit) {
       && hit.kind !== "app" && hit.kind !== "setting" && hit.kind !== "audio") {
     const badge = element("span", "kind-badge");
     badge.setAttribute("aria-hidden", "true");
-    badge.innerHTML = ICONS[hit.kind] || ICONS.doc;
+    badge.innerHTML = iconSvg(hit.kind);
     picture.append(badge);
+  }
+  if (isPinned(hit.path)) {
+    const pin = element("span", "pin-badge");
+    pin.innerHTML = iconSvg("starFilled");
+    pin.setAttribute("aria-label", "Pinned");
+    picture.append(pin);
   }
   const place = placeOf(hit);
   if (place) picture.append(element("span", "place on-image", place));
@@ -408,7 +1001,7 @@ function cellPicture(hit) {
 
 function bigIcon(kind, quiet) {
   const icon = element("div", "big-icon" + (quiet ? " quiet" : ""));
-  icon.innerHTML = ICONS[kind] || ICONS.doc;
+  icon.innerHTML = iconSvg(kind);
   return icon;
 }
 
@@ -448,7 +1041,7 @@ function weakerToggle(slot, isCodeView) {
   toggle.type = "button";
   toggle.setAttribute("aria-expanded", String(state.showWeaker));
   const label = () => {
-    toggle.innerHTML = ICONS.chevron;
+    toggle.innerHTML = iconSvg("chevron");
     toggle.append(state.showWeaker ? "Weaker matches" : `${count} weaker ${count === 1 ? "match" : "matches"}`);
   };
   label();
@@ -460,14 +1053,28 @@ function weakerToggle(slot, isCodeView) {
     label();
     slot.replaceChildren();
     if (state.showWeaker) {
+      const weakerBox = element("div", isCodeView ? "code-list weaker-results" : "grid weaker-results");
+      weakerBox.id = "weaker-list";
+      weakerBox.setAttribute("role", "listbox");
+      weakerBox.setAttribute("aria-label", "Weaker matches");
       if (isCodeView) {
-        for (const hit of state.weaker) slot.append(codeRow(hit, true));
+        for (const hit of state.weaker) weakerBox.append(codeRow(hit, true));
       } else {
-        slot.append(cells(state.weaker, "grid weaker-results"));
+        for (const hit of state.weaker) weakerBox.append(cell(hit));
       }
-    } else if (!rows().some((hit) => hit.path === state.selection)) {
-      select(rows()[0]?.path ?? null);
-      return;
+      slot.append(weakerBox);
+      $query.setAttribute("aria-controls", "results-list weaker-list");
+      // If there were no strong hits, auto-select the first unfolded weaker hit so preview & arrows work immediately.
+      if (state.selection == null && state.weaker.length) {
+        select(state.weaker[0].path);
+        return;
+      }
+    } else {
+      $query.setAttribute("aria-controls", "results-list");
+      if (!rows().some((hit) => hit.path === state.selection)) {
+        select(rows()[0]?.path ?? null);
+        return;
+      }
     }
     syncActiveDescendant();
   };
@@ -476,16 +1083,26 @@ function weakerToggle(slot, isCodeView) {
 
 /// Code results, one under another: the file, where in its repo, the lines that matched.
 function codeList() {
+  const wrap = element("div", "results-wrap");
   const box = element("div", "code-list");
+  box.id = "results-list";
   box.setAttribute("role", "listbox");
   box.setAttribute("aria-label", "Code search results");
   for (const hit of state.ranked) box.append(codeRow(hit));
+  wrap.append(box);
   if (state.weaker.length) {
     const slot = element("div", "weaker-slot");
-    box.append(weakerToggle(slot, true), slot);
-    if (state.showWeaker) for (const hit of state.weaker) slot.append(codeRow(hit, true));
+    wrap.append(weakerToggle(slot, true), slot);
+    if (state.showWeaker) {
+      const weakerBox = element("div", "code-list weaker-results");
+      weakerBox.id = "weaker-list";
+      weakerBox.setAttribute("role", "listbox");
+      weakerBox.setAttribute("aria-label", "Weaker code matches");
+      for (const hit of state.weaker) weakerBox.append(codeRow(hit, true));
+      slot.append(weakerBox);
+    }
   }
-  return box;
+  return wrap;
 }
 
 function codeRow(hit, weaker) {
@@ -495,8 +1112,9 @@ function codeRow(hit, weaker) {
   item.dataset.path = hit.path;
   item.setAttribute("role", "option");
   item.setAttribute("aria-selected", String(selected));
+  item.setAttribute("aria-label", `Code, ${nameOf(hit.path)}, ${span(hit) || reasonOf(hit)}`);
   const icon = element("div", "icon");
-  icon.innerHTML = ICONS.code;
+  icon.innerHTML = iconSvg("code");
   const text = element("div", "text");
   const head = element("div", "head");
   const title = element("span", "title");
@@ -505,6 +1123,12 @@ function codeRow(hit, weaker) {
   titleBdi.textContent = nameOf(hit.path);
   title.append(titleBdi);
   head.append(title);
+  if (isPinned(hit.path)) {
+    const star = element("span", "pin-star");
+    star.innerHTML = iconSvg("starFilled");
+    star.setAttribute("aria-label", "Pinned");
+    head.append(star);
+  }
   const place = placeOf(hit);
   if (place) head.append(element("span", "place", place));
   head.append(folderLine(folderOf(hit), "span"));
@@ -519,8 +1143,7 @@ function codeRow(hit, weaker) {
   return item;
 }
 
-/// A result's clicks: one selects it, two open it, the other button offers what to do with the file. The field keeps
-/// the keyboard (as on the Mac: ← → move the selection once you've picked a result).
+/// A result's clicks: one selects it, two open it, the other button offers what to do with the file.
 function wire(item, hit) {
   const isSetting = hit.kind === "setting";
   // Dragged out of the window, the file goes along (to a file manager, a mail, a chat). On Linux, WebKit's own drag with
@@ -563,29 +1186,34 @@ function wire(item, hit) {
   item.oncontextmenu = (event) => {
     event.preventDefault();
     select(hit.path);
+    const pinned = isPinned(hit.path);
     const items = isSetting
       ? [
           ["Open", () => open(hit)],
           null,
-          ["Copy URI", () => navigator.clipboard.writeText(hit.path)
+          ["Copy URI", () => copyText(hit.path)
             .then(() => flashCopyFeedback(true, "Copied URI"), (err) => flashCopyFeedback(false, String(err)))],
         ]
       : [
           ["Open", () => open(hit)],
-          [`Show in ${FILE_MANAGER}`, () => reveal(hit)],
+          [`Show in ${FILE_MANAGER}`, () => reveal(hit), `${MOD}↩`],
+          ...(hit.kind !== "app" ? [["Find Similar", () => startSimilar(hit), `${MOD}⇧S`]] : []),
+          [pinned ? "Unpin File" : "Pin File", () => togglePin(hit), `${MOD}D`],
           null,
           ["Copy", () => invoke("copy_file", { path: hit.path })
-            .then(() => flashCopyFeedback(true, "Copied file"), (err) => flashCopyFeedback(false, String(err)))],
-          ["Copy Path", () => navigator.clipboard.writeText(hit.path)
-            .then(() => flashCopyFeedback(true, "Copied path"), (err) => flashCopyFeedback(false, String(err)))],
+            .then(() => flashCopyFeedback(true, "Copied file"), (err) => flashCopyFeedback(false, String(err))), `${MOD}C`],
+          ["Copy Path", () => copyText(hit.path)
+            .then(() => flashCopyFeedback(true, "Copied path"), (err) => flashCopyFeedback(false, String(err))), `${MOD}⇧C`],
         ];
     showMenu(event.clientX, event.clientY, items, $query);
   };
 }
 
 function select(path, { debouncePreview = false } = {}) {
+  if (state.selection !== path) state.pdfPage = null;
   state.selection = path;
   state.navigated = true;
+  collapseQuerySelection();
   let active = null;
   for (const item of $content.querySelectorAll("[data-path]")) {
     const picked = item.dataset.path === path;
@@ -595,36 +1223,138 @@ function select(path, { debouncePreview = false } = {}) {
   }
   syncActiveDescendant();
   active?.scrollIntoView({ block: "nearest" });
-  renderSide({ debounceHeavy: debouncePreview });
-  if (!$big.hidden) renderBig();
+  if ($big.hidden) {
+    renderSide({ debounceHeavy: debouncePreview });
+  } else {
+    renderBig({ debounceHeavy: debouncePreview });
+  }
 }
 
-/// Arrows move through the grid: ↑ ↓ by a row, ← → by one.
-function move(step) {
+/// Section-aware grid & list navigation: handles partial last row of strong results -> weaker grid cleanly,
+/// and never exits navigated mode on ArrowLeft at index 0.
+function moveGrid(direction) {
   const shown = rows();
   if (!shown.length) return;
+  const cols = isCode() ? 1 : columns();
+  const strongLen = state.ranked.length;
+  const weakerLen = state.showWeaker ? state.weaker.length : 0;
   const index = shown.findIndex((hit) => hit.path === state.selection);
-  // Pressing Up from the first item returns cleanly to typing mode without trapping Space/Ctrl+C.
-  if (step < 0 && index <= 0) {
-    state.navigated = false;
+
+  if (direction === "left" || direction === "right") {
+    const delta = direction === "right" ? 1 : -1;
+    const base = index < 0 ? (delta > 0 ? -1 : 0) : index;
+    const nextIdx = Math.max(0, Math.min(shown.length - 1, base + delta));
+    select(shown[nextIdx].path, { debouncePreview: true });
     return;
   }
-  const next = shown[Math.max(0, Math.min(shown.length - 1, (index < 0 ? -1 : index) + step))];
-  select(next.path, { debouncePreview: true });
+
+  // Vertical movement ("up" / "down")
+  if (direction === "up") {
+    if (index < 0) {
+      state.navigated = false;
+      return;
+    }
+    if (index < strongLen) {
+      if (index < cols) {
+        // Top row of strong section: return to typing mode cleanly.
+        state.navigated = false;
+        return;
+      }
+      select(shown[index - cols].path, { debouncePreview: true });
+      return;
+    }
+    // Inside weaker section
+    const wIdx = index - strongLen;
+    if (wIdx >= cols) {
+      select(shown[strongLen + wIdx - cols].path, { debouncePreview: true });
+      return;
+    }
+    if (strongLen === 0) {
+      state.navigated = false;
+      return;
+    }
+    // Jump from Weaker row 0 back into Strong's last row at matching column (clamped).
+    const col = wIdx % cols;
+    const lastStrongRowStart = Math.floor((strongLen - 1) / cols) * cols;
+    const target = Math.min(strongLen - 1, lastStrongRowStart + col);
+    select(shown[target].path, { debouncePreview: true });
+    return;
+  }
+
+  // direction === "down"
+  if (index < 0) {
+    select(shown[0].path, { debouncePreview: true });
+    return;
+  }
+  if (index < strongLen) {
+    const col = index % cols;
+    const rowIdx = Math.floor(index / cols);
+    const lastStrongRow = Math.floor((strongLen - 1) / cols);
+    if (rowIdx < lastStrongRow) {
+      const target = Math.min(strongLen - 1, (rowIdx + 1) * cols + col);
+      select(shown[target].path, { debouncePreview: true });
+      return;
+    }
+    // On last row of Strong -> jump into Weaker row 0 at same col (clamped) if unfolded.
+    if (weakerLen > 0) {
+      const target = strongLen + Math.min(weakerLen - 1, col);
+      select(shown[target].path, { debouncePreview: true });
+    } else {
+      select(shown[strongLen - 1].path, { debouncePreview: true });
+    }
+    return;
+  }
+  // Inside weaker section
+  const wIdx = index - strongLen;
+  const nextW = Math.min(weakerLen - 1, wIdx + cols);
+  select(shown[strongLen + nextW].path, { debouncePreview: true });
+}
+
+/// Backward-compatible numeric move(step).
+function move(step) {
+  if (step === 1) return moveGrid("right");
+  if (step === -1) return moveGrid("left");
+  return moveGrid(step > 0 ? "down" : "up");
 }
 
 /// The grid's columns right now (↑ ↓ move by a row); a list has one.
 function columns() {
-  const grid = $content.querySelector(".grid");
-  return grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 1;
+  const gridEl = $content.querySelector(".grid");
+  if (!gridEl) return 1;
+  const raw = String(getComputedStyle(gridEl).gridTemplateColumns || "").trim();
+  if (!raw || raw === "none") return 1;
+  return raw.split(/\s+/).filter(Boolean).length || 1;
 }
 
-function open(hit) {
-  openResult(hit).catch(failed);
+function open(hit, overrides = null) {
+  if (!hit) return;
+  recordRecentNow();
+  if (hit.kind === "video" || hit.kind === "audio") {
+    stopPlaying();
+    stopBigMedia();
+  }
+  const effective = overrides ?? (hit.kind === "pdf" && state.pdfPage != null ? { page: state.pdfPage } : null);
+  openResult(hit, effective).catch(failed);
 }
 
 function reveal(hit) {
   if (hit && hit.kind !== "setting") invoke("reveal", { path: hit.path }).catch(failed);
+}
+
+function togglePin(hit) {
+  if (!hit || hit.kind === "setting") return;
+  invoke("toggle_pin_file", {
+    path: hit.path,
+    kind: hit.kind || "doc",
+    title: titleOf(hit),
+    segmentId: hit.segment_id ?? hit.segmentId ?? null,
+    loc: hit.loc ?? null,
+  })
+    .then((res) => {
+      if (res?.history) applyHistory(res.history);
+      flashCopyFeedback(true, res?.pinned ? "Pinned file" : "Unpinned file");
+    })
+    .catch((err) => flashCopyFeedback(false, String(err)));
 }
 
 function failed(error) {
@@ -644,26 +1374,144 @@ function flashCopyFeedback(ok, text) {
 
 // MARK: What shows instead of results
 
-/// Nothing typed yet: the app's mark, a pointer to the field above, examples to click (each with the kind it finds),
-/// what's indexed, and the shortcut. A click anywhere else puts the cursor in the field.
+/// Nothing typed yet: Pinned Files, Recent Searches, examples (adapted to Code/Files), what's indexed, and shortcut.
 function home() {
   const box = element("div", "center home");
-  const examples = element("div", "examples");
-  const shown = [...EXAMPLES, ...(state.info.hasCode ? [["code: where the settings are saved", "code"]] : [])];
-  for (const [text, kind] of shown) {
+  const hasHistory = state.history.pinned.length > 0 || state.history.recent.length > 0;
+  const codeMode = isCode();
+
+  box.append(
+    brandMark(),
+    element("h1", "", codeMode ? "Search your code." : "Describe it. Dig it up."),
+    element("p", "", codeMode
+      ? "Describe what the code does, or type a symbol or file name from your code folders."
+      : "Type what you remember in the search field above: what's in it, what it looks or sounds like, or words from it."),
+  );
+
+  // F4: Pinned Files strip
+  if (state.history.pinned.length > 0) {
+    const sec = element("section", "home-section");
+    const head = element("div", "home-section-head");
+    head.append(element("span", "home-section-title", "Pinned Files"));
+    sec.append(head);
+    const strip = element("div", "pinned-strip");
+    for (const pin of state.history.pinned) {
+      const card = element("button", "pinned-card" + (pin.exists === false ? " missing" : ""));
+      card.type = "button";
+      card.title = pin.exists === false ? `${pin.path} (File not found)` : pin.path;
+      const pIcon = element("span", "p-icon");
+      pIcon.innerHTML = iconSvg(pin.kind || "doc");
+      const pText = element("div", "p-text");
+      const pName = element("div", "p-name", pin.title || nameOf(pin.path));
+      const pSub = element("div", "p-sub");
+      if (pin.exists === false) {
+        pSub.append(element("span", "missing-badge", "Missing"));
+      } else {
+        pSub.textContent = folderOf({ path: pin.path, kind: pin.kind || "doc" });
+      }
+      pText.append(pName, pSub);
+      card.append(pIcon, pText);
+      const pinHit = { path: pin.path, kind: pin.kind || "doc", title: pin.title, segment_id: pin.segmentId, loc: pin.loc };
+      card.onmousedown = (e) => e.preventDefault();
+      card.onclick = () => {
+        if (pin.exists === false) {
+          flashCopyFeedback(false, "File no longer exists");
+          return;
+        }
+        open(pinHit);
+      };
+      card.oncontextmenu = (event) => {
+        event.preventDefault();
+        showMenu(event.clientX, event.clientY, [
+          ["Open", () => open(pinHit), null, pin.exists !== false],
+          [`Show in ${FILE_MANAGER}`, () => reveal(pinHit), null, pin.exists !== false],
+          ...(pinHit.kind !== "app" && pin.exists !== false ? [["Find Similar", () => startSimilar(pinHit)]] : []),
+          null,
+          ["Unpin", () => togglePin(pinHit)],
+        ], $query);
+      };
+      strip.append(card);
+    }
+    sec.append(strip);
+    box.append(sec);
+  }
+
+  // F4: Recent Searches chips
+  if (state.history.recent.length > 0) {
+    const sec = element("section", "home-section");
+    const head = element("div", "home-section-head");
+    head.append(element("span", "home-section-title", "Recent Searches"));
+    const clearAll = element("button", "section-clear", "Clear");
+    clearAll.type = "button";
+    clearAll.onmousedown = (e) => e.preventDefault();
+    clearAll.onclick = () => {
+      invoke("remove_recent_search", { query: null })
+        .then(applyHistory)
+        .catch(() => {});
+    };
+    head.append(clearAll);
+    sec.append(head);
+    const list = element("div", "recent-list");
+    for (const rec of state.history.recent) {
+      const chip = element("div", "recent-chip");
+      const go = element("button", "recent-go");
+      go.type = "button";
+      go.innerHTML = iconSvg("clock");
+      go.append(element("span", "", rec.query));
+      if (rec.code) go.append(element("span", "recent-tag", "code"));
+      else if (rec.filter) go.append(element("span", "recent-tag", rec.filter));
+      go.onmousedown = (e) => e.preventDefault();
+      go.onclick = () => {
+        state.filter = rec.code ? "code" : (rec.filter || null);
+        setQuery(rec.query, { immediate: true });
+      };
+      const rm = element("button", "recent-remove", "×");
+      rm.type = "button";
+      rm.title = "Remove recent search";
+      rm.setAttribute("aria-label", `Remove "${rec.query}"`);
+      rm.onmousedown = (e) => e.preventDefault();
+      rm.onclick = () => {
+        invoke("remove_recent_search", { query: rec.query })
+          .then(applyHistory)
+          .catch(() => {});
+      };
+      chip.append(go, rm);
+      list.append(chip);
+    }
+    sec.append(list);
+    box.append(sec);
+  }
+
+  // Examples (adapted to Code mode when Code chip is active, compacted when history exists)
+  const examples = element("div", "examples" + (hasHistory ? " examples-compact" : ""));
+  const baseExamples = codeMode
+    ? CODE_EXAMPLES
+    : [...EXAMPLES, ...(state.info.hasCode ? [["code: where the settings are saved", "code"]] : [])];
+  const shownExamples = hasHistory ? baseExamples.slice(0, 4) : baseExamples;
+  for (const [text, kind] of shownExamples) {
     const example = element("button", "example");
     example.type = "button";
-    example.innerHTML = ICONS[FILTERS.find((filter) => filter.key === kind)?.icon ?? kind];
+    const iconName = FILTERS.find((filter) => filter.key === kind)?.icon ?? kind;
+    example.innerHTML = iconSvg(iconName);
     example.append(text);
     example.title = `Search for “${text}”`;
     example.onmousedown = (event) => event.preventDefault();
-    example.onclick = () => setQuery(text);
+    example.onclick = () => {
+      // Reset any conflicting filter so clicking an example always matches its intended kind.
+      if (kind === "code") {
+        state.filter = state.info.hasCode ? "code" : null;
+      } else if (state.filter && state.filter !== kind) {
+        state.filter = null;
+      }
+      state.filters = { date: "", folder: "", sort: "relevance" };
+      if ($filterDate) $filterDate.value = "";
+      if ($filterFolder) $filterFolder.value = "";
+      if ($filterSort) $filterSort.value = "relevance";
+      setQuery(text, { immediate: true });
+    };
     examples.append(example);
   }
-  box.append(brandMark(), element("h1", "", "Describe it. Dig it up."),
-             element("p", "", "Type what you remember in the search field above: what's in it, what it looks or sounds "
-                     + "like, or words from it."),
-             element("div", "try", "TRY"), examples, about());
+  box.append(element("div", "try", "TRY"), examples, about());
   box.onmousedown = (event) => { if (!event.target.closest("button")) event.preventDefault(); };
   box.onclick = (event) => { if (!event.target.closest("button")) $query.focus(); };
   return box;
@@ -678,7 +1526,7 @@ function about() {
     const counts = element("div", "kind-counts");
     for (const kind of kinds) {
       const item = element("span");
-      item.innerHTML = ICONS[kind];
+      item.innerHTML = iconSvg(kind);
       item.append(state.indexed[kind].toLocaleString());
       counts.append(item);
     }
@@ -744,32 +1592,61 @@ function searchError() {
   icon.innerHTML = ALERT_ICON;
   const retry = element("button", "button primary", "Try Again");
   retry.type = "button";
-  retry.onclick = () => run({ immediate: true });
+  retry.onmousedown = (e) => e.preventDefault();
+  retry.onclick = () => {
+    run({ immediate: true });
+    $query.focus();
+  };
   return centered(icon, element("h3", "", "Couldn't complete search"),
                   element("p", "error-detail", state.error || "DigUp's search helper didn't respond."), retry);
 }
 
 function nothingFound() {
   const icon = element("div", "quiet-icon");
-  icon.innerHTML = isCode() ? ICONS.code : SEARCH_ICON;
-  return centered(icon, element("h3", "", `No good matches for “${state.query.trim()}”`),
-                  element("p", "", isCode() ? "Try saying what the code does, or a name that's in it."
-                    : "Try describing what's in it: what you'd see or hear, or words you remember."));
+  icon.innerHTML = isCode() ? iconSvg("code") : SEARCH_ICON;
+  const label = state.similar
+    ? `No similar files found for “${state.similar.title || nameOf(state.similar.path)}”`
+    : state.query.trim()
+      ? `No good matches for “${state.query.trim()}”`
+      : "No files match these filters";
+  const otherKindMatches = Object.entries(state.counts).some(([k, n]) => k !== state.filter && n > 0);
+  const children = [
+    icon,
+    element("h3", "", label),
+    element("p", "", otherKindMatches
+      ? "Other file kinds matched your query — clear the active filter to see them."
+      : isCode()
+        ? "Try saying what the code does, or a name that's in it."
+        : "Try describing what's in it: what you'd see or hear, or words you remember."),
+  ];
+  if (hasAnyActiveFilters()) {
+    const clearBtn = element("button", "button primary", otherKindMatches ? "Show all results" : "Clear filters");
+    clearBtn.type = "button";
+    clearBtn.onmousedown = (e) => e.preventDefault();
+    clearBtn.onclick = () => clearAllFilters();
+    children.push(clearBtn);
+  } else if (state.app.searchable === 0 && !state.app.busy) {
+    const settingsBtn = element("button", "button", "Open Settings…");
+    settingsBtn.type = "button";
+    settingsBtn.onclick = () => invoke("open_settings").catch(failed);
+    children.push(settingsBtn);
+  }
+  return centered(...children);
 }
 
 /// "code:" with nothing after it (what to type), or without code folders (what code search is).
 function codeHintOrOff() {
   const icon = element("div", "brand-icon");
-  icon.innerHTML = ICONS.code;
+  icon.innerHTML = iconSvg("code");
   if (state.codePhase === "off") {
-    const actions = element("div", "actions");
+    const actionsEl = element("div", "actions");
     const choose = element("button", "primary", "Choose Code Folders…");
     choose.type = "button";
     choose.onclick = () => invoke("choose_code_folders").catch(failed);
-    actions.append(choose);
+    actionsEl.append(choose);
     return centered(icon, element("h3", "", "Code search is off"),
                     element("p", "", "DigUp can find code by what it does, in folders you choose for it. Code gets an "
-                            + "index of its own and never shows up in other searches."), actions);
+                            + "index of its own and never shows up in other searches."), actionsEl);
   }
   return centered(icon, element("h3", "", "Search your code"),
                   element("p", "", "Say what the code does, or type a name that's in it."));
@@ -781,13 +1658,21 @@ function centered(...children) {
   return box;
 }
 
-// MARK: The preview pane
+// MARK: The preview pane (F3: Resizable, PDF Scrubber, Quick Actions, File Details Disclosure)
 
 let playing = null;   // the audio of the selected result, while it plays
 
-function scheduleHeavy(debounce, fn) {
+function scheduleHeavy(debounce, fn, forBig = false) {
   if (!debounce) {
     fn();
+    return;
+  }
+  if (forBig) {
+    clearTimeout(bigPreviewTimer);
+    bigPreviewTimer = setTimeout(() => {
+      bigPreviewTimer = null;
+      fn();
+    }, PREVIEW_DEBOUNCE);
     return;
   }
   previewTimer = setTimeout(() => {
@@ -796,20 +1681,96 @@ function scheduleHeavy(debounce, fn) {
   }, PREVIEW_DEBOUNCE);
 }
 
+function clampPreviewWidth(px) {
+  const num = Number(px);
+  if (!Number.isFinite(num)) return DEFAULT_PREVIEW_WIDTH;
+  return Math.round(Math.max(MIN_PREVIEW_WIDTH, Math.min(MAX_PREVIEW_WIDTH, num)));
+}
+
+function applyPreviewWidth(px) {
+  state.previewWidth = clampPreviewWidth(px);
+  if (document.documentElement?.style?.setProperty) {
+    document.documentElement.style.setProperty("--side-width", `${state.previewWidth}px`);
+  }
+}
+
+function saveWindowPrefs() {
+  invoke("set_window_prefs", {
+    showsPreview: state.showsPreview,
+    previewWidth: state.previewWidth,
+  }).catch(() => {});
+}
+
+function activePdfPage(hit) {
+  if (!hit || hit.kind !== "pdf") return 1;
+  return state.pdfPage ?? Math.max(1, Math.trunc(hit.loc ?? 1));
+}
+
+function pdfTotalPages(hit) {
+  const cached = fileInfoCache.get(`${hit?.path}|${hit?.modified ?? ""}`);
+  const n = Number(hit?.info?.pages || cached?.info?.pages || 0);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function stepPdfPage(delta) {
+  const hit = selectedHit();
+  if (!hit || hit.kind !== "pdf") return false;
+  const total = pdfTotalPages(hit);
+  const cur = activePdfPage(hit);
+  const next = total > 0 ? Math.max(1, Math.min(total, cur + delta)) : Math.max(1, cur + delta);
+  if (next === cur) return true;
+  state.pdfPage = next;
+  if (!$big.hidden) renderBig();
+  else renderSide();
+  return true;
+}
+
+function makePdfScrubber(hit) {
+  const page = activePdfPage(hit);
+  const total = pdfTotalPages(hit);
+  if (total === 1) return null;
+  const bar = element("div", "pdf-scrubber");
+  const prev = element("button");
+  prev.type = "button";
+  prev.innerHTML = iconSvg("chevronLeft");
+  prev.title = "Previous page ([)";
+  prev.setAttribute("aria-label", "Previous page");
+  prev.disabled = page <= 1;
+  prev.onmousedown = (e) => e.preventDefault();
+  prev.onclick = () => stepPdfPage(-1);
+  const label = element("span", "page-label", total > 0 ? `p. ${page} / ${total}` : `p. ${page}`);
+  const next = element("button");
+  next.type = "button";
+  next.innerHTML = iconSvg("chevronRight");
+  next.title = "Next page (])";
+  next.setAttribute("aria-label", "Next page");
+  next.disabled = total > 0 && page >= total;
+  next.onmousedown = (e) => e.preventDefault();
+  next.onclick = () => stepPdfPage(1);
+  bar.append(prev, label, next);
+  return bar;
+}
+
 function renderSide({ debounceHeavy = false } = {}) {
   clearTimeout(previewTimer);
   previewTimer = null;
   stopPlaying();
-  const hit = state.hasResults && !state.codePhase && state.query.trim() ? selectedHit() : null;
-  $side.hidden = !state.showsPreview || !hit;
+  currentPreviewText = null;
+  const hit = state.hasResults && !state.codePhase && isSearchActive() ? selectedHit() : null;
+  const visible = Boolean(state.showsPreview && hit);
+  $side.hidden = !visible;
+  if ($splitter) $splitter.hidden = !visible;
   $side.replaceChildren();
-  if (!hit) return;
-  $side.append(previewPicture(hit, { debounceHeavy }), facts(hit), why(hit), actions(hit));
+  if (!visible) return;
+  applyPreviewWidth(state.previewWidth);
+  const parts = [previewPicture(hit, { debounceHeavy }), facts(hit), why(hit), actions(hit)];
+  if (hit.kind !== "app" && hit.kind !== "setting") parts.push(fileDetailsDisclosure(hit));
+  $side.append(...parts);
 }
 
 function kindPlaceholder(kind) {
   const placeholder = element("div", "placeholder");
-  placeholder.innerHTML = ICONS[kind] || ICONS.doc;
+  placeholder.innerHTML = iconSvg(kind);
   return placeholder;
 }
 
@@ -827,7 +1788,7 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
     addPlace(box, span(hit));
     return box;
   }
-  if (hit.segment === "chunk") {
+  if (hit.segment === "chunk" || (hit.kind === "doc" && hit.excerpt)) {
     box.append(passage(hit, { debounceHeavy }));
     const parts = Number(hit.info?.chunks || 0);
     if (hit.loc != null && parts > 1) addPlace(box, `Part ${Math.trunc(hit.loc)} of ${parts}`);
@@ -839,7 +1800,7 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
     img.alt = "";
     img.decoding = "async";
     img.src = fileURL(hit.info.icon);
-    img.onerror = () => { if (placeholder.isConnected) placeholder.innerHTML = ICONS.app; };
+    img.onerror = () => { if (placeholder.isConnected) placeholder.innerHTML = iconSvg("app"); };
     placeholder.append(img);
     placeholder.ondblclick = () => open(hit);
     box.append(placeholder);
@@ -852,10 +1813,13 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
     box.append(placeholder);
     return box;
   }
+  const renderKind = what[0];
+  const renderLoc = hit.kind === "pdf" ? activePdfPage(hit) : what[1];
   const frame = element("div", "frame");
   const image = element("img");
   image.alt = "";
   image.decoding = "async";
+  let bigFailed = false;
   const showFallback = () => {
     if (!frame.isConnected) return;
     if (hit.kind === "video") {
@@ -868,22 +1832,29 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
       frame.replaceWith(placeholder);
     }
   };
-  image.onerror = showFallback;
+  // Guard small-render onerror so an evicted 240px cache file never detaches `image` before `loadBig` resolves.
+  image.onerror = () => {
+    if (image.dataset.big === "1" || bigFailed) showFallback();
+    else image.removeAttribute("src");
+  };
   frame.append(image);
   // The cell's picture first (already drawn), then the bigger one.
   const dpr = window.devicePixelRatio || 1;
-  const small = peekRender(hit.path, what[0], what[1], Math.round(240 * dpr), hit.modified);
+  const small = peekRender(hit.path, renderKind, renderLoc, Math.round(240 * dpr), hit.modified);
   small?.then((file) => { if (image.isConnected && !image.dataset.big) image.src = fileURL(file); }).catch(() => {});
   const bigPixels = Math.round(300 * dpr);
-  const cachedBig = peekRender(hit.path, what[0], what[1], bigPixels, hit.modified);
+  const cachedBig = peekRender(hit.path, renderKind, renderLoc, bigPixels, hit.modified);
   const loadBig = () => {
-    rendered(hit.path, what[0], what[1], bigPixels, hit.modified)
+    rendered(hit.path, renderKind, renderLoc, bigPixels, hit.modified)
       .then((file) => { if (image.isConnected) { image.dataset.big = "1"; image.src = fileURL(file); } })
-      .catch(() => { if (!image.src) showFallback(); });
+      .catch(() => {
+        bigFailed = true;
+        if (!image.src || image.dataset.big !== "1") showFallback();
+      });
   };
   scheduleHeavy(debounceHeavy && !cachedBig, loadBig);
   image.ondblclick = () => open(hit);
-  const place = placeOf(hit);
+  const place = hit.kind === "pdf" ? `p. ${renderLoc}` : placeOf(hit);
   if (place) {
     const marks = element("div", "marks" + (hit.kind === "video" ? " dim" : ""));
     marks.append(element("span", "place on-image", place));
@@ -897,9 +1868,10 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
     // ▶ plays it here from the moment that matched.
     const play = element("button", "play");
     play.type = "button";
-    play.innerHTML = ICONS.play;
+    play.innerHTML = iconSvg("play");
     play.title = `Play from ${clock(hit.loc ?? 0)}`;
     play.setAttribute("aria-label", play.title);
+    play.onmousedown = (e) => e.preventDefault();
     play.onclick = () => {
       stopPlaying();
       const video = element("video");
@@ -911,6 +1883,10 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
     frame.append(play);
   }
   box.append(frame);
+  if (hit.kind === "pdf") {
+    const scrubber = makePdfScrubber(hit);
+    if (scrubber) box.append(scrubber);
+  }
   return box;
 }
 
@@ -918,38 +1894,52 @@ function previewPicture(hit, { debounceHeavy = false } = {}) {
 
 const $big = element("div", "big");
 $big.hidden = true;
+$big.tabIndex = -1;
 $big.setAttribute("role", "dialog");
 $big.setAttribute("aria-modal", "true");
 $big.setAttribute("aria-label", "Preview");
 $big.onclick = (event) => { if (event.target === $big) closeBig(); };
 document.body.append($big);
 
-/// Space shows the selected result over the window, big; Space, Esc or a click beside it puts it away. The arrows move
-/// through the results under it, and ↩ opens the one shown.
-function toggleBig() {
-  if (!$big.hidden) return closeBig();
-  bigReturnFocus = document.activeElement;
-  stopPlaying();
-  $big.hidden = false;
-  renderBig();
-}
-
-function closeBig() {
-  if ($big.hidden) return;
+function stopBigMedia() {
+  clearTimeout(bigPreviewTimer);
+  bigPreviewTimer = null;
   for (const media of $big.querySelectorAll("video, audio")) {
     media.pause();
     media.removeAttribute("src");
     media.load();
   }
+}
+
+/// Space shows the selected result over the window, big; Space, Esc or a click beside it puts it away. The arrows move
+/// through the results under it, and ↩ opens the one shown.
+function toggleBig() {
+  if (!$big.hidden) return closeBig();
+  if (!selectedHit()) return;
+  bigReturnFocus = document.activeElement;
+  stopPlaying();
+  $big.hidden = false;
+  renderBig();
+  $big.focus();
+}
+
+function closeBig({ restoreFocus = true } = {}) {
+  if ($big.hidden) return;
+  stopBigMedia();
   const hadFocus = $big.contains(document.activeElement);
   $big.hidden = true;
   $big.replaceChildren();   // its video or sound stops with it
-  if (hadFocus && bigReturnFocus?.isConnected) bigReturnFocus.focus();
+  renderSide();
+  if (restoreFocus) {
+    if (hadFocus && bigReturnFocus?.isConnected && bigReturnFocus !== document.body) bigReturnFocus.focus();
+    else $query.focus();
+  }
   bigReturnFocus = null;
 }
 
-function renderBig() {
-  const hit = state.hasResults && state.query.trim() ? selectedHit() : null;
+function renderBig({ debounceHeavy = false } = {}) {
+  stopBigMedia();
+  const hit = state.hasResults && isSearchActive() ? selectedHit() : null;
   if (!hit) return closeBig();
   const sheet = element("div", "sheet");
   const head = element("div", "head");
@@ -959,24 +1949,32 @@ function renderBig() {
   name.dir = "auto";
   $big.setAttribute("aria-labelledby", name.id);
   title.append(name);
-  const place = placeOf(hit);
+  const page = hit.kind === "pdf" ? activePdfPage(hit) : 1;
+  const place = hit.kind === "pdf" ? `p. ${page}` : placeOf(hit);
   if (place) title.append(element("span", "place", place));
-  const opening = element("button", "primary", "Open");
+  head.append(title);
+  if (hit.kind === "pdf") {
+    const scrubber = makePdfScrubber(hit);
+    if (scrubber) head.append(scrubber);
+  }
+  const opening = element("button", "primary", hit.kind === "pdf" && page > 1 ? `Open p. ${page}` : "Open");
   opening.type = "button";
-  opening.onclick = () => { closeBig(); open(hit); };
+  opening.onmousedown = (e) => e.preventDefault();
+  opening.onclick = () => { closeBig({ restoreFocus: false }); open(hit); };
   const close = element("button", "close", "×");
   close.type = "button";
   close.title = "Close (Space or Esc)";
   close.setAttribute("aria-label", "Close preview");
-  close.onclick = closeBig;
-  head.append(title, opening, close);
-  sheet.append(head, bigView(hit));
+  close.onmousedown = (e) => e.preventDefault();
+  close.onclick = () => closeBig();
+  head.append(opening, close);
+  sheet.append(head, bigView(hit, { debounceHeavy }));
   $big.replaceChildren(sheet);
 }
 
 /// The result as big as the window allows: the picture or the page, the video or the recording from the moment, the
 /// passage or the lines of code.
-function bigView(hit) {
+function bigView(hit, { debounceHeavy = false } = {}) {
   const view = element("div", "view");
   if (hit.kind === "app" && hit.info?.icon) {
     const placeholder = element("div", "placeholder");
@@ -984,14 +1982,14 @@ function bigView(hit) {
     img.alt = "";
     img.decoding = "async";
     img.src = fileURL(hit.info.icon);
-    img.onerror = () => { if (placeholder.isConnected) placeholder.innerHTML = ICONS.app; };
+    img.onerror = () => { if (placeholder.isConnected) placeholder.innerHTML = iconSvg("app"); };
     placeholder.append(img);
     view.append(placeholder);
     return view;
   }
-  if (hit.kind === "code" || hit.segment === "chunk") {
+  if (hit.kind === "code" || hit.segment === "chunk" || (hit.kind === "doc" && hit.excerpt)) {
     view.classList.add("text");
-    view.append(hit.kind === "code" ? codeLines(hit) : passage(hit, { full: true }));
+    view.append(hit.kind === "code" ? codeLines(hit, { debounceHeavy, forBig: true }) : passage(hit, { full: true, debounceHeavy, forBig: true }));
     return view;
   }
   if (hit.kind === "video" || hit.kind === "audio") {
@@ -1007,22 +2005,42 @@ function bigView(hit) {
     view.append(kindPlaceholder(hit.kind));
     return view;
   }
+  const renderKind = what[0];
+  const renderLoc = hit.kind === "pdf" ? activePdfPage(hit) : what[1];
   const image = element("img");
   image.alt = "";
   image.decoding = "async";
   image.onerror = () => { if (image.isConnected) image.replaceWith(kindPlaceholder(hit.kind)); };
   const extension = extensionOf(hit.path);
-  if (what[0] === "image" && SHOWN_AS_IS.has(extension)) {
+  if (renderKind === "image" && SHOWN_AS_IS.has(extension)) {
     image.src = fileURL(hit.path);
   } else {
     const pixels = Math.round(Math.max(innerWidth, innerHeight) * (window.devicePixelRatio || 1));
-    rendered(hit.path, what[0], what[1], pixels, hit.modified)
-      .then((file) => { if (image.isConnected) image.src = fileURL(file); })
-      .catch(() => { if (image.isConnected) image.replaceWith(kindPlaceholder(hit.kind)); });
+    const cached = peekRender(hit.path, renderKind, renderLoc, pixels, hit.modified);
+    const load = () => {
+      rendered(hit.path, renderKind, renderLoc, pixels, hit.modified)
+        .then((file) => { if (image.isConnected) image.src = fileURL(file); })
+        .catch(() => { if (image.isConnected) image.replaceWith(kindPlaceholder(hit.kind)); });
+    };
+    scheduleHeavy(debounceHeavy && !cached, load, true);
   }
-  image.ondblclick = () => { closeBig(); open(hit); };
+  image.ondblclick = () => { closeBig({ restoreFocus: false }); open(hit); };
   view.append(image);
   return view;
+}
+
+function trapFocusInBig(event) {
+  const focusables = [...$big.querySelectorAll("button:not(:disabled), [tabindex]:not([tabindex='-1']), video, audio")];
+  event.preventDefault();
+  if (!focusables.length) {
+    $big.focus();
+    return;
+  }
+  const idx = focusables.indexOf(document.activeElement);
+  const nextIdx = event.shiftKey
+    ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+    : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+  focusables[nextIdx].focus();
 }
 
 function addPlace(box, text) {
@@ -1060,12 +2078,13 @@ function audioMoment(hit) {
   const defaultLabel = `${clock(start)} – ${clock(end)}` + (duration ? ` of ${clock(duration)}` : "");
   const controls = element("div", "controls");
   const wave = element("div", "wave");
-  wave.innerHTML = ICONS.audio;
+  wave.innerHTML = iconSvg("audio");
   const toggle = element("button", "toggle play-icon");
   toggle.type = "button";
-  toggle.innerHTML = ICONS.play;
+  toggle.innerHTML = iconSvg("play");
   toggle.title = `Play from ${clock(start)}`;
   toggle.setAttribute("aria-label", toggle.title);
+  toggle.onmousedown = (e) => e.preventDefault();
   controls.append(wave, toggle);
   const line = element("div", "span", defaultLabel);
   const bar = duration > 0 ? momentBar(start, end, duration) : null;
@@ -1073,7 +2092,7 @@ function audioMoment(hit) {
   box.append(controls, ...(bar ? [bar] : []), line);
   const showPlaying = () => {
     const on = playing != null && !playing.paused;
-    toggle.innerHTML = on ? ICONS.pause : ICONS.play;
+    toggle.innerHTML = on ? iconSvg("pause") : iconSvg("play");
     toggle.classList.toggle("play-icon", !on);
     const label = on ? "Pause audio" : `Play from ${clock(start)}`;
     toggle.title = label;
@@ -1084,21 +2103,23 @@ function audioMoment(hit) {
     if (!playing) {
       const audio = new Audio(`${fileURL(hit.path)}#t=${start}`);
       audio.ontimeupdate = () => {
-        if (!line.isConnected) return;
+        if (playing !== audio || !line.isConnected) return;
         line.textContent = `${clock(audio.currentTime)} – playing from ${clock(start)}`;
         if (head && duration > 0) {
           head.hidden = false;
           head.style.left = `${Math.max(0, Math.min(1, audio.currentTime / duration)) * 100}%`;
         }
       };
-      audio.onplay = audio.onpause = showPlaying;
+      audio.onplay = audio.onpause = () => { if (playing === audio) showPlaying(); };
       audio.onended = () => {
+        if (playing !== audio) return;
         stopPlaying();
         showPlaying();
         line.textContent = defaultLabel;
         if (head) head.hidden = true;
       };
       audio.onerror = () => {
+        if (playing !== audio) return;
         stopPlaying();
         showPlaying();
         line.textContent = "Couldn't play audio";
@@ -1107,15 +2128,17 @@ function audioMoment(hit) {
       };
       playing = audio;
     }
-    if (playing.paused) {
-      playing.play().catch(() => {
+    const current = playing;
+    if (current.paused) {
+      current.play().catch(() => {
+        if (playing !== current || !line.isConnected) return;
         stopPlaying();
         showPlaying();
         line.textContent = "Couldn't play audio";
         line.classList.add("error");
       });
     } else {
-      playing.pause();
+      current.pause();
     }
   };
   return box;
@@ -1141,60 +2164,68 @@ function stopPlaying() {
 }
 
 /// The part of a document that matched, on a page, the words marked.
-function passage(hit, { full = false, debounceHeavy = false } = {}) {
+function passage(hit, { full = false, debounceHeavy = false, forBig = false } = {}) {
   const page = element("div", "passage");
   const found = foundWords(hit.excerpt);
   const show = (text) => {
+    currentPreviewText = text;
     const shown = full ? text : passageAround(text, [...found, ...queryWords(state.text)]);
     page.dir = isRightToLeft(shown) ? "rtl" : "ltr";
     page.innerHTML = highlighted(shown, state.text, found);
   };
   show((hit.excerpt ?? "").replace(/[«»]/g, ""));
-  const load = () => {
-    ask({ op: "text", segment: hit.segment_id, code: false })
-      .then((reply) => { if (reply?.text && page.isConnected) show(reply.text); })
-      .catch(() => {});
-  };
-  scheduleHeavy(debounceHeavy && !full, load);
+  if (hit.segment_id != null) {
+    const load = () => {
+      ask({ op: "text", segment: hit.segment_id, code: false })
+        .then((reply) => { if (reply?.text && page.isConnected) show(reply.text); })
+        .catch(() => {});
+    };
+    scheduleHeavy(debounceHeavy && !full, load, forBig);
+  }
   page.ondblclick = () => open(hit);
   return page;
 }
 
-/// The lines of code that matched, numbered as in the file: the query's words marked, the line it opens at lit, and
-/// scrolled to it. A notebook's cells have no line numbers of their own, so theirs count from 1.
-function codeLines(hit, { debounceHeavy = false } = {}) {
+/// The lines of code that matched, numbered as in the file: renders `hit.excerpt` immediately so preview never blanks,
+/// then upgrades with full segment text.
+function codeLines(hit, { debounceHeavy = false, forBig = false } = {}) {
   const box = element("div", "code-lines");
   const first = hit.segment === "lines" ? Math.max(1, Math.trunc(hit.loc ?? 1)) : 1;
   const focus = hit.segment === "lines" && hit.focus != null ? Math.trunc(hit.focus) - first : null;
   const found = foundWords(hit.excerpt);
-  const show = (text) => {
-    if (!box.isConnected) return;
-    const lines = text.split(/\r?\n/).map((line) => line.replaceAll("\t", "    "));
+  const show = (text, checkConnected = true) => {
+    if (checkConnected && !box.isConnected) return;
+    currentPreviewText = text;
+    const lines = String(text ?? "").split(/\r?\n/).map((line) => line.replaceAll("\t", "    "));
     const width = String(first + Math.max(lines.length, 1)).length;
     box.replaceChildren();
     let firstMarked = null;
     lines.forEach((line, offset) => {
-      const row = element("div", "line" + (offset === focus ? " focus" : ""));
+      const rowEl = element("div", "line" + (offset === focus ? " focus" : ""));
       const number = element("span", "number", String(first + offset));
       number.style.width = `${width}ch`;
       const code = element("span");
       code.innerHTML = highlighted(line || " ", state.text, found);
       if (firstMarked == null && code.querySelector("mark")) firstMarked = offset;
-      row.append(number, code);
-      box.append(row);
+      rowEl.append(number, code);
+      box.append(rowEl);
     });
     const target = focus ?? firstMarked;
     if (target != null && target > 3) {
       const rowEl = box.children[target - 2];
-      if (rowEl) box.scrollTop = Math.max(0, rowEl.offsetTop - 8);
+      if (rowEl) box.scrollTop = Math.max(0, (rowEl.offsetTop || 0) - 8);
     }
   };
-  const load = () => {
-    ask({ op: "text", segment: hit.segment_id, code: true })
-      .then((reply) => show(reply?.text || (hit.excerpt ?? "").replace(/[«»]/g, "")))
-      .catch(() => show((hit.excerpt ?? "").replace(/[«»]/g, "")));
-  };
-  scheduleHeavy(debounceHeavy, load);
+  const immediateExcerpt = (hit.excerpt ?? "").replace(/[«»]/g, "");
+  if (immediateExcerpt) show(immediateExcerpt, false);
+  if (hit.segment_id != null) {
+    const load = () => {
+      ask({ op: "text", segment: hit.segment_id, code: true })
+        .then((reply) => show(reply?.text || immediateExcerpt))
+        .catch(() => { if (!box.childElementCount) show(immediateExcerpt); });
+    };
+    scheduleHeavy(debounceHeavy, load, forBig);
+  }
   box.ondblclick = () => open(hit);
   return box;
 }
@@ -1208,11 +2239,13 @@ function facts(hit) {
   titleBdi.textContent = name;
   title.append(titleBdi);
   title.title = name;
+  const folderText = folderOf(hit);
   if (hit.kind === "setting") {
-    box.append(title, folderLine(folderOf(hit), "div"), element("div", "details", details(hit)));
+    box.append(title, folderLine(folderText, "div"), element("div", "details", details(hit)));
   } else {
-    const folder = folderLine(folderOf(hit), "button");
-    folder.title = `Show in ${FILE_MANAGER}`;
+    const folder = folderLine(folderText, "button");
+    folder.title = `${folderText} — Show in ${FILE_MANAGER}`;
+    folder.onmousedown = (e) => e.preventDefault();
     folder.onclick = () => reveal(hit);
     box.append(title, folder, element("div", "details", details(hit)));
   }
@@ -1223,7 +2256,7 @@ function facts(hit) {
 function why(hit) {
   const box = element("div", "why");
   const reason = element("div", "reason" + (matchedMeaning(hit) ? "" : " words"));
-  reason.innerHTML = matchedMeaning(hit) ? ICONS.found : ICONS.words;
+  reason.innerHTML = matchedMeaning(hit) ? iconSvg("found") : iconSvg("words");
   reason.append(element("span", "", reasonOf(hit)));
   box.append(reason);
   // Code shows its lines above, the words marked there.
@@ -1238,47 +2271,206 @@ function why(hit) {
 
 function actions(hit) {
   const box = element("div", "actions");
-  const openButton = element("button", "primary", "Open");
+  const pdfPage = hit.kind === "pdf" ? activePdfPage(hit) : 1;
+  const openButton = element("button", "primary", hit.kind === "pdf" && pdfPage > 1 ? `Open p. ${pdfPage}` : "Open");
   openButton.type = "button";
+  openButton.onmousedown = (e) => e.preventDefault();
   openButton.onclick = () => open(hit);
   box.append(openButton);
+
   if (hit.kind !== "setting") {
     const revealButton = element("button", "", `Show in ${FILE_MANAGER}`);
     revealButton.type = "button";
+    revealButton.onmousedown = (e) => e.preventDefault();
     revealButton.onclick = () => reveal(hit);
     box.append(revealButton);
+
+    const copyPathBtn = element("button", "icon-btn");
+    copyPathBtn.type = "button";
+    copyPathBtn.innerHTML = iconSvg("copy");
+    copyPathBtn.title = `Copy Path (${MOD}⇧C)`;
+    copyPathBtn.setAttribute("aria-label", "Copy path");
+    copyPathBtn.onmousedown = (e) => e.preventDefault();
+    copyPathBtn.onclick = () => copyText(hit.path)
+      .then(() => flashCopyFeedback(true, "Copied path"), (err) => flashCopyFeedback(false, String(err)));
+    box.append(copyPathBtn);
+
+    const hasCopyableText = hit.kind === "doc" || hit.kind === "code" || hit.segment === "ocr" || Boolean(hit.excerpt);
+    if (hasCopyableText) {
+      const copyTextBtn = element("button", "", "Copy Text");
+      copyTextBtn.type = "button";
+      copyTextBtn.title = "Copy matched text";
+      copyTextBtn.onmousedown = (e) => e.preventDefault();
+      copyTextBtn.onclick = () => {
+        const text = currentPreviewText || (hit.excerpt || "").replace(/[«»]/g, "");
+        if (!text) return;
+        copyText(text)
+          .then(() => flashCopyFeedback(true, "Copied text"), (err) => flashCopyFeedback(false, String(err)));
+      };
+      box.append(copyTextBtn);
+    }
+
+    if (hit.kind !== "app") {
+      const similarBtn = element("button", "icon-btn");
+      similarBtn.type = "button";
+      similarBtn.innerHTML = iconSvg("similar");
+      similarBtn.title = `Find Similar (${MOD}⇧S)`;
+      similarBtn.setAttribute("aria-label", "Find similar files");
+      similarBtn.onmousedown = (e) => e.preventDefault();
+      similarBtn.onclick = () => startSimilar(hit);
+      box.append(similarBtn);
+    }
+
+    const pinned = isPinned(hit.path);
+    const pinBtn = element("button", "icon-btn" + (pinned ? " pinned" : ""));
+    pinBtn.type = "button";
+    pinBtn.dataset.action = "pin";
+    pinBtn.innerHTML = iconSvg(pinned ? "starFilled" : "star");
+    pinBtn.title = `${pinned ? "Unpin" : "Pin"} (${MOD}D)`;
+    pinBtn.setAttribute("aria-label", pinned ? "Unpin file" : "Pin file");
+    pinBtn.setAttribute("aria-pressed", String(pinned));
+    pinBtn.onmousedown = (e) => e.preventDefault();
+    pinBtn.onclick = () => togglePin(hit);
+    box.append(pinBtn);
   }
   return box;
 }
 
+function exactTime(seconds) {
+  const n = Number(seconds);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+/// F3: Collapsible "Details" metadata disclosure backed by `ask({ op: "file_info" })`.
+function fileDetailsDisclosure(hit) {
+  const detailsEl = element("details", "file-details");
+  const summaryEl = element("summary", "", "Details");
+  const bodyEl = element("div", "details-body");
+  detailsEl.append(summaryEl, bodyEl);
+
+  const renderMeta = (info) => {
+    bodyEl.replaceChildren();
+    const rowsData = [
+      ["Path", info?.path || hit.path],
+      ["Kind", KIND_TITLE[info?.kind || hit.kind] || hit.kind || "File"],
+    ];
+    const sz = info?.size ?? hit.size;
+    if (sz > 0) rowsData.push(["Size", bytes(sz)]);
+    const mod = exactTime(info?.modified ?? hit.modified);
+    if (mod) rowsData.push(["Modified", mod]);
+    const idxAt = exactTime(info?.indexed_at);
+    if (idxAt) rowsData.push(["Indexed", idxAt]);
+    const meta = info?.info || hit.info || {};
+    if (meta.width && meta.height) rowsData.push(["Dimensions", `${meta.width} × ${meta.height}`]);
+    if (meta.pages) rowsData.push(["Pages", Number(meta.pages).toLocaleString()]);
+    if (meta.duration) rowsData.push(["Duration", clock(Number(meta.duration))]);
+    if (meta.lines) rowsData.push(["Lines", Number(meta.lines).toLocaleString()]);
+    if (info?.segments != null || info?.vectors != null) {
+      const seg = info.segments ?? 0, vec = info.vectors ?? 0;
+      rowsData.push(["Index", `${seg} ${seg === 1 ? "segment" : "segments"} · ${vec} ${vec === 1 ? "vector" : "vectors"}`]);
+    }
+    for (const [k, v] of rowsData) {
+      const r = element("div", "meta-row");
+      r.append(element("span", "meta-k", k), element("span", "meta-v", String(v)));
+      bodyEl.append(r);
+    }
+  };
+
+  let loaded = false;
+  const cacheKey = `${hit.path}|${hit.modified ?? ""}`;
+  detailsEl.addEventListener("toggle", () => {
+    if (!detailsEl.open || loaded) return;
+    loaded = true;
+    if (fileInfoCache.has(cacheKey)) {
+      renderMeta(fileInfoCache.get(cacheKey));
+      return;
+    }
+    renderMeta(null);
+    ask({ op: "file_info", path: hit.path, code: hit.kind === "code" })
+      .then((reply) => {
+        if (!reply || !reply.path) return;
+        fileInfoCache.set(cacheKey, reply);
+        if (fileInfoCache.size > 120) fileInfoCache.delete(fileInfoCache.keys().next().value);
+        if (detailsEl.isConnected) renderMeta(reply);
+      })
+      .catch(() => {});
+  });
+  return detailsEl;
+}
+
 // MARK: The status bar
+
+function syncPauseCountdownTimer() {
+  const needsTimer = Boolean(state.app.paused && state.app.pausedUntil && typeof setInterval === "function");
+  if (needsTimer && !pauseCountdownTimer) {
+    pauseCountdownTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (!state.app.paused || !state.app.pausedUntil) {
+        clearInterval(pauseCountdownTimer);
+        pauseCountdownTimer = null;
+        return;
+      }
+      renderStatus();
+    }, 15000);
+  } else if (!needsTimer && pauseCountdownTimer) {
+    clearInterval(pauseCountdownTimer);
+    pauseCountdownTimer = null;
+  }
+}
 
 function renderStatus() {
   const app = state.app;
-  $("status-line").textContent = app.line || "";
+  syncPauseCountdownTimer();
+  const countdown = app.paused && app.pausedUntil ? formatPausedCountdown(app.pausedUntil) : null;
+  $("status-line").textContent = countdown || app.line || "";
   const ring = $("ring");
-  ring.hidden = app.progress == null;
-  if (app.progress != null) {
+  const rawProg = Number(app.progress);
+  const hasProg = app.progress != null && Number.isFinite(rawProg);
+  ring.hidden = !hasProg;
+  if (hasProg) {
     const length = 2 * Math.PI * 4.6;
-    const progress = Math.max(0.02, Math.min(1, app.progress));
+    const progress = Math.max(0.02, Math.min(1, rawProg));
     ring.innerHTML = `<svg viewBox="0 0 12 12"><circle class="track" cx="6" cy="6" r="4.6"/><circle class="done" cx="6" `
       + `cy="6" r="4.6" stroke-dasharray="${(length * progress).toFixed(2)} ${length.toFixed(2)}"/></svg>`;
   }
+
+  // Keep app.caveat in its own compact badge (and hide file caveat during code search) so count/latency never disappear.
+  if ($caveat) {
+    const showCav = Boolean(app.caveat && !isCode() && state.hasResults && isSearchActive());
+    $caveat.hidden = !showCav;
+    $caveat.textContent = showCav ? app.caveat : "";
+    $caveat.title = showCav ? app.caveat : "";
+  }
+
   const $count = $("count");
   $count.classList.remove("error", "copied");
-  let count = "";
+  $count.replaceChildren();
+  $count.title = "";
   if (copyFeedback) {
-    count = copyFeedback.text;
+    $count.textContent = copyFeedback.text;
     $count.classList.add(copyFeedback.ok ? "copied" : "error");
   } else if (state.error) {
-    count = `DigUp's helper: ${state.error}`;
+    $count.textContent = `DigUp's helper: ${state.error}`;
     $count.classList.add("error");
-  } else if (state.hasResults && state.query.trim()) {
+  } else if (state.hasResults && isSearchActive()) {
     const strong = state.ranked.length, weaker = state.weaker.length;
-    count = app.caveat || (!state.meaning ? "Words only: meaning search isn't available"
-      : `${strong} ${strong === 1 ? "result" : "results"}` + (weaker ? ` · ${weaker} weaker` : ""));
+    const countPart = state.totalMatches != null && state.totalMatches > strong
+      ? `${strong} of ${state.totalMatches.toLocaleString()}`
+      : `${strong} ${strong === 1 ? "result" : "results"}`;
+    const parts = [countPart + (weaker ? ` · ${weaker} weaker` : "")];
+    if (state.lastMs) {
+      parts.push(state.lastMs.label);
+      $count.title = state.lastMs.tooltip;
+    }
+    $count.append(element("span", "", parts.join(" · ")));
+    const mode = element("span", "mode-pill" + (state.meaning ? " semantic" : ""));
+    mode.append(element("span", "dot"), state.meaning ? "Semantic" : "Keywords");
+    if (state.lastMs) mode.title = state.lastMs.tooltip;
+    $count.append(mode);
   }
-  $count.textContent = count;
   renderUpdate(app.update);
 }
 
@@ -1322,6 +2514,9 @@ function showMenu(x, y, items, returnFocusTo = document.activeElement) {
     };
     $menu.append(button);
   }
+  // Reset left/top before measuring so previous near-edge positioning never wraps and mismeasures width.
+  $menu.style.left = "0px";
+  $menu.style.top = "0px";
   $menu.hidden = false;
   $("more").setAttribute("aria-expanded", String(returnFocusTo === $("more")));
   const { width, height } = $menu.getBoundingClientRect();
@@ -1376,15 +2571,25 @@ function handleMenuKey(event) {
   }
 }
 
-/// ⋯: what the tray's menu has, for desktops without a tray.
+/// ⋯: what the tray's menu has, including F7 timed pause presets and live resume countdown.
 function showMainMenu() {
   const button = $("more").getBoundingClientRect();
-  const folders = state.info.folders.length > 0, paused = state.app.paused === true;
-  showMenu(button.right - 200, button.bottom + 4, [
+  const hasAnyFolders = state.info.folders.length > 0 || Boolean(state.info.hasCode);
+  const paused = state.app.paused === true;
+  const countdown = paused && state.app.pausedUntil ? formatPausedCountdown(state.app.pausedUntil) : null;
+  const pauseItems = paused
+    ? [[countdown ? `Resume Indexing (${countdown.replace(/^Paused · /, "")})` : "Resume Indexing",
+        () => invoke("pause_indexing", { paused: false }).catch(failed), null, hasAnyFolders]]
+    : [
+        ["Pause for 30 min", () => invoke("pause_indexing", { paused: true, minutes: 30 }).catch(failed), null, hasAnyFolders],
+        ["Pause for 2 hours", () => invoke("pause_indexing", { paused: true, minutes: 120 }).catch(failed), null, hasAnyFolders],
+        ["Pause until resumed", () => invoke("pause_indexing", { paused: true }).catch(failed), null, hasAnyFolders],
+      ];
+
+  showMenu(button.right - 220, button.bottom + 4, [
     ["Choose Folders…", () => invoke("choose_folders").catch(failed)],
-    ["Index Now", () => invoke("index_now").catch(failed), null, folders && state.app.busy === false],
-    [paused ? "Resume Indexing" : "Pause Indexing", () => invoke("pause_indexing", { paused: !paused }).catch(failed),
-     null, folders],
+    ["Index Now", () => invoke("index_now").catch(failed), null, hasAnyFolders && state.app.busy === false],
+    ...pauseItems,
     null,
     ["Settings…", () => invoke("open_settings").catch(failed), `${MOD},`],
     state.app.update
@@ -1398,19 +2603,29 @@ function showMainMenu() {
 
 document.addEventListener("mousedown", (event) => {
   if (!$menu.hidden && !$menu.contains(event.target)) hideMenu(false);
+  if (!$suggest.hidden && !$suggest.contains(event.target) && event.target !== $query) closeSuggest();
+  if (!$helpPopover.hidden && !$helpPopover.contains(event.target) && event.target !== $syntaxHelp) closeHelp();
 });
-window.addEventListener("blur", () => hideMenu(false));
+window.addEventListener("blur", () => {
+  hideMenu(false);
+  closeSuggest();
+  closeHelp();
+});
 
-// MARK: Keys and events
+// MARK: Keys, Splitter & Events
 
 $query.addEventListener("input", queryChanged);
 $query.addEventListener("compositionstart", () => {
   state.composing = true;
+  justEndedComposition = false;
   clearTimeout(state.timer);
   ++state.generation;   // replies for the previous query must not interrupt conversion
 });
 $query.addEventListener("compositionend", () => {
   state.composing = false;
+  justEndedComposition = true;
+  clearTimeout(compEndTimer);
+  compEndTimer = setTimeout(() => { justEndedComposition = false; }, 0);
   queryChanged();
 });
 // A click or text selection back in the field: ← → and Space belong to the field again.
@@ -1424,14 +2639,66 @@ $query.addEventListener("keydown", (event) => {
     state.navigated = false;
   }
 });
+
+if ($field) {
+  $field.addEventListener("mousedown", (event) => {
+    if (!event.target.closest?.("button") && event.target !== $query) {
+      event.preventDefault();
+      $query.focus();
+    }
+  });
+}
+
 $("clear").onmousedown = (event) => event.preventDefault();
-$("clear").onclick = () => setQuery("");
-$("toggle-preview").onmousedown = (event) => event.preventDefault();
-$("toggle-preview").onclick = () => {
+$("clear").onclick = () => {
+  state.composing = false;
+  justEndedComposition = false;
+  state.similar = null;
+  setQuery("", { immediate: true });
+  $query.focus();
+};
+
+if ($syntaxHelp) {
+  $syntaxHelp.onmousedown = (event) => event.preventDefault();
+  $syntaxHelp.onclick = toggleHelp;
+}
+
+if ($filterDate) {
+  $filterDate.onchange = () => {
+    state.filters.date = $filterDate.value;
+    state.lastAll = null;
+    run({ immediate: true });
+  };
+}
+if ($filterFolder) {
+  $filterFolder.onchange = () => {
+    state.filters.folder = $filterFolder.value;
+    state.lastAll = null;
+    run({ immediate: true });
+  };
+}
+if ($filterSort) {
+  $filterSort.onchange = () => {
+    state.filters.sort = $filterSort.value || "relevance";
+    state.lastAll = null;
+    run({ immediate: true });
+  };
+}
+if ($clearFilters) {
+  $clearFilters.onmousedown = (event) => event.preventDefault();
+  $clearFilters.onclick = () => clearAllFilters();
+}
+
+function togglePreviewPane() {
   state.showsPreview = !state.showsPreview;
+  narrowAutoHidden = false;
   updatePreviewButton();
   renderSide();
-};
+  saveWindowPrefs();
+}
+
+$("toggle-preview").onmousedown = (event) => event.preventDefault();
+$("toggle-preview").onclick = togglePreviewPane;
 $("settings").onmousedown = (event) => event.preventDefault();
 $("settings").onclick = () => invoke("open_settings").catch(failed);
 $("settings").title = `Settings (${MOD},)`;
@@ -1441,23 +2708,123 @@ $("status-line").onclick = () => invoke("choose_folders").catch(failed);
 $("update").onclick = () => invoke("offer_update").catch(failed);
 $kinds.onmousedown = (event) => event.preventDefault();
 
+if ($splitter) {
+  $splitter.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = state.previewWidth;
+    document.body.classList.add("resizing");
+    const onMove = (moveEv) => {
+      if ((moveEv.buttons & 1) === 0) {
+        finish();
+        return;
+      }
+      applyPreviewWidth(startWidth + (startX - moveEv.clientX));
+    };
+    const finish = () => {
+      document.body.classList.remove("resizing");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", finish);
+      window.removeEventListener("blur", finish);
+      saveWindowPrefs();
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", finish);
+    window.addEventListener("blur", finish);
+  });
+  $splitter.addEventListener("dblclick", () => {
+    applyPreviewWidth(DEFAULT_PREVIEW_WIDTH);
+    saveWindowPrefs();
+  });
+  $splitter.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      applyPreviewWidth(state.previewWidth + 20);
+      saveWindowPrefs();
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      applyPreviewWidth(state.previewWidth - 20);
+      saveWindowPrefs();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      applyPreviewWidth(DEFAULT_PREVIEW_WIDTH);
+      saveWindowPrefs();
+    }
+  });
+}
+
 function updatePreviewButton() {
   const button = $("toggle-preview");
   button.setAttribute("aria-pressed", String(state.showsPreview));
-  button.title = state.showsPreview ? "Hide Preview" : "Show Preview";
-  button.setAttribute("aria-label", button.title);
+  const label = state.showsPreview ? "Hide Preview" : "Show Preview";
+  button.title = `${label} (${MOD}\\)`;
+  button.setAttribute("aria-label", label);
 }
 
 document.addEventListener("keydown", (event) => {
-  if (state.composing || event.isComposing) return;   // an input method is composing: its keys
+  if (state.composing || event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+  if (justEndedComposition && (event.key === "Enter" || event.key === "Escape")) return;
+
   if (!$menu.hidden) {
     handleMenuKey(event);
     return;
   }
+
+  // Trap Tab inside Big Preview modal so background controls cannot be reached.
+  if (!$big.hidden && event.key === "Tab") {
+    trapFocusInBig(event);
+    return;
+  }
+
+  // Operator autocomplete popover navigation.
+  if (suggestState && !$suggest.hidden) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      suggestState.active = (suggestState.active + 1) % suggestState.items.length;
+      renderSuggest();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      suggestState.active = (suggestState.active - 1 + suggestState.items.length) % suggestState.items.length;
+      renderSuggest();
+      return;
+    }
+    if (event.key === "Tab" || event.key === "Enter") {
+      event.preventDefault();
+      applySuggest(suggestState.active);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSuggest();
+      return;
+    }
+  }
+
   const modifier = isMac ? event.metaKey : event.ctrlKey;
   const plain = !event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey;
   const onMedia = isMediaTarget(event.target);
   const onControl = isControlTarget(event.target);
+
+  if (modifier && event.shiftKey && !event.altKey) {
+    const lower = event.key.toLowerCase();
+    const hit = state.hasResults && isSearchActive() ? selectedHit() : null;
+    if (lower === "s" && hit && hit.kind !== "app" && hit.kind !== "setting") {
+      event.preventDefault();
+      startSimilar(hit);
+      return;
+    }
+    if (lower === "c" && hit) {
+      event.preventDefault();
+      copyText(hit.path).then(
+        () => flashCopyFeedback(true, hit.kind === "setting" ? "Copied URI" : "Copied path"),
+        (err) => flashCopyFeedback(false, String(err)),
+      );
+      return;
+    }
+  }
 
   if (modifier && !event.altKey && !event.shiftKey) {
     const number = Number(event.key);
@@ -1480,8 +2847,20 @@ document.addEventListener("keydown", (event) => {
         event.preventDefault();
         invoke("close_window").catch(() => {});
         return;
+      case "\\":
+        event.preventDefault();
+        togglePreviewPane();
+        return;
+      case "d": {
+        const hit = state.hasResults && isSearchActive() ? selectedHit() : null;
+        if (hit && hit.kind !== "setting") {
+          event.preventDefault();
+          togglePin(hit);
+        }
+        return;
+      }
       case "c":
-        copyResult(event, state.hasResults && state.query.trim() ? selectedHit() : null, state.navigated, flashCopyFeedback);
+        copyResult(event, state.hasResults && isSearchActive() ? selectedHit() : null, state.navigated, flashCopyFeedback);
         return;
       case "f":
       case "l":
@@ -1497,7 +2876,7 @@ document.addEventListener("keydown", (event) => {
       // Let focused buttons and media controls handle Space natively.
       if (onMedia || onControl) return;
       // After the arrows or a click: the big preview. While typing: a space.
-      if (!plain || !(state.navigated || !$big.hidden) || !state.hasResults || !state.query.trim() || !selectedHit()) return;
+      if (!plain || !(state.navigated || !$big.hidden) || !state.hasResults || !isSearchActive() || !selectedHit()) return;
       event.preventDefault();
       toggleBig();
       return;
@@ -1505,23 +2884,31 @@ document.addEventListener("keydown", (event) => {
     case "ArrowUp":
       if (onMedia || !plain || !rows().length) return;
       event.preventDefault();
-      move(event.key === "ArrowDown" ? columns() : -columns());
+      moveGrid(event.key === "ArrowDown" ? "down" : "up");
       return;
     case "ArrowLeft":
     case "ArrowRight":
-      if (onMedia || !plain || !state.navigated || !rows().length) return;
+      if (onMedia || !plain || !(state.navigated || !$big.hidden) || !rows().length) return;
       event.preventDefault();
-      move(event.key === "ArrowRight" ? 1 : -1);
+      moveGrid(event.key === "ArrowRight" ? "right" : "left");
       return;
+    case "[":
+    case "]":
+      if (plain && !onMedia && !onControl && (!$big.hidden || state.navigated) && selectedHit()?.kind === "pdf") {
+        event.preventDefault();
+        stepPdfPage(event.key === "]" ? 1 : -1);
+        return;
+      }
+      break;
     case "Enter": {
       // Let focused buttons (Open, Show in Explorer, filter chips, Settings, Close, Retry) and media activate natively.
       if (onMedia || onControl) return;
-      const hit = state.hasResults && state.query.trim() ? selectedHit() : null;
+      const hit = state.hasResults && isSearchActive() ? selectedHit() : null;
       if (!hit) return;
       if (modifier && !event.altKey && !event.shiftKey) reveal(hit);
       else if (plain) open(hit);
       else return;
-      closeBig();
+      closeBig({ restoreFocus: false });
       event.preventDefault();
       return;
     }
@@ -1531,13 +2918,24 @@ document.addEventListener("keydown", (event) => {
         closeBig();
         return;
       }
+      if (!$helpPopover.hidden) {
+        event.preventDefault();
+        closeHelp();
+        return;
+      }
+      if (state.similar) {
+        event.preventDefault();
+        clearSimilar();
+        return;
+      }
       if (!$query.value) return;
       event.preventDefault();
-      setQuery("");
+      setQuery("", { immediate: true });
       return;
   }
-  // Typing anywhere goes to the field (except Space/controls/media).
-  if (event.key.length === 1 && event.key !== " " && !onMedia && !event.ctrlKey && !event.metaKey && !event.altKey
+  // Typing anywhere goes to the field (except while Big Preview modal is open, or on Space/controls/media).
+  if ($big.hidden && event.key.length === 1 && event.key !== " " && !onMedia && !onControl
+      && !event.ctrlKey && !event.metaKey && !event.altKey
       && document.activeElement !== $query && !window.getSelection()?.toString()) {
     $query.focus();
   }
@@ -1568,18 +2966,16 @@ async function refreshInfo() {
     };
     if (!state.info.hasCode && state.filter === "code") state.filter = null;
     if (info.search) {
-      state.composing = false;
-      state.filter = info.search.kind || null;
-      setQuery(info.search.query || "");
+      applySearchHandoff(info.search);
       return;
     }
     if (foldersChanged || hasCodeChanged) {
       state.lastAll = null;
       if (hadNoFolders || foldersChanged) loadIndexed();
-      if (state.query.trim() && (hadNoFolders || hasCodeChanged)) run({ immediate: true });
+      if (isSearchActive() && (hadNoFolders || hasCodeChanged)) run({ immediate: true });
       else render();
     } else if (hotkeyChanged) {
-      if (!state.query.trim() && state.info.folders.length) {
+      if (!isSearchActive() && state.info.folders.length) {
         $content.querySelector(".about")?.replaceWith(about());
       }
     }
@@ -1594,7 +2990,25 @@ async function refreshInfo() {
   }
 }
 
+function applySearchHandoff(handoff) {
+  state.composing = false;
+  justEndedComposition = false;
+  state.navigated = false;
+  if (handoff.similarPath) {
+    startSimilar({
+      path: handoff.similarPath,
+      segmentId: handoff.similarSegmentId ?? null,
+      code: Boolean(handoff.similarCode),
+    });
+    return;
+  }
+  state.similar = null;
+  state.filter = handoff.kind || null;
+  setQuery(handoff.query || "", { immediate: true });
+}
+
 tauri.event.listen("state", ({ payload }) => {
+  sawStateEvent = true;
   const before = state.app;
   state.app = payload;
   let infoNeedsRefresh = false;
@@ -1606,8 +3020,9 @@ tauri.event.listen("state", ({ payload }) => {
       const hadNoFolders = !state.info.folders.length && payload.folders.length > 0;
       state.info.folders = payload.folders;
       state.lastAll = null;
-      if (hadNoFolders && state.query.trim()) run({ immediate: true });
-      else if (!state.query.trim()) renderContent();
+      syncFolderFilterOptions();
+      if (hadNoFolders && isSearchActive()) run({ immediate: true });
+      else if (!isSearchActive()) renderContent();
     }
   } else if (!state.info.folders.length && (
     (payload.files || 0) > 0 || (payload.searchable || 0) > 0 || (payload.pending || 0) > 0
@@ -1624,7 +3039,7 @@ tauri.event.listen("state", ({ payload }) => {
     state.info.hasCode = payload.hasCode;
     if (!state.info.hasCode && state.filter === "code") state.filter = null;
     state.lastAll = null;
-    if (isCode() && state.query.trim()) run({ immediate: true }); else render();
+    if (isCode() && isSearchActive()) run({ immediate: true }); else render();
   }
   renderStatus();
   if (payload.searchable !== before.searchable || payload.files !== before.files) {
@@ -1641,30 +3056,36 @@ tauri.event.listen("copilot-key", ({ payload }) => {
   const on = Boolean(payload);
   if (state.info.copilotKey === on) return;
   state.info.copilotKey = on;
-  if (!state.query.trim() && state.info.folders.length) {
+  if (!isSearchActive() && state.info.folders.length) {
     $content.querySelector(".about")?.replaceWith(about());
   }
 });
 
+tauri.event.listen("history-changed", ({ payload }) => applyHistory(payload));
+
 tauri.event.listen("helper", ({ payload }) => {
   const { from, event } = payload;
-  if (from === "search" && (event.event === "ready" || event.event === "exit" || event.event === "ended")) {
-    clearRenders();
-    state.lastAll = null;
+  if (from === "search") {
+    if (event.event === "ready" || event.event === "exit" || event.event === "ended") {
+      clearRenders();
+      fileInfoCache.clear();
+      state.lastAll = null;
+    } else if (event.event === "encoder" && event.state === "ready") {
+      // Invalidate any words-only cached reply once the semantic encoder comes online.
+      state.lastAll = null;
+    }
   }
 });
 
-// The panel handed its search over (Ctrl+O, "Show all…"): this window was already open.
+// The panel handed its search (or Find Similar request) over: this window was already open.
 tauri.event.listen("window-search", ({ payload }) => {
-  state.composing = false;
-  state.navigated = false;
-  state.filter = payload.kind || null;
-  setQuery(payload.query || "");
+  if (!payload) return;
+  applySearchHandoff(payload);
   $query.focus();
 });
 
 window.addEventListener("digup-home-ready", () => {
-  if (!state.hasResults || !state.query.trim()) return;
+  if (!state.hasResults || !isSearchActive()) return;
   for (const item of $content.querySelectorAll("[data-path]")) {
     const hit = rows().find((entry) => entry.path === item.dataset.path);
     const bdi = item.querySelector(".folder bdi");
@@ -1679,39 +3100,67 @@ window.addEventListener("digup-home-ready", () => {
   if (hit && sideBdi) {
     const shown = folderOf(hit);
     sideBdi.textContent = shown;
+    sideBdi.parentElement.title = `${shown} — Show in ${FILE_MANAGER}`;
   }
 });
 
 window.addEventListener("focus", () => {
   ask({ op: "prewarm" }).catch(() => {});
-  refreshInfo();
+  if (started) refreshInfo();
 });
 
-// Its size, for the next time it opens (the shell keeps it when the window closes).
+window.addEventListener("beforeunload", () => {
+  stopPlaying();
+  stopBigMedia();
+  cancelDwellRecord();
+  if (pauseCountdownTimer) clearInterval(pauseCountdownTimer);
+});
+
+// Its size, for the next time it opens (the shell keeps it when the window closes), plus narrow preview auto-collapse.
 let sizeTimer = null;
 function reportSize() {
   invoke("window_resized", { width: window.innerWidth, height: window.innerHeight }).catch(() => {});
 }
+function checkNarrowPreview({ render = true } = {}) {
+  if (window.innerWidth < NARROW_COLLAPSE_WIDTH && state.showsPreview) {
+    narrowAutoHidden = true;
+    state.showsPreview = false;
+    if (render) {
+      updatePreviewButton();
+      renderSide();
+    }
+  } else if (window.innerWidth >= NARROW_COLLAPSE_WIDTH && narrowAutoHidden) {
+    narrowAutoHidden = false;
+    state.showsPreview = true;
+    if (render) {
+      updatePreviewButton();
+      renderSide();
+    }
+  }
+}
 window.addEventListener("resize", () => {
   clearTimeout(sizeTimer);
   sizeTimer = setTimeout(reportSize, 300);
+  checkNarrowPreview();
 });
 reportSize();
 
-/// What's indexed of each kind under the chosen folders (the home's counts), at most every two seconds while indexing.
+/// What's indexed of each kind under the chosen folders (the home's counts), guarded by monotonic sequence.
 let indexedTimer = null;
 function loadIndexed() {
   if (indexedTimer) return;
   indexedTimer = setTimeout(async () => {
     indexedTimer = null;
+    const seq = ++indexedSeq;
     try {
       const reply = await ask({ op: "summaries" });
+      if (seq !== indexedSeq) return;
       const kinds = {};
       for (const root of reply.roots || []) {
         for (const [kind, count] of Object.entries(root.kinds || {})) kinds[kind] = (kinds[kind] || 0) + count;
       }
       state.indexed = kinds;
-      if (!state.query.trim() && state.info.folders.length) {
+      if (!isSearchActive() && state.info.folders.length) {
         $content.querySelector(".about")?.replaceWith(about());
       }
     } catch {
@@ -1721,24 +3170,45 @@ function loadIndexed() {
 }
 
 async function start() {
+  infoRefreshInFlight = true;
   try {
     const info = await invoke("window_info");
-    state.info = { ...state.info, ...info };
-    state.app = info.state || {};
-    if (info.search) {
-      state.filter = info.search.kind || null;
-      $query.value = info.search.query || "";
-      state.query = $query.value;
-      $("clear").hidden = !state.query;
+    if (info) {
+      state.info = { ...state.info, ...info };
+      if (!sawStateEvent) state.app = info.state || {};
+      if (typeof info.showsPreview === "boolean") state.showsPreview = info.showsPreview;
+      if (info.previewWidth != null) applyPreviewWidth(info.previewWidth);
+      if (info.search) {
+        if (info.search.similarPath) {
+          state.similar = {
+            path: info.search.similarPath,
+            title: nameOf(info.search.similarPath),
+            kind: info.search.similarCode ? "code" : "doc",
+            segmentId: info.search.similarSegmentId ?? null,
+            code: Boolean(info.search.similarCode),
+          };
+          if (state.similar.code) state.filter = "code";
+        } else {
+          state.filter = info.search.kind || null;
+          $query.value = info.search.query || "";
+          state.query = $query.value;
+          $("clear").hidden = !state.query;
+        }
+      }
     }
   } catch (error) {
     state.error = String(error);
+  } finally {
+    started = true;
+    infoRefreshInFlight = false;
   }
+  checkNarrowPreview({ render: false });
   updatePreviewButton();
   render();
   loadIndexed();
+  invoke("get_history").then(applyHistory).catch(() => {});
   $query.focus();
-  if (state.query) run({ immediate: true });
+  if (isSearchActive()) run({ immediate: true });
   ask({ op: "prewarm" }).catch(() => {});
   if (state.info.debugQuery != null) debugSearch(state.info.debugQuery);
 }
@@ -1765,7 +3235,8 @@ function report() {
   if (state.info.debugCopy && selectedHit()) {
     invoke("copy_file", { path: selectedHit().path })
       .then(() => "copied", (error) => `not copied: ${error}`)
-      .then((copied) => invoke("debug_report", { report: { copied, path: selectedHit()?.path } }));
+      .then((copied) => invoke("debug_report", { report: { copied, path: selectedHit()?.path } }))
+      .catch(() => {});
   }
   // Dev snapshots (window.html?big): the selected result's big preview, as Space shows it.
   if (new URLSearchParams(location.search).has("big")) toggleBig();

@@ -8,12 +8,25 @@
 #   MODELS=<folder> scripts/check-linux-package.sh [/usr/bin/digup-shell | <DigUp.AppImage>]
 # Needs xvfb-run (xvfb, xauth), dbus-run-session (dbus), and jq (or python3).
 set -euo pipefail
-cd "$(dirname "$0")/.."
 app=$(realpath "${1:-/usr/bin/digup-shell}")
-models=${MODELS:?set MODELS to a folder for the model files (they are downloaded there when missing)}
-mkdir -p "$models"
+models_arg=${MODELS:?set MODELS to a folder for the model files (they are downloaded there when missing)}
+mkdir -p "$models_arg"
+models=$(realpath "$models_arg")
+cd "$(dirname "$0")/.."
+
+child_pid=
+kill_child() {
+  [[ -n "${child_pid:-}" ]] || return 0
+  if kill -0 "$child_pid" 2> /dev/null; then
+    kill "$child_pid" 2> /dev/null || true
+    sleep 1
+    kill -9 "$child_pid" 2> /dev/null || true
+    wait "$child_pid" 2> /dev/null || true
+  fi
+  child_pid=
+}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'kill_child; rm -rf "$work"' EXIT
 
 helper_ld_path=
 notices_file=
@@ -44,7 +57,7 @@ else
   helper=$(dirname "$app")/../lib/DigUp/helper/digup
   [[ -x $helper ]] || { echo "missing helper: $helper"; exit 1; }
   missing=$(for file in "$app" "$(dirname "$helper")"/*; do
-    # ffmpeg and ffprobe are static: ldd has nothing to say about them. The Vulkan backend is loaded only where
+    # ffmpeg and ffprobe link only baseline system libs on Linux. The Vulkan backend is loaded only where
     # Vulkan is (the package recommends it).
     [[ -f $file && ! -L $file ]] && ldd "$file" 2>&1 | grep "not found" | grep -v "libvulkan.so.1" | sed "s|^|$file: |"
   done || true)
@@ -64,6 +77,10 @@ npu_worker_dir="$(dirname "$helper")/npu-worker"
 [[ -f "$npu_worker_dir/digup_npu_worker.py" ]] || {
   echo "missing Intel NPU worker script: $npu_worker_dir/digup_npu_worker.py"; exit 1;
 }
+if [[ "${DIGUP_EXPECT_BUNDLE_NPU:-0}" == "1" && ! -d "$npu_worker_dir/python" ]]; then
+  echo "DIGUP_EXPECT_BUNDLE_NPU=1, but bundled NPU Python runtime is missing at $npu_worker_dir/python" >&2
+  exit 1
+fi
 if [[ -d "$npu_worker_dir/python" ]]; then
   if find "$npu_worker_dir" -name 'pyvenv.cfg' | grep -q .; then
     echo "bundled NPU worker contains non-relocatable pyvenv.cfg"
@@ -133,9 +150,11 @@ launch() {
   local name=$1 seconds=$2 started status=0
   shift 2
   started=$(date +%s)
-  timeout "$seconds" xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- "$app" --index "$work/index" \
-    --models "$models" --settings "$work/settings.json" "$@" --debug-quit > "$work/$name.out" 2> "$work/$name.err" ||
-    status=$?
+  timeout --kill-after=15 "$seconds" xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- "$app" --index "$work/index" \
+    --models "$models" --settings "$work/settings.json" "$@" --debug-quit > "$work/$name.out" 2> "$work/$name.err" &
+  child_pid=$!
+  wait "$child_pid" || status=$?
+  child_pid=
   echo "exit $status after $(( $(date +%s) - started )) s"
   report=$(grep '^{' "$work/$name.out" | tail -1 || true)
   if [[ $status != 0 || -z $report ]]; then

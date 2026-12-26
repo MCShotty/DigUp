@@ -7,8 +7,8 @@
 # Usage:
 #   scripts/setup-intel-npu.sh [--stage DIR] [--no-probe]
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
+CALLER_PWD="$PWD"
+SCRIPT_PATH="$0"
 STAGE=""
 PROBE=1
 while [[ $# -gt 0 ]]; do
@@ -16,20 +16,32 @@ while [[ $# -gt 0 ]]; do
     --stage) STAGE="${2:?--stage needs a directory}"; shift 2 ;;
     --no-probe) PROBE=0; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,8p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-WORKER_DIR="$PWD/worker/intel-npu"
-VENV="$WORKER_DIR/.venv"
 OS=$(uname -s)
 IS_WINDOWS=0
 if [[ $OS == MINGW* || $OS == MSYS* ]]; then
   IS_WINDOWS=1
 fi
+
+if [[ -n $STAGE ]]; then
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    STAGE=$(cygpath -u "$STAGE")
+  fi
+  if [[ "$STAGE" != /* ]]; then
+    STAGE="${CALLER_PWD%/}/$STAGE"
+  fi
+fi
+
+cd "$(dirname "$SCRIPT_PATH")/.."
+
+WORKER_DIR="$PWD/worker/intel-npu"
+VENV="$WORKER_DIR/.venv"
 
 native_path() {
   if [[ $IS_WINDOWS -eq 1 ]]; then
@@ -90,6 +102,46 @@ if [[ -n $STAGE ]]; then
 
   uv pip install --python "$(native_path "$STAGE_PYTHON")" --break-system-packages --link-mode copy -r "$PYPROJECT_NATIVE"
 
+  # Prune build headers, static archives, stdlib test/GUI modules, and bytecode caches to shrink the bundled runtime.
+  rm -rf "$STAGE/python/include"
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    for sub in test idlelib tkinter ensurepip; do
+      rm -rf "$STAGE/python/Lib/$sub"
+    done
+  else
+    for py_lib in "$STAGE/python"/lib/python3.*; do
+      [[ -d "$py_lib" ]] || continue
+      for sub in test idlelib tkinter ensurepip; do
+        rm -rf "$py_lib/$sub"
+      done
+    done
+  fi
+  find "$STAGE/python" -type d -name '__pycache__' -prune -exec rm -rf {} +
+  find "$STAGE/python" -type f \( -name '*.pyc' -o -name '*.a' \) -delete
+  if [[ $IS_WINDOWS -eq 0 && -d "$STAGE/python/bin" ]]; then
+    "$STAGE_PYTHON" -I -B - "$STAGE/python/bin" <<'PY'
+import os, sys
+bin_dir = sys.argv[1]
+for name in os.listdir(bin_dir):
+    path = os.path.join(bin_dir, name)
+    if os.path.islink(path) or not os.path.isfile(path):
+        continue
+    with open(path, "rb") as f:
+        head = f.read(512)
+    if not head.startswith(b"#!"):
+        continue
+    nl = head.find(b"\n")
+    if nl < 0:
+        continue
+    shebang = head[:nl]
+    if b"python" in shebang.lower() and shebang != b"#!/usr/bin/env python3":
+        with open(path, "rb") as f:
+            data = f.read()
+        with open(path, "wb") as f:
+            f.write(b"#!/usr/bin/env python3" + data[nl:])
+PY
+  fi
+
   # Verify the staged bundle is genuinely relocatable (no pyvenv.cfg, no absolute symlinks, isolated -I imports work).
   if find "$STAGE" -name 'pyvenv.cfg' | grep -q .; then
     echo "error: staged NPU worker unexpectedly contains pyvenv.cfg" >&2
@@ -103,11 +155,11 @@ if [[ -n $STAGE ]]; then
       exit 1
     fi
   fi
-  "$STAGE_PYTHON" -I -c "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+  "$STAGE_PYTHON" -I -B -c "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
 
   if [[ $PROBE -eq 1 ]]; then
     echo "Probing Intel NPU availability:"
-    "$STAGE_PYTHON" -I "$STAGE/digup_npu_worker.py" --probe || true
+    "$STAGE_PYTHON" -I -B "$STAGE/digup_npu_worker.py" --probe || true
   fi
   echo "Done staging Intel NPU worker in $STAGE."
   exit 0
