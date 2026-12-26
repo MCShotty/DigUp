@@ -35,39 +35,73 @@ enum PDFium {
         }
     }
 
+    /// Cap extracted text per PDF page to prevent OOM on maliciously crafted pages.
+    static let maxPageCharacters: Int32 = 500_000
+    /// Cap PDF metadata strings at 64 KB.
+    static let maxMetaBytes: CUnsignedLong = 65_536
+
     /// The page's text in reading order, lines ending in "\n".
     static func text(of page: FPDF_PAGE) -> String {
         guard let textPage = FPDFText_LoadPage(page) else { return "" }
         defer { FPDFText_ClosePage(textPage) }
-        let count = FPDFText_CountChars(textPage)
-        guard count > 0 else { return "" }
+        let rawCount = FPDFText_CountChars(textPage)
+        guard rawCount > 0 else { return "" }
+        let count = min(rawCount, maxPageCharacters)
         var buffer = [UInt16](repeating: 0, count: Int(count) + 1)
         let written = FPDFText_GetText(textPage, 0, count, &buffer)
         guard written > 1 else { return "" }
-        return String(decoding: buffer[0..<Int(written - 1)], as: UTF16.self)
+        let length = min(Int(written) - 1, buffer.count)
+        return String(decoding: buffer[0..<length], as: UTF16.self)
             .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    /// Runs `body` with `PDFium.lock` temporarily released (for pure Swift/stb work that touches no PDFium state).
+    static func unlocked<T>(_ body: () throws -> T) rethrows -> T {
+        lock.unlock()
+        defer { lock.lock() }
+        return try body()
+    }
+
+    /// Fits a page's PDF point size into a `pixels` square, rejecting non-finite, non-positive, or oversized boxes.
+    static func renderDimensions(width: Double, height: Double, pixels: Int) -> (width: Int, height: Int)? {
+        guard pixels > 0, width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        let scale = Double(pixels) / max(width, height)
+        let scaledWidth = width * scale, scaledHeight = height * scale
+        guard scaledWidth.isFinite, scaledHeight.isFinite else { return nil }
+        let w = max(1, Int(scaledWidth.rounded())), h = max(1, Int(scaledHeight.rounded()))
+        guard w <= Int(Int32.max), h <= Int(Int32.max), Int64(w) * Int64(h) <= ImageExtractor.maxPixels else {
+            return nil
+        }
+        return (w, h)
     }
 
     /// The page as a picture, fitted into a square of `pixels` (as PDFKit's thumbnail is on macOS), annotations drawn.
     static func render(_ page: FPDF_PAGE, pixels: Int) -> RGBImage? {
         let width = Double(FPDF_GetPageWidthF(page)), height = Double(FPDF_GetPageHeightF(page))
-        guard width > 0, height > 0 else { return nil }
-        let scale = Double(pixels) / max(width, height)
-        let w = max(1, Int((width * scale).rounded())), h = max(1, Int((height * scale).rounded()))
+        guard let (w, h) = renderDimensions(width: width, height: height, pixels: pixels) else { return nil }
         guard let bitmap = FPDFBitmap_Create(Int32(w), Int32(h), 0) else { return nil }
         defer { FPDFBitmap_Destroy(bitmap) }
         _ = FPDFBitmap_FillRect(bitmap, 0, 0, Int32(w), Int32(h), 0xFFFF_FFFF)
         FPDF_RenderPageBitmap(bitmap, page, 0, 0, Int32(w), Int32(h), 0, FPDF_ANNOT)
         guard let buffer = FPDFBitmap_GetBuffer(bitmap) else { return nil }
         let stride = Int(FPDFBitmap_GetStride(bitmap))
+        guard stride >= w * 4 else { return nil }
         let bytes = buffer.assumingMemoryBound(to: UInt8.self)   // BGRx
         var rgb = [UInt8](repeating: 0, count: w * h * 3)
-        for y in 0..<h {
-            for x in 0..<w {
-                let s = y * stride + x * 4, d = (y * w + x) * 3
-                rgb[d] = bytes[s + 2]
-                rgb[d + 1] = bytes[s + 1]
-                rgb[d + 2] = bytes[s]
+        rgb.withUnsafeMutableBufferPointer { dst in
+            guard let out = dst.baseAddress else { return }
+            for y in 0..<h {
+                let srcRow = bytes + y * stride
+                let dstRow = out + y * w * 3
+                var s = 0
+                var d = 0
+                for _ in 0..<w {
+                    dstRow[d] = srcRow[s + 2]
+                    dstRow[d + 1] = srcRow[s + 1]
+                    dstRow[d + 2] = srcRow[s]
+                    s += 4
+                    d += 3
+                }
             }
         }
         return RGBImage(width: w, height: h, pixels: rgb)
@@ -76,10 +110,13 @@ enum PDFium {
     /// A metadata string ("Title", "Author"…), or nil when there's none.
     static func meta(_ document: FPDF_DOCUMENT, _ tag: String) -> String? {
         let size = FPDF_GetMetaText(document, tag, nil, 0)
-        guard size > 2 else { return nil }
-        var buffer = [UInt16](repeating: 0, count: Int(size) / 2)
-        _ = FPDF_GetMetaText(document, tag, &buffer, size)
-        let text = String(decoding: buffer.prefix { $0 != 0 }, as: UTF16.self)
+        guard size > 2, size <= maxMetaBytes else { return nil }
+        var buffer = [UInt16](repeating: 0, count: (Int(size) + 1) / 2)
+        let written = FPDF_GetMetaText(document, tag, &buffer, CUnsignedLong(buffer.count * 2))
+        guard written > 2 else { return nil }
+        let units = min(buffer.count, Int(written) / 2)
+        let text = String(decoding: buffer[0..<units].prefix { $0 != 0 }, as: UTF16.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
 }
@@ -91,24 +128,36 @@ extension PDFExtractor {
         throws -> (pages: [Page], total: Int, title: String?) {
         try PDFium.withDocument(url) { document in
             let total = Int(FPDF_GetPageCount(document))
+            guard total > 0 else { return ([], 0, PDFium.meta(document, "Title")) }
             var pages: [Page] = []
             for index in range(total).clamped(to: 0..<total) {
-                guard let page = FPDF_LoadPage(document, Int32(index)) else { continue }
-                defer { FPDF_ClosePage(page) }
-                var text = PDFium.text(of: page).trimmingCharacters(in: .whitespacesAndNewlines)
+                var text = ""
                 var garbled: String?
-                switch PageTextProblem.check(text) {
-                case .lostLetters, nil:
-                    if text.count >= minText {
-                        pages.append(Page(number: index + 1, text: text, imagePath: nil))
-                        continue
+                var rendered: RGBImage?
+                var skip = false
+                do {
+                    guard let page = FPDF_LoadPage(document, Int32(index)) else { continue }
+                    defer { FPDF_ClosePage(page) }
+                    text = PDFium.text(of: page).trimmingCharacters(in: .whitespacesAndNewlines)
+                    switch PageTextProblem.check(text) {
+                    case .lostLetters, nil:
+                        if text.count >= minText {
+                            pages.append(Page(number: index + 1, text: text, imagePath: nil))
+                            skip = true
+                        }
+                    case .glyphOrder:
+                        (text, garbled) = ("", text)
                     }
-                case .glyphOrder:
-                    (text, garbled) = ("", text)
+                    if !skip {
+                        rendered = PDFium.render(page, pixels: renderPixels)
+                    }
                 }
-                guard let image = PDFium.render(page, pixels: renderPixels) else { continue }
+                if skip { continue }
+                guard let image = rendered else { continue }
                 let out = folder.appendingPathComponent(UUID().uuidString + ".png")
-                try image.write(to: out, png: true)
+                try PDFium.unlocked {
+                    try image.write(to: out, png: true)
+                }
                 pages.append(Page(number: index + 1, text: text, imagePath: out.path, garbled: garbled))
             }
             return (pages, total, PDFium.meta(document, "Title"))
@@ -119,22 +168,27 @@ extension PDFExtractor {
 extension PDFExtractor {
     /// Page `number` (from 1) as a JPEG for a preview, fitted into a square of `pixels`.
     static func renderPage(_ number: Int, of url: URL, pixels: Int, to out: URL) throws {
-        try PDFium.withDocument(url) { document in
-            guard let page = FPDF_LoadPage(document, Int32(number - 1)) else {
+        guard number >= 1, number - 1 <= Int(Int32.max) else {
+            throw ExtractError.unreadable("no page \(number)")
+        }
+        let image = try PDFium.withDocument(url) { document -> RGBImage in
+            let total = Int(FPDF_GetPageCount(document))
+            guard number <= total, let page = FPDF_LoadPage(document, Int32(number - 1)) else {
                 throw ExtractError.unreadable("no page \(number)")
             }
             defer { FPDF_ClosePage(page) }
             guard let image = PDFium.render(page, pixels: pixels) else {
                 throw ExtractError.unreadable("can't render page \(number)")
             }
-            try image.write(to: out, png: false)
+            return image
         }
+        try image.write(to: out, png: false)
     }
 }
 
 extension Estimator {
     static func pages(of path: String) -> Int {
-        (try? PDFium.withDocument(URL(fileURLWithPath: path)) { Int(FPDF_GetPageCount($0)) }) ?? 1
+        (try? PDFium.withDocument(URL(fileURLWithPath: path)) { max(0, Int(FPDF_GetPageCount($0))) }) ?? 1
     }
 }
 #endif

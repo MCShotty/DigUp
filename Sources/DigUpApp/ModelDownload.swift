@@ -43,7 +43,8 @@ final class ModelDownload {
     @ObservationIgnored private var samples: [(time: Date, bytes: Int64)] = []
     @ObservationIgnored private var fileStarted = Date()
     @ObservationIgnored private var lastLogged = Date.distantPast
-    @ObservationIgnored private var attempt = 0
+    @ObservationIgnored private let attempts = AttemptCounter()
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "DigUp.modelDownload", qos: .utility)
     /// Files whose `.partial` was chosen by hand (`use`): one that fails its check says so rather than downloading.
     @ObservationIgnored private var chosen = Set<String>()
 
@@ -118,14 +119,16 @@ final class ModelDownload {
             log("model: needs \(bytes(needed)) free, \(bytes(free)) is free")
             return
         }
-        if let cached = ModelFiles.cachedCopy(of: file) {
+        if !chosen.contains(file.name), let cached = ModelFiles.cachedCopy(of: file) {
             phase = .verifying
+            let current = attempts.next()
             let partial = folder.appendingPathComponent(file.name + ".partial")
-            DispatchQueue.global(qos: .utility).async {
+            ioQueue.async { [weak self, attempts] in
+                guard attempts.isCurrent(current) else { return }
                 try? FileManager.default.removeItem(at: partial)
                 let copied = (try? FileManager.default.copyItem(at: cached, to: partial)) != nil
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, attempts.isCurrent(current) else { return }
                     log("model: \(file.name) " + (copied ? "copied from the Hugging Face cache"
                                                           : "is in the Hugging Face cache but couldn't be copied"))
                     if copied {
@@ -148,22 +151,21 @@ final class ModelDownload {
         phase = .downloading
         fileStarted = Date()
         samples = []
-        attempt += 1
-        let current = attempt   // callbacks from an earlier attempt are ignored
-        let fetcher = FileFetcher(file: file, folder: folder, progress: { [weak self] written in
+        let current = attempts.next()   // callbacks from an earlier attempt are ignored
+        let fetcher = FileFetcher(file: file, folder: folder, progress: { [weak self, attempts] written in
             DispatchQueue.main.async { [weak self] in
-                guard let self, attempt == current else { return }
+                guard let self, attempts.isCurrent(current) else { return }
                 progress(done + written)
             }
-        }, waiting: { [weak self] in
+        }, waiting: { [weak self, attempts] in
             DispatchQueue.main.async { [weak self] in
-                guard let self, attempt == current else { return }
+                guard let self, attempts.isCurrent(current) else { return }
                 phase = .retrying("Waiting for a network connection")
                 log("model: waiting for a network connection")
             }
-        }, done: { [weak self] outcome in
+        }, done: { [weak self, attempts] outcome in
             DispatchQueue.main.async { [weak self] in
-                guard let self, attempt == current else { return }
+                guard let self, attempts.isCurrent(current) else { return }
                 finished(file, outcome)
             }
         })
@@ -194,19 +196,37 @@ final class ModelDownload {
             let seconds = Date().timeIntervalSince(fileStarted)
             phase = .verifying
             let started = Date()
-            DispatchQueue.global(qos: .utility).async { [folder] in
+            let current = attempts.next()
+            ioQueue.async { [weak self, folder, attempts] in
+                guard attempts.isCurrent(current) else { return }
                 let size = FileFetcher.size(of: partial)
                 let hash = size == file.bytes ? try? ModelFiles.sha256(of: partial) : nil
+                guard attempts.isCurrent(current) else { return }
                 let good = hash == file.sha256
+                var moveError: String?
                 if good {
                     let destination = folder.appendingPathComponent(file.name)
-                    try? FileManager.default.removeItem(at: destination)
-                    try? FileManager.default.moveItem(at: partial, to: destination)
+                    do {
+                        if FileManager.default.fileExists(atPath: destination.path) {
+                            try FileManager.default.removeItem(at: destination)
+                        }
+                        try FileManager.default.moveItem(at: partial, to: destination)
+                    } catch {
+                        moveError = error.localizedDescription
+                    }
                 } else {
                     try? FileManager.default.removeItem(at: partial)
                 }
+                let moveFailure = moveError
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, attempts.isCurrent(current) else { return }
+                    if let moveFailure {
+                        log("model: couldn't install \(file.name): \(moveFailure)")
+                        chosen.remove(file.name)
+                        received = bytesOnDisk()
+                        phase = .failed("Couldn't save \(file.name) in \(tildePath(folder.path))")
+                        return
+                    }
                     log("model: \(file.name) \(good ? "checked" : "FAILED its check (\(size) of \(file.bytes) bytes)") in "
                         + "\(ms(since: started)), downloaded in \(String(format: "%.1f s", seconds))")
                     if good {
@@ -256,7 +276,9 @@ final class ModelDownload {
     /// name only at the right size (a smaller one would be taken for a download to resume). What's still missing
     /// afterwards downloads as usual.
     func use(_ urls: [URL]) {
+        let missing = ModelFiles.missing(in: folder)
         var picked: [(file: ModelFiles.File, url: URL)] = []
+        var alreadyPresent = false
         var problem = "Those aren't the model's files"
         for url in urls {
             let size = FileFetcher.size(of: url)
@@ -266,10 +288,24 @@ final class ModelDownload {
                 }
                 continue
             }
-            let wanted = ModelFiles.missing(in: folder).contains(file) && !picked.contains { $0.file == file }
-            if wanted { picked.append((file, url)) }
+            if !missing.contains(file) {
+                alreadyPresent = true
+                continue
+            }
+            if !picked.contains(where: { $0.file == file }) {
+                picked.append((file, url))
+            }
         }
         guard !picked.isEmpty else {
+            if alreadyPresent {
+                if missing.isEmpty {
+                    phase = .ready
+                    received = total
+                    onReady()
+                    return
+                }
+                problem = "That file is already installed; choose \(missing.map(\.name).joined(separator: " and "))"
+            }
             log("model: none of the chosen files is a model file (\(urls.map(\.lastPathComponent))): \(problem)")
             if phase != .ready, !isActive { phase = .failed(problem) }
             return
@@ -277,21 +313,46 @@ final class ModelDownload {
         // What was downloading stops: these take its place (a stopped fetcher's callbacks are ignored).
         fetcher?.cancel()
         fetcher = nil
-        attempt += 1
+        let current = attempts.next()
         retryWork?.cancel()
         phase = .verifying
-        DispatchQueue.global(qos: .utility).async { [folder, picked] in
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let filesToCopy = picked
+        ioQueue.async { [weak self, folder, attempts] in
+            guard attempts.isCurrent(current) else { return }
             var copied: [String] = []
-            for (file, url) in picked {
-                let partial = folder.appendingPathComponent(file.name + ".partial")
-                try? FileManager.default.removeItem(at: partial)
-                if (try? FileManager.default.copyItem(at: url, to: partial)) != nil { copied.append(file.name) }
+            var copyError: String?
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            } catch {
+                copyError = error.localizedDescription
             }
+            if copyError == nil {
+                for (file, url) in filesToCopy {
+                    guard attempts.isCurrent(current) else { return }
+                    let partial = folder.appendingPathComponent(file.name + ".partial")
+                    do {
+                        if FileManager.default.fileExists(atPath: partial.path) {
+                            try FileManager.default.removeItem(at: partial)
+                        }
+                        try FileManager.default.copyItem(at: url, to: partial)
+                        copied.append(file.name)
+                    } catch {
+                        copyError = error.localizedDescription
+                    }
+                }
+            }
+            let copiedFiles = copied
+            let copyFailure = copyError
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                log("model: chosen by hand: \(copied.joined(separator: ", "))")
-                chosen.formUnion(copied)
+                guard let self, attempts.isCurrent(current) else { return }
+                if copiedFiles.isEmpty {
+                    let detail = copyFailure ?? "couldn't copy the chosen files"
+                    log("model: couldn't copy chosen files: \(detail)")
+                    phase = .failed("Couldn't copy the chosen files (\(detail))")
+                    return
+                }
+                log("model: chosen by hand: \(copiedFiles.joined(separator: ", "))")
+                chosen.formUnion(copiedFiles)
                 phase = .needed
                 start()   // checks them, and downloads what's still missing
             }
@@ -354,5 +415,22 @@ final class ModelDownload {
 /// "865 MB", "1.2 GB".
 nonisolated func bytes(_ count: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+}
+
+/// Thread-safe generation counter so superseded background copies/verifications never touch files or mutate state.
+private nonisolated final class AttemptCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.withLock {
+            value += 1
+            return value
+        }
+    }
+
+    func isCurrent(_ attempt: Int) -> Bool {
+        lock.withLock { value == attempt }
+    }
 }
 

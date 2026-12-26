@@ -40,7 +40,9 @@ enum Snapshot {
     /// SDK's Swift interface, hence the lookup.
     static func capture(_ window: NSWindow, to url: URL) throws {
         typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
-        guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { throw Failure.noBitmap }
+        // Darwin's RTLD_DEFAULT ((void *)-2) isn't imported as a Swift macro; using it avoids leaking a dlopen handle.
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let symbol = dlsym(rtldDefault, "CGWindowListCreateImage") else { throw Failure.noBitmap }
         let createImage = unsafeBitCast(symbol, to: CreateImage.self)
         // kCGWindowListOptionIncludingWindow, kCGWindowImageBoundsIgnoreFraming
         guard let image = createImage(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue(),

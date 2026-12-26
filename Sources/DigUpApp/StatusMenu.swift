@@ -75,6 +75,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             _ = model.status
             _ = model.progress
             _ = model.updateAvailable
+            _ = model.statusLine
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.refreshButton()

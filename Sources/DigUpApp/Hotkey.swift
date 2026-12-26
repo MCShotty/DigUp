@@ -127,6 +127,9 @@ extension KeyCombo {
         let name = display.trimmingCharacters(in: CharacterSet(charactersIn: "⌃⌥⇧⌘"))
         switch name {
         case "Space": return (" ", flags)
+        case "↩": return ("\r", flags)
+        case "⇥": return ("\t", flags)
+        case "⎋": return ("\u{1b}", flags)
         case _ where name.count == 1: return (name.lowercased(), flags)
         default: return nil
         }
@@ -146,10 +149,14 @@ final class HotkeyCenter {
     @discardableResult
     func register(_ combo: KeyCombo) -> Bool {
         if combo == self.combo, hotkey != nil { return true }
-        let previous = hotkey
-        hotkey = nil   // the old registration goes first, in case the new one is the same keys
+        let hadHotkey = hotkey != nil
+        let previousCombo = self.combo
+        hotkey = nil   // deinit unregisters the old Carbon hotkey before registering the new one
         guard let new = make(combo) else {
-            hotkey = previous
+            if hadHotkey, let previousCombo {
+                hotkey = make(previousCombo)
+                if hotkey == nil { self.combo = nil }
+            }
             return false
         }
         hotkey = new
@@ -164,10 +171,18 @@ final class HotkeyCenter {
         hotkey = nil
     }
 
-    func resume() {
-        guard isSuspended, let combo else { return }
+    /// Re-registers the suspended hotkey. Returns false if another app claimed it while suspended.
+    @discardableResult
+    func resume() -> Bool {
+        guard isSuspended else { return hotkey != nil }
         isSuspended = false
+        guard let combo else { return false }
         hotkey = make(combo)
+        if hotkey == nil {
+            self.combo = nil
+            return false
+        }
+        return true
     }
 
     private func make(_ combo: KeyCombo) -> GlobalHotkey? {
@@ -177,7 +192,11 @@ final class HotkeyCenter {
 
 /// A system-wide hotkey through Carbon's `RegisterEventHotKey`, which needs no Accessibility permission.
 final class GlobalHotkey {
+    private static let signature = OSType(0x4447_5550)   // "DGUP"
+    private static var nextID: UInt32 = 1
+
     let combo: KeyCombo
+    private let hotKeyID: UInt32
     private let action: () -> Void
     nonisolated(unsafe) private var hotKey: EventHotKeyRef?   // touched only on the main thread and in deinit
     nonisolated(unsafe) private var handler: EventHandlerRef?
@@ -185,13 +204,16 @@ final class GlobalHotkey {
     /// Nil when the combination can't be registered (another app may own it).
     init?(_ combo: KeyCombo, action: @escaping () -> Void) {
         self.combo = combo
+        let assignedID = Self.nextID
+        Self.nextID &+= 1
+        self.hotKeyID = assignedID
         self.action = action
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let me = Unmanaged.passUnretained(self).toOpaque()
         guard InstallEventHandler(GetApplicationEventTarget(), hotkeyPressed, 1, &spec, me, &handler) == noErr else {
             return nil
         }
-        let id = EventHotKeyID(signature: OSType(0x4447_5550), id: 1)   // "DGUP"
+        let id = EventHotKeyID(signature: Self.signature, id: assignedID)
         let status = RegisterEventHotKey(combo.keyCode, combo.carbonModifiers, id, GetApplicationEventTarget(), 0,
                                          &hotKey)
         guard status == noErr else {
@@ -206,17 +228,35 @@ final class GlobalHotkey {
         if let handler { RemoveEventHandler(handler) }
     }
 
+    fileprivate func matches(signature: OSType, id: UInt32) -> Bool {
+        signature == Self.signature && id == hotKeyID
+    }
+
     fileprivate func fire() { action() }
 }
 
 /// Carbon delivers hotkey events on the main thread.
 private nonisolated func hotkeyPressed(_ next: EventHandlerCallRef?, _ event: EventRef?,
                                        _ userData: UnsafeMutableRawPointer?) -> OSStatus {
-    guard let userData else { return OSStatus(eventNotHandledErr) }
+    guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+    var pressed = EventHotKeyID()
+    let status = GetEventParameter(
+        event,
+        EventParamName(kEventParamDirectObject),
+        EventParamType(typeEventHotKeyID),
+        nil,
+        MemoryLayout<EventHotKeyID>.size,
+        nil,
+        &pressed
+    )
+    guard status == noErr else { return OSStatus(eventNotHandledErr) }
+    let (signature, id) = (pressed.signature, pressed.id)
     let address = UInt(bitPattern: userData)
-    MainActor.assumeIsolated {
+    let handled = MainActor.assumeIsolated {
         let hotkey = Unmanaged<GlobalHotkey>.fromOpaque(UnsafeRawPointer(bitPattern: address)!).takeUnretainedValue()
+        guard hotkey.matches(signature: signature, id: id) else { return false }
         hotkey.fire()
+        return true
     }
-    return noErr
+    return handled ? noErr : OSStatus(eventNotHandledErr)
 }

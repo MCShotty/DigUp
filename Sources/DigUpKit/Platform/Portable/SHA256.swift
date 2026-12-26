@@ -5,10 +5,47 @@
 import Foundation
 
 struct SHA256 {
-    private var state: [UInt32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
-    private var pending: [UInt8] = []   // less than a block
-    private var length: UInt64 = 0      // bytes seen
+    private struct State {
+        var h0: UInt32 = 0x6a09e667
+        var h1: UInt32 = 0xbb67ae85
+        var h2: UInt32 = 0x3c6ef372
+        var h3: UInt32 = 0xa54ff53a
+        var h4: UInt32 = 0x510e527f
+        var h5: UInt32 = 0x9b05688c
+        var h6: UInt32 = 0x1f83d9ab
+        var h7: UInt32 = 0x5be0cd19
+
+        mutating func compress(_ block: UnsafeRawPointer, w: UnsafeMutablePointer<UInt32>, k: UnsafePointer<UInt32>) {
+            for i in 0..<16 {
+                w[i] = UInt32(bigEndian: block.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
+            }
+            for i in 16..<64 {
+                let w15 = w[i - 15]
+                let s0 = ((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)
+                let w2 = w[i - 2]
+                let s1 = ((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)
+                w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+            }
+            var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7
+            for i in 0..<64 {
+                let sum1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))
+                let choice = (e & f) ^ (~e & g)
+                let t1 = h &+ sum1 &+ choice &+ k[i] &+ w[i]
+                let sum0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))
+                let majority = (a & b) ^ (a & c) ^ (b & c)
+                let t2 = sum0 &+ majority
+                h = g; g = f; f = e; e = d &+ t1
+                d = c; c = b; b = a; a = t1 &+ t2
+            }
+            h0 &+= a; h1 &+= b; h2 &+= c; h3 &+= d
+            h4 &+= e; h5 &+= f; h6 &+= g; h7 &+= h
+        }
+    }
+
+    private var state = State()
+    private var pending = [UInt8](repeating: 0, count: 64)   // less than a block
+    private var pendingCount = 0
+    private var length: UInt64 = 0                           // bytes seen
 
     init() {}
 
@@ -19,32 +56,89 @@ struct SHA256 {
     }
 
     mutating func update(data: Data) {
-        length += UInt64(data.count)
-        pending.append(contentsOf: data)
-        var offset = 0
-        while pending.count - offset >= 64 {
-            compress(pending, at: offset)
-            offset += 64
+        let total = data.count
+        guard total > 0 else { return }
+        length &+= UInt64(total)
+        var localState = state
+        var localPendingCount = pendingCount
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 64) { w in
+                Self.rounds.withUnsafeBufferPointer { k in
+                    let wPtr = w.baseAddress!
+                    let kPtr = k.baseAddress!
+                    if localPendingCount > 0 {
+                        let need = 64 - localPendingCount
+                        if total < need {
+                            pending.withUnsafeMutableBytes { dst in
+                                dst.baseAddress!.advanced(by: localPendingCount).copyMemory(from: base, byteCount: total)
+                            }
+                            localPendingCount += total
+                            return
+                        }
+                        pending.withUnsafeMutableBytes { dst in
+                            dst.baseAddress!.advanced(by: localPendingCount).copyMemory(from: base, byteCount: need)
+                        }
+                        pending.withUnsafeBytes { src in
+                            localState.compress(src.baseAddress!, w: wPtr, k: kPtr)
+                        }
+                        localPendingCount = 0
+                        offset = need
+                    }
+                    while total - offset >= 64 {
+                        localState.compress(base.advanced(by: offset), w: wPtr, k: kPtr)
+                        offset += 64
+                    }
+                    let remaining = total - offset
+                    if remaining > 0 {
+                        pending.withUnsafeMutableBytes { dst in
+                            dst.baseAddress!.copyMemory(from: base.advanced(by: offset), byteCount: remaining)
+                        }
+                        localPendingCount = remaining
+                    }
+                }
+            }
         }
-        pending.removeFirst(offset)
+        state = localState
+        pendingCount = localPendingCount
     }
 
     /// The digest, 32 bytes.
     func finalize() -> [UInt8] {
-        var copy = self
-        var tail = pending
-        tail.append(0x80)
-        while tail.count % 64 != 56 { tail.append(0) }
-        let bits = length * 8
-        for shift in stride(from: 56, through: 0, by: -8) { tail.append(UInt8((bits >> UInt64(shift)) & 0xff)) }
-        var offset = 0
-        while offset < tail.count {
-            copy.compress(tail, at: offset)
-            offset += 64
+        var finalState = state
+        var tail = [UInt8](repeating: 0, count: pendingCount < 56 ? 64 : 128)
+        if pendingCount > 0 {
+            for i in 0..<pendingCount { tail[i] = pending[i] }
         }
+        tail[pendingCount] = 0x80
+        let bits = length &* 8
+        let lenOffset = tail.count - 8
+        for i in 0..<8 {
+            tail[lenOffset + i] = UInt8((bits >> UInt64(56 - i * 8)) & 0xFF)
+        }
+        withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 64) { w in
+            Self.rounds.withUnsafeBufferPointer { k in
+                let wPtr = w.baseAddress!
+                let kPtr = k.baseAddress!
+                tail.withUnsafeBytes { raw in
+                    let base = raw.baseAddress!
+                    finalState.compress(base, w: wPtr, k: kPtr)
+                    if tail.count == 128 {
+                        finalState.compress(base.advanced(by: 64), w: wPtr, k: kPtr)
+                    }
+                }
+            }
+        }
+        let words = [finalState.h0, finalState.h1, finalState.h2, finalState.h3,
+                     finalState.h4, finalState.h5, finalState.h6, finalState.h7]
         var digest: [UInt8] = []
-        for word in copy.state {
-            for shift in stride(from: 24, through: 0, by: -8) { digest.append(UInt8((word >> UInt32(shift)) & 0xff)) }
+        digest.reserveCapacity(32)
+        for word in words {
+            digest.append(UInt8((word >> 24) & 0xFF))
+            digest.append(UInt8((word >> 16) & 0xFF))
+            digest.append(UInt8((word >> 8) & 0xFF))
+            digest.append(UInt8(word & 0xFF))
         }
         return digest
     }
@@ -59,34 +153,5 @@ struct SHA256 {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ]
-
-    private mutating func compress(_ bytes: [UInt8], at offset: Int) {
-        var w = [UInt32](repeating: 0, count: 64)
-        for i in 0..<16 {
-            let b = offset + i * 4
-            w[i] = UInt32(bytes[b]) << 24 | UInt32(bytes[b + 1]) << 16 | UInt32(bytes[b + 2]) << 8 | UInt32(bytes[b + 3])
-        }
-        for i in 16..<64 {
-            let s0 = rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ (w[i - 15] >> 3)
-            let s1 = rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ (w[i - 2] >> 10)
-            w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
-        }
-        var a = state[0], b = state[1], c = state[2], d = state[3]
-        var e = state[4], f = state[5], g = state[6], h = state[7]
-        for i in 0..<64 {
-            let sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
-            let choice = (e & f) ^ (~e & g)
-            let t1 = h &+ sum1 &+ choice &+ Self.rounds[i] &+ w[i]
-            let sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
-            let majority = (a & b) ^ (a & c) ^ (b & c)
-            let t2 = sum0 &+ majority
-            h = g; g = f; f = e; e = d &+ t1
-            d = c; c = b; b = a; a = t1 &+ t2
-        }
-        state[0] &+= a; state[1] &+= b; state[2] &+= c; state[3] &+= d
-        state[4] &+= e; state[5] &+= f; state[6] &+= g; state[7] &+= h
-    }
-
-    private func rotate(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
 }
 #endif

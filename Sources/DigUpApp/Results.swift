@@ -30,7 +30,9 @@ struct ResultRow: Identifiable, Equatable {
         // Code says where it is in its repo: "billing/payments".
         if hit.kind == .code, let repo = hit.info["repo"], hit.path.hasPrefix(repo + "/") {
             let parent = (repo as NSString).deletingLastPathComponent
-            folder = String(url.deletingLastPathComponent().path.dropFirst(parent.count + 1))
+            let dir = url.deletingLastPathComponent().path
+            let prefix = parent == "/" ? "/" : parent + "/"
+            folder = dir.hasPrefix(prefix) ? String(dir.dropFirst(prefix.count)) : dir
         } else {
             folder = tildePath(url.deletingLastPathComponent().path)
         }
@@ -41,7 +43,7 @@ struct ResultRow: Identifiable, Equatable {
         locEnd = hit.locEnd
         focus = hit.focus
         excerpt = hit.excerpt.flatMap { $0.isEmpty ? nil : $0 }
-        matchedMeaning = (hit.z ?? 0) >= 2
+        matchedMeaning = (hit.z ?? 0) >= 2 || (hit.keywordRank == nil && hit.z != nil)
         matchedWords = hit.keywordRank != nil
         modified = Date(timeIntervalSince1970: hit.modified)
         size = hit.size
@@ -67,12 +69,13 @@ struct ResultRow: Identifiable, Equatable {
 
     /// The page or moment that matched, as a badge: "p. 3", "0:06", "♪ 0:25" (a video's sound), "L12–40" (code).
     var place: String? {
-        guard let loc else { return nil }
+        guard let loc, loc.isFinite else { return nil }
+        let end = (locEnd.flatMap { $0.isFinite ? $0 : nil }) ?? loc
         switch segment {
         case .page, .pageImage: return "p. \(Int(loc))"
         case .frame: return Self.clock(loc)
         case .audio: return kind == .video ? "♪ \(Self.clock(loc))" : Self.clock(loc)
-        case .lines: return Int(loc) == Int(locEnd ?? loc) ? "L\(Int(loc))" : "L\(Int(loc))–\(Int(locEnd ?? loc))"
+        case .lines: return Int(loc) == Int(end) ? "L\(Int(loc))" : "L\(Int(loc))–\(Int(end))"
         case .cells: return span
         default: return nil
         }
@@ -80,8 +83,9 @@ struct ResultRow: Identifiable, Equatable {
 
     /// The lines (or a notebook's cells) of code that matched: "lines 12–40", "cell 3".
     var span: String? {
-        guard let loc else { return nil }
-        let (first, last) = (Int(loc), Int(locEnd ?? loc))
+        guard let loc, loc.isFinite else { return nil }
+        let end = (locEnd.flatMap { $0.isFinite ? $0 : nil }) ?? loc
+        let (first, last) = (Int(loc), Int(end))
         switch segment {
         case .lines: return first == last ? "line \(first)" : "lines \(first)–\(last)"
         case .cells: return first == last ? "cell \(first)" : "cells \(first)–\(last)"
@@ -98,7 +102,7 @@ struct ResultRow: Identifiable, Equatable {
     var reason: String {
         guard matchedMeaning else { return matchedWords ? "Has your words" : "Matches its name" }
         let place = loc.map(Self.clock) ?? ""
-        let page = loc.map { "page \(Int($0))" } ?? "a page"
+        let page = loc.flatMap { $0.isFinite ? "page \(Int($0))" : nil } ?? "a page"
         switch segment {
         case .image: return kind == .screenshot ? "Matches what's on screen" : "Matches the picture"
         case .ocr: return "Matches the text in it"
@@ -141,7 +145,8 @@ struct ResultRow: Identifiable, Equatable {
     }
 
     static func clock(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let total = seconds < 360_000_000 ? Int(seconds) : 360_000_000
         return total >= 3600 ? String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
                              : String(format: "%d:%02d", total / 60, total % 60)
     }
@@ -221,9 +226,9 @@ struct ResultSet: Equatable {
 
     init() {}
 
-    init(_ hits: [SearchHit], query: String = "", rowsPerGroup: Int = .max) {
+    init(_ hits: [SearchHit], query: String = "", rowsPerGroup: Int = .max, isCode: Bool = false) {
         let strong = Searcher.strongCount(hits)
-        let terms = Searcher.terms(query)
+        let terms = Searcher.terms(query, isCode: isCode)
         var order: [ResultGroupKind] = []
         var byGroup: [ResultGroupKind: [ResultRow]] = [:]
         ranked = hits.prefix(strong).map { ResultRow($0, terms: terms) }

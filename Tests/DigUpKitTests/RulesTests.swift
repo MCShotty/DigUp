@@ -1,6 +1,13 @@
 import Foundation
 import Testing
 @testable import DigUpKit
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 @Suite struct RulesTests {
     let folder: URL = {
@@ -47,6 +54,20 @@ import Testing
         options.includeCode = true
         let file = folder.appendingPathComponent("main.py")
         #expect(Rules.classify(file, values: nil, options: options) == .index(.doc))
+    }
+
+    @Test func secretsAreExcludedInEveryMode() {
+        for name in ["passwords.txt", "Password.docx", "secrets.md", "credentials.yaml", "prod.pem",
+                     "id_rsa", ".env.local", "passwords.ts", "secret-photo.jpg"] {
+            let url = folder.appendingPathComponent(name)
+            for includeCode in [false, true] {
+                var options = IndexOptions()
+                options.includeCode = includeCode
+                #expect(Rules.classify(url, values: nil, options: options) == .skip("key or password file"))
+                options.code = true
+                #expect(Rules.classifyCode(url, options: options) == .skip("key or password file"))
+            }
+        }
     }
 
     @Test func machineNames() {
@@ -219,16 +240,64 @@ import Testing
         // DigUp's own index and log, with the home folder chosen: a change there asked for a sync, whose log line was
         // a change again.
         #expect(!walked("/Users/me/Library/Application Support/DigUp/index.noindex/app.log"))
+        #if os(macOS)
         #expect(!walked("/Users/me/Library/Caches/com.apple.Safari/Cache.db"))
+        #else
+        #expect(walked("/Users/me/Library/Caches/com.apple.Safari/Cache.db"))
+        #endif
         #expect(!walked("/Users/me/Projects/site/node_modules/left-pad/index.js"))
         #expect(!walked("/Users/me/Movies/Exports.noindex/clip.mov"))
         #expect(!walked("/Users/me/Documents/.git/index"))
         #expect(!walked("/Users/me/Downloads/big.iso", skipping: ["/Users/me/Downloads"]))
+        #expect(!walked("/Users/me/Downloads/big.iso", skipping: ["/Users/me/Downloads/"]))
+        // Trailing slash on root works without creating "//", and file basenames named like skipped folders are walked.
+        #expect(walked("/Users/me/Documents/Pods", root: "/Users/me/"))
+        #expect(walked("/Users/me/Documents/notes.noindex", root: "/Users/me/"))
         // A folder chosen inside ~/Library (iCloud Drive) is walked.
         let drive = "/Users/me/Library/Mobile Documents/com~apple~CloudDocs"
         #expect(walked(drive + "/Notes/plan.md", root: drive))
         #expect(!walked("/Users/me/Documents/trip.pdf", root: drive))
         #expect(walked("/Users/me/Documentsx/a.pdf", root: "/Users/me/Documentsx"))
         #expect(!walked("/Users/me/Documentsx/a.pdf", root: "/Users/me/Documents"))
+    }
+
+    #if !os(Windows)
+    @Test func mpegSniffDoesNotBlockOnFIFO() throws {
+        let fifo = folder.appendingPathComponent("named_pipe.ts")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        defer { try? FileManager.default.removeItem(at: fifo) }
+        #expect(!Rules.isMPEGTransportStream(fifo))
+        #expect(Rules.classifyCode(fifo, options: IndexOptions()) == .index(.code))
+    }
+    #endif
+
+    @Test func isWalkedAllowsReIncludedSubfoldersInsideExcludedParent() {
+        let home = "/Users/me"
+        let excluded = ["/Users/me/Downloads/Media", "/Users/me/Downloads/Media/Courses/Old"]
+        let courses = "/Users/me/Downloads/Media/Courses"
+        // From Downloads, Media is excluded.
+        #expect(!Rules.isWalked("/Users/me/Downloads/Media/film.mp4", root: "/Users/me/Downloads", home: home, excluded: excluded))
+        // From explicitly chosen Courses inside Media, parent Media exclusion does NOT apply, while child Old exclusion still applies.
+        #expect(Rules.isWalked("/Users/me/Downloads/Media/Courses/week1.pdf", root: courses, home: home, excluded: excluded))
+        #expect(!Rules.isWalked("/Users/me/Downloads/Media/Courses/Old/old.pdf", root: courses, home: home, excluded: excluded))
+    }
+
+    @Test func datasetFoldersFiltersPerKindWithoutDroppingPersonalPhotos() {
+        let clips = (0..<310).map { (folder: "/x/mixed", stem: String(format: "clip_%06d", $0), kind: FileKind.audio) }
+        let photos = [
+            (folder: "/x/mixed", stem: "family_dinner", kind: FileKind.image),
+            (folder: "/x/mixed", stem: "vacation_kyoto", kind: FileKind.image),
+        ]
+        let result = Rules.datasetFolderKinds(clips + photos, roots: [])
+        #expect(result.counts == ["/x/mixed": 310])
+        #expect(result.folderKinds == ["/x/mixed": [.audio]])
+        #expect(result.folderKinds["/x/mixed"]?.contains(.image) == false)
+    }
+
+    @Test func epubIsDocumentAndCodeSkippedFolderNamesIsPublic() {
+        let book = folder.appendingPathComponent("novel.epub")
+        #expect(Rules.classify(book, values: nil, options: IndexOptions()) == .index(.doc))
+        #expect(Rules.codeSkippedFolderNames.contains("vendor"))
+        #expect(Rules.codeSkippedFolderNames.contains("target"))
     }
 }

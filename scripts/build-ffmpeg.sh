@@ -7,21 +7,48 @@
 # pkg-config, zlib's headers, and nasm on x86_64; on Windows, MSYS2's MINGW64 shell with its gcc, meson, ninja, nasm,
 # pkgconf and zlib (the executables then need no DLLs).
 set -euo pipefail
+SCRIPT=$(realpath "$0" 2>/dev/null || (cd "$(dirname "$0")" && printf '%s/%s' "$PWD" "$(basename "$0")"))
 cd "$(dirname "$0")/.."
 FFMPEG_VERSION=9.0.2
 FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 DAV1D_VERSION=1.5.2
 DAV1D_SHA256=cce88ebcffd3f790bde49caa75f97b9cc2dd54ca8f57e38c62707266ec71bc4e
 OUT=$PWD/Vendor/ffmpeg
-# The versions and this script (its lists of formats): either changing builds again.
-STAMP="ffmpeg $FFMPEG_VERSION dav1d $DAV1D_VERSION $(sha256sum "$0" | cut -c1-12)"
-if [[ "$(cat "$OUT/BUILD" 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
+OS=$(uname -s)
+OS_ARCH="$OS-$(uname -m)"
+EXE=""
+case "$OS" in MINGW*|MSYS*) EXE=".exe" ;; esac
+# The versions, target OS/arch and this script (its lists of formats): any changing builds again.
+STAMP="ffmpeg $FFMPEG_VERSION dav1d $DAV1D_VERSION $OS_ARCH $(sha256sum "$SCRIPT" | cut -c1-12)"
+if [[ -x "$OUT/bin/ffmpeg$EXE" && -x "$OUT/bin/ffprobe$EXE" \
+      && -f "$OUT/licenses/ffmpeg-version.txt" \
+      && -f "$OUT/licenses/ffmpeg-LICENSE.md" \
+      && -f "$OUT/licenses/ffmpeg-COPYING.LGPLv2.1" \
+      && -f "$OUT/licenses/dav1d-COPYING" \
+      && "$(cat "$OUT/BUILD" 2>/dev/null)" == "$STAMP" ]]; then
+  exit 0
+fi
 
-T=$PWD/Vendor/ffmpeg-tmp
-rm -rf "$T" "$OUT"
-mkdir -p "$T"
+mkdir -p "$PWD/Vendor"
+T=$(mktemp -d "$PWD/Vendor/ffmpeg-tmp.XXXXXX")
+STAGE="$T/out"
+cleanup() {
+  local rc=$?
+  if (( rc != 0 )); then
+    for log in "$T/dav1d-meson.log" "$T/dav1d-ninja.log" "$T/configure.log" "$T/make.log" "$T/install.log"; do
+      if [[ -s "$log" ]]; then
+        echo "=== tail of ${log##*/} ===" >&2
+        tail -n 60 "$log" >&2 || true
+      fi
+    done
+  fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
 fetch() {   # url, sha256
-  curl -sSLf -o "$T/${1##*/}" "$1"
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 \
+    -o "$T/${1##*/}" "$1"
   echo "$2  $T/${1##*/}" | sha256sum -c --quiet -
   tar -xJf "$T/${1##*/}" -C "$T"
 }
@@ -31,8 +58,8 @@ fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SHA25
 echo "dav1d $DAV1D_VERSION"
 (cd "$T/dav1d-$DAV1D_VERSION" &&
   meson setup build --prefix="$T/deps" --libdir=lib --default-library=static --buildtype=release \
-    -Denable_tools=false -Denable_tests=false > /dev/null &&
-  ninja -C build install > /dev/null)
+    -Denable_tools=false -Denable_tests=false > "$T/dav1d-meson.log" 2>&1 &&
+  ninja -C build install > "$T/dav1d-ninja.log" 2>&1)
 
 list() { local IFS=,; echo "$*"; }
 demuxers=(mov matroska avi mpegts mpegps flv ogg wav w64 aiff caf mp3 aac flac ac3 eac3 asf amr au wv ape tta dv
@@ -49,11 +76,11 @@ filters=(buffer buffersink abuffer abuffersink null anull format aformat aresamp
 
 # Windows (MinGW): the C runtime linked in, so ffmpeg.exe and ffprobe.exe run without MinGW's DLLs.
 static=()
-case "$(uname -s)" in MINGW*|MSYS*) static=(--extra-ldflags=-static) ;; esac
+case "$OS" in MINGW*|MSYS*) static=(--extra-ldflags=-static) ;; esac
 
 echo "ffmpeg $FFMPEG_VERSION"
 (cd "$T/ffmpeg-$FFMPEG_VERSION" &&
-  PKG_CONFIG_PATH="$T/deps/lib/pkgconfig" ./configure --prefix="$OUT" --pkg-config-flags=--static "${static[@]}" \
+  PKG_CONFIG_PATH="$T/deps/lib/pkgconfig" ./configure --prefix="$STAGE" --pkg-config-flags=--static "${static[@]}" \
     --disable-everything --disable-autodetect --disable-network --disable-doc --disable-debug --disable-ffplay \
     --enable-static --disable-shared --enable-zlib --enable-libdav1d \
     --enable-protocol=file,pipe \
@@ -62,14 +89,26 @@ echo "ffmpeg $FFMPEG_VERSION"
     --enable-encoder=pcm_s16le,mjpeg,ppm,rawvideo --enable-muxer=pcm_s16le,image2,image2pipe,rawvideo,null \
     > "$T/configure.log" 2>&1 &&
   # configure only warns about a name that matches no component: a typo would leave a format out.
-  ! grep "did not match anything" "$T/configure.log" &&
+  if grep "did not match anything" "$T/configure.log" >&2; then
+    echo "ffmpeg configure ignored an unknown component name" >&2
+    exit 1
+  fi &&
   make -j"$(nproc)" > "$T/make.log" 2>&1 &&
-  make install > /dev/null)
-mkdir -p "$OUT/licenses"
-cp "$T/ffmpeg-$FFMPEG_VERSION/COPYING.LGPLv2.1" "$OUT/licenses/ffmpeg-COPYING.LGPLv2.1"
-cp "$T/ffmpeg-$FFMPEG_VERSION/LICENSE.md" "$OUT/licenses/ffmpeg-LICENSE.md"
-cp "$T/dav1d-$DAV1D_VERSION/COPYING" "$OUT/licenses/dav1d-COPYING"
-"$OUT/bin/ffmpeg" -hide_banner -version > "$OUT/licenses/ffmpeg-version.txt"
-rm -rf "$OUT/include" "$OUT/lib" "$OUT/share" "$T"
-echo "$STAMP" > "$OUT/BUILD"
+  make install > "$T/install.log" 2>&1)
+mkdir -p "$STAGE/licenses"
+cp "$T/ffmpeg-$FFMPEG_VERSION/COPYING.LGPLv2.1" "$STAGE/licenses/ffmpeg-COPYING.LGPLv2.1"
+cp "$T/ffmpeg-$FFMPEG_VERSION/LICENSE.md" "$STAGE/licenses/ffmpeg-LICENSE.md"
+cp "$T/dav1d-$DAV1D_VERSION/COPYING" "$STAGE/licenses/dav1d-COPYING"
+"$STAGE/bin/ffmpeg$EXE" -hide_banner -version > "$STAGE/licenses/ffmpeg-version.txt"
+rm -rf "$STAGE/include" "$STAGE/lib" "$STAGE/share"
+echo "$STAMP" > "$STAGE/BUILD"
+OLD=""
+if [[ -e "$OUT" ]]; then
+  OLD="$T/old"
+  mv "$OUT" "$OLD"
+fi
+if ! mv "$STAGE" "$OUT"; then
+  [[ -n "$OLD" && -e "$OLD" ]] && mv "$OLD" "$OUT" || true
+  exit 1
+fi
 ls -la "$OUT/bin"

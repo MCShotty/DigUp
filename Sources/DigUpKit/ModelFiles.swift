@@ -15,6 +15,7 @@ public enum ModelFiles {
 
     public struct File: Sendable, Equatable {
         public let name: String
+        public let remotePath: String
         public let bytes: Int64
         public let sha256: String
         public let repository: String
@@ -24,8 +25,10 @@ public enum ModelFiles {
         public init(name: String, bytes: Int64, sha256: String,
                     repository: String = ModelFiles.repository,
                     revision: String = ModelFiles.revision,
-                    directURL: URL? = nil) {
+                    directURL: URL? = nil,
+                    remotePath: String? = nil) {
             self.name = name
+            self.remotePath = remotePath ?? name
             self.bytes = bytes
             self.sha256 = sha256
             self.repository = repository
@@ -35,7 +38,7 @@ public enum ModelFiles {
 
         /// Download address for this file (direct URL if provided, else Hugging Face at its pinned revision).
         public var url: URL {
-            directURL ?? URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(name)")!
+            directURL ?? URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(remotePath)")!
         }
     }
 
@@ -60,8 +63,13 @@ public enum ModelFiles {
         public static let audioRepository = "arankays/embeddinggemma-2-audio-static-onnx"
         public static let audioRevision = "c6d60dee133087e72c58a9ac802ad7ef430e30cf"
 
-        /// Convenience alias matching `ModelFiles.revision` for index fingerprinting.
-        public static let revision = textRevision
+        /// Combined SHA-256 revision across text, vision, and audio repositories for index fingerprinting
+        /// and OpenVINO NPU blob cache keying (matches `MODEL_REVISION` in `digup_npu_worker.py`).
+        public static let revision: String = {
+            var hasher = SHA256()
+            hasher.update(data: Data("\(textRevision):\(visionRevision):\(audioRevision)".utf8))
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }()
 
         private static func pinned(localName: String, remotePath: String, bytes: Int64, sha256: String,
                                    repository: String, revision: String) -> File {
@@ -71,11 +79,12 @@ public enum ModelFiles {
                 sha256: sha256,
                 repository: repository,
                 revision: revision,
-                directURL: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(remotePath)")!
+                directURL: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(remotePath)")!,
+                remotePath: remotePath
             )
         }
 
-        /// Text backbone (INT8 symmetric per-channel, rotary fixed for OpenVINO) + fusion graphs + tokenizer.
+        /// Text backbone (INT8 symmetric per-channel, rotary fixed for OpenVINO) + tokenizer (text-only queries/docs).
         public static let textFiles: [File] = [
             pinned(
                 localName: "tokenizer.json",
@@ -109,6 +118,10 @@ public enum ModelFiles {
                 repository: textRepository,
                 revision: textRevision
             ),
+        ]
+
+        /// Multimodal fusion graphs pairing vision/audio encoder outputs with the text backbone.
+        public static let fusionFiles: [File] = [
             pinned(
                 localName: "model_image_70.onnx",
                 remotePath: "onnx/model_image_70.onnx",
@@ -184,19 +197,33 @@ public enum ModelFiles {
         ]
 
         /// All 12 pinned OpenVINO ONNX files for full multimodal Intel NPU embedding.
-        public static let all: [File] = textFiles + visionFiles + audioFiles
+        public static let all: [File] = textFiles + fusionFiles + visionFiles + audioFiles
 
         /// Returns the `intel-npu` model directory once all required OpenVINO ONNX files are present on disk.
         public static func locate(in folders: [URL],
                                   textOnly: Bool = false,
                                   environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
             let required = textOnly ? textFiles : all
-            if let explicit = environment["DIGUP_NPU_MODEL"], !explicit.isEmpty {
+            return locate(in: folders, required: required, environment: environment)
+        }
+
+        static func locate(in folders: [URL],
+                           required: [File],
+                           environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+            if let explicit = IntelNPUBootstrap.envValue("DIGUP_NPU_MODEL", in: environment)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
                 let dir = URL(fileURLWithPath: explicit)
-                let names = required.map { URL(fileURLWithPath: $0.name).lastPathComponent }
-                if names.allSatisfy({ FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
-                    return dir
+                let fm = FileManager.default
+                let ok = required.allSatisfy { file in
+                    let candidate = dir.appendingPathComponent(URL(fileURLWithPath: file.name).lastPathComponent)
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else {
+                        return false
+                    }
+                    return FileFetcher.size(of: candidate) > 0
                 }
+                if ok { return dir }
             }
             for folder in folders {
                 if ModelFiles.missing(in: folder, files: required).isEmpty {
@@ -210,15 +237,29 @@ public enum ModelFiles {
     /// Where the app keeps them (`AppPaths`).
     public static let installed = AppPaths.applicationSupport.appendingPathComponent("Models")
 
+    /// The Hugging Face hub cache root (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`),
+    /// ignoring empty environment variables.
+    public static func huggingFaceHub(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let cache = IntelNPUBootstrap.envValue("HF_HUB_CACHE", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !cache.isEmpty {
+            return URL(fileURLWithPath: cache)
+        }
+        if let home = IntelNPUBootstrap.envValue("HF_HOME", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !home.isEmpty {
+            return URL(fileURLWithPath: home).appendingPathComponent("hub")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/hub")
+    }
+
     /// A pinned revision's folder in the Hugging Face cache (`hf download` puts the files there): `$HF_HUB_CACHE`,
     /// `$HF_HOME/hub`, or `~/.cache/huggingface/hub`.
     public static func huggingFaceSnapshot(repository: String = ModelFiles.repository,
-                                           revision: String = ModelFiles.revision) -> URL {
-        let environment = ProcessInfo.processInfo.environment
-        let hub = environment["HF_HUB_CACHE"].map { URL(fileURLWithPath: $0) }
-            ?? environment["HF_HOME"].map { URL(fileURLWithPath: $0).appendingPathComponent("hub") }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/hub")
-        return hub.appendingPathComponent("models--\(repository.replacingOccurrences(of: "/", with: "--"))/snapshots/\(revision)")
+                                           revision: String = ModelFiles.revision,
+                                           environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        huggingFaceHub(environment: environment)
+            .appendingPathComponent("models--\(repository.replacingOccurrences(of: "/", with: "--"))/snapshots/\(revision)")
     }
 
     /// The pinned GGUF revision's folder in the Hugging Face cache.
@@ -227,16 +268,23 @@ public enum ModelFiles {
     }
 
     /// `file` in the Hugging Face cache, when it's there at the right size (its checksum is for the caller to check).
-    public static func cachedCopy(of file: File) -> URL? {
-        let url = huggingFaceSnapshot(repository: file.repository, revision: file.revision)
-            .appendingPathComponent(file.name).resolvingSymlinksInPath()
+    public static func cachedCopy(of file: File,
+                                  environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        let url = huggingFaceSnapshot(repository: file.repository, revision: file.revision, environment: environment)
+            .appendingPathComponent(file.remotePath).resolvingSymlinksInPath()
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
         return size == file.bytes ? url : nil
     }
 
-    /// The files that aren't in `folder` yet. Only verified files get their final name, so being there is enough.
+    /// The files that aren't in `folder` yet at their exact expected byte size (rejecting directories and truncated files).
     public static func missing(in folder: URL, files: [File] = all) -> [File] {
-        files.filter { !FileManager.default.fileExists(atPath: folder.appendingPathComponent($0.name).path) }
+        let fm = FileManager.default
+        return files.filter { file in
+            let url = folder.appendingPathComponent(file.name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return true }
+            return FileFetcher.size(of: url) != file.bytes
+        }
     }
 
     /// The SHA-256 of a file as lowercase hex, read in 8 MB pieces (a 555 MB file takes about half a second).

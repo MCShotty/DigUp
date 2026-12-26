@@ -27,9 +27,18 @@ public enum CodeExtractor {
     static let longestPiece = 4000
 
     static func read(_ url: URL, options: IndexOptions) throws -> File {
-        let data = try Data(contentsOf: url)
+        let ext = url.pathExtension.lowercased()
+        let isNotebook = ext == "ipynb"
+        let limit = isNotebook ? options.maxNotebookBytes : options.maxCodeBytes
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        if data.count > limit {
+            let description = limit >= (1 << 20) ? "file over \(limit >> 20) MB" : "file over \(limit) bytes"
+            throw ExtractError.leftOut(description)
+        }
         let (repo, title) = place(of: url.path)
-        if url.pathExtension.lowercased() == "ipynb" {
+        if isNotebook {
             let cells = try notebookCells(data)
             let text = cells.joined(separator: "\n")
             // As for any code: more than this was written by a program (data pasted into a cell).
@@ -38,11 +47,60 @@ public enum CodeExtractor {
             return File(pieces: Self.cells(cells, size: options.codeStretch), title: title, repo: repo,
                         lines: lineCount(text), cells: cells.count)
         }
-        if data.prefix(8000).contains(0) { throw ExtractError.leftOut("not text") }
-        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        try check(text, source: Rules.sourceExtensions.contains(url.pathExtension.lowercased()))
+        let text = try decodeCodeText(data)
+        try check(text, source: Rules.sourceExtensions.contains(ext))
         return File(pieces: lines(text, size: options.codeStretch), title: title, repo: repo, lines: lineCount(text),
                     cells: nil)
+    }
+
+    /// Decodes a source file, recognizing UTF-32/UTF-16 BOMs before the binary NUL check and stripping any leading BOM.
+    static func decodeCodeText(_ data: Data) throws -> String {
+        if data.isEmpty { return "" }
+        if data.count >= 4 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(data.startIndex, offsetBy: 1)]
+            let b2 = data[data.index(data.startIndex, offsetBy: 2)]
+            let b3 = data[data.index(data.startIndex, offsetBy: 3)]
+            if b0 == 0xFF, b1 == 0xFE, b2 == 0x00, b3 == 0x00 {
+                let aligned = data.count & ~3
+                if let decoded = String(data: data.prefix(aligned), encoding: .utf32LittleEndian) {
+                    let clean = decoded.hasPrefix("\u{FEFF}") ? String(decoded.dropFirst()) : decoded
+                    if clean.unicodeScalars.prefix(4000).contains("\0") { throw ExtractError.leftOut("not text") }
+                    return clean
+                }
+            } else if b0 == 0x00, b1 == 0x00, b2 == 0xFE, b3 == 0xFF {
+                let aligned = data.count & ~3
+                if let decoded = String(data: data.prefix(aligned), encoding: .utf32BigEndian) {
+                    let clean = decoded.hasPrefix("\u{FEFF}") ? String(decoded.dropFirst()) : decoded
+                    if clean.unicodeScalars.prefix(4000).contains("\0") { throw ExtractError.leftOut("not text") }
+                    return clean
+                }
+            }
+        }
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            if b0 == 0xFF, b1 == 0xFE {
+                let even = data.count & ~1
+                if let decoded = String(data: data.prefix(even), encoding: .utf16LittleEndian) {
+                    let clean = decoded.hasPrefix("\u{FEFF}") ? String(decoded.dropFirst()) : decoded
+                    if clean.unicodeScalars.prefix(4000).contains("\0") { throw ExtractError.leftOut("not text") }
+                    return clean
+                }
+            } else if b0 == 0xFE, b1 == 0xFF {
+                let even = data.count & ~1
+                if let decoded = String(data: data.prefix(even), encoding: .utf16BigEndian) {
+                    let clean = decoded.hasPrefix("\u{FEFF}") ? String(decoded.dropFirst()) : decoded
+                    if clean.unicodeScalars.prefix(4000).contains("\0") { throw ExtractError.leftOut("not text") }
+                    return clean
+                }
+            }
+        }
+        if data.prefix(8000).contains(0) { throw ExtractError.leftOut("not text") }
+        let raw = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .windowsCP1252)
+            ?? String(data: data, encoding: .isoLatin1) ?? ""
+        return raw.hasPrefix("\u{FEFF}") ? String(raw.dropFirst()) : raw
     }
 
     /// Code that's no use to read: it holds a private key, or (`source`: code, not a repo's notes) a program wrote it
@@ -57,7 +115,8 @@ public enum CodeExtractor {
         }
         // Minified: few lines, and long ones (a bundle can be one line of 100,000 characters).
         let lines = max(1, lineCount(text)), characters = text.count
-        if characters / lines > 300, text.split(separator: "\n").contains(where: { $0.count > 3000 }) {
+        if characters / lines > 300,
+           text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }).contains(where: { $0.count > 3000 }) {
             throw ExtractError.leftOut("minified (\(characters / lines) characters a line)")
         }
     }
@@ -65,7 +124,7 @@ public enum CodeExtractor {
     static func lineCount(_ text: String) -> Int {
         var count = 0
         for byte in text.utf8 where byte == 0x0A { count += 1 }
-        return text.hasSuffix("\n") || text.isEmpty ? count : count + 1
+        return text.utf8.last == 0x0A || text.isEmpty ? count : count + 1
     }
 
     // MARK: Stretches of lines
@@ -147,19 +206,62 @@ public enum CodeExtractor {
 
     // MARK: Notebooks
 
+    /// Minimal Decodable schema so `JSONDecoder` skips huge base64 `outputs` blobs without materializing them.
+    private struct NotebookPayload: Decodable {
+        let cells: [NotebookCell]?
+        let worksheets: [Worksheet]?
+
+        struct Worksheet: Decodable {
+            let cells: [NotebookCell]?
+        }
+
+        struct NotebookCell: Decodable {
+            let source: TextField?
+            let input: TextField?
+
+            var text: String { source?.text ?? input?.text ?? "" }
+        }
+
+        enum TextField: Decodable {
+            case lines([String])
+            case single(String)
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let list = try? container.decode([String].self) {
+                    self = .lines(list)
+                } else if let str = try? container.decode(String.self) {
+                    self = .single(str)
+                } else {
+                    self = .single("")
+                }
+            }
+
+            var text: String {
+                switch self {
+                case .lines(let list): list.joined()
+                case .single(let str): str
+                }
+            }
+        }
+    }
+
     /// The cells of a Jupyter notebook, code and notes alike, as their text. Outputs (pictures, tables, logs) aren't
     /// read: they're results, not what anyone wrote.
     static func notebookCells(_ data: Data) throws -> [String] {
-        guard let notebook = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        var json = data
+        if json.count >= 3,
+           json[json.startIndex] == 0xEF,
+           json[json.index(json.startIndex, offsetBy: 1)] == 0xBB,
+           json[json.index(json.startIndex, offsetBy: 2)] == 0xBF {
+            json = json.dropFirst(3)
+        }
+        guard let notebook = try? JSONDecoder().decode(NotebookPayload.self, from: json) else {
             throw ExtractError.unreadable("not a notebook")
         }
         // nbformat 4 keeps its cells at the top; nbformat 3 inside worksheets, with code in "input".
-        let cells = notebook["cells"] as? [[String: Any]]
-            ?? (notebook["worksheets"] as? [[String: Any]])?.first?["cells"] as? [[String: Any]] ?? []
-        return cells.map { cell in
-            let source = cell["source"] ?? cell["input"]
-            return (source as? [String])?.joined() ?? source as? String ?? ""
-        }
+        let list = notebook.cells ?? notebook.worksheets?.first?.cells ?? []
+        return list.map(\.text)
     }
 
     /// Whole cells to a stretch, up to `size` characters; a longer cell is cut into stretches of lines that all point
@@ -196,22 +298,78 @@ public enum CodeExtractor {
 
     // MARK: Where it is
 
+    private final class RepoRootCache: @unchecked Sendable {
+        private struct Entry {
+            let isRoot: Bool
+            let checkedAt: TimeInterval
+        }
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func isRepoRoot(_ folder: String) -> Bool {
+            let now = Date().timeIntervalSinceReferenceDate
+            if let cached = lock.withLock({ entries[folder] }), now - cached.checkedAt < 5 {
+                return cached.isRoot
+            }
+            let isRoot = FileManager.default.fileExists(atPath: folder + "/.git") || Rules.isProjectRoot(folder)
+            lock.withLock {
+                if entries.count >= 1024 { entries.removeAll(keepingCapacity: true) }
+                entries[folder] = Entry(isRoot: isRoot, checkedAt: now)
+            }
+            return isRoot
+        }
+    }
+
+    private static let repoRootCache = RepoRootCache()
+
+    /// Title of `path` inside `repo`: its path starting with the repo's own folder name, without clipping root repos.
+    static func repoTitle(of path: String, inRepo repo: String) -> String {
+        func clean(_ raw: String) -> String {
+            var out = raw.replacingOccurrences(of: "\\", with: "/")
+            while out.contains("//") { out = out.replacingOccurrences(of: "//", with: "/") }
+            while out.count > 1, out.hasSuffix("/") {
+                if out.count == 3, out[out.index(after: out.startIndex)] == ":" { break }
+                out.removeLast()
+            }
+            return out
+        }
+        let normPath = clean(path)
+        let normRepo = clean(repo)
+        let repoName = (normRepo as NSString).lastPathComponent
+        let prefix = normRepo.hasSuffix("/") ? normRepo : normRepo + "/"
+        #if os(Windows)
+        let matches = normPath.range(of: prefix, options: [.anchored, .caseInsensitive]) != nil
+        #else
+        let matches = normPath.hasPrefix(prefix)
+        #endif
+        if matches {
+            let relative = String(normPath.dropFirst(prefix.count))
+            return repoName.isEmpty || repoName == "/" ? relative : "\(repoName)/\(relative)"
+        }
+        let parent = (normRepo as NSString).deletingLastPathComponent
+        let prefixLength = parent.isEmpty ? 0
+            : (parent.hasSuffix("/") ? parent.count : parent.count + 1)
+        return String(normPath.dropFirst(min(prefixLength, normPath.count)))
+    }
+
     /// The repo (or code project) `path` is in, and the file's title: its path from the repo's folder, the repo's name
     /// first. Outside any: its folder's name and its own.
     static func place(of path: String) -> (repo: String?, title: String) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var folder = (path as NSString).deletingLastPathComponent
         var repo: String?
-        while folder.count > 1, folder != home {
-            if FileManager.default.fileExists(atPath: folder + "/.git") || Rules.isProjectRoot(folder) {
+        while folder.count > 1, !FolderSelection.samePath(folder, home) {
+            let parent = (folder as NSString).deletingLastPathComponent
+            guard !FolderSelection.samePath(parent, folder) else { break }
+            if repoRootCache.isRepoRoot(folder) {
                 repo = folder
                 break
             }
-            folder = (folder as NSString).deletingLastPathComponent
+            guard !parent.isEmpty else { break }
+            folder = parent
         }
         if let repo {
-            let parent = (repo as NSString).deletingLastPathComponent
-            return (repo, String(path.dropFirst(parent.count + 1)))
+            return (repo, repoTitle(of: path, inRepo: repo))
         }
         let components = (path as NSString).pathComponents
         return (nil, components.suffix(2).joined(separator: "/"))
@@ -260,7 +418,8 @@ public enum CodeLookup {
                          options: .regularExpression) != nil else { return nil }
         let camel = name.dropFirst().contains(where: \.isUppercase) && name.contains(where: \.isLowercase)
         guard camel || name.contains(where: { "_.:#$".contains($0) || $0.isNumber }) else { return nil }
-        return name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let parts = name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts
     }
 
     /// The keyword search pattern for an identifier's words: one phrase, so they match only side by side, as written.

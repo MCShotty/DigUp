@@ -307,6 +307,36 @@ import Testing
         #expect(CodeLookup.identifier("Renamer") == nil)
         #expect(CodeLookup.identifier("retry with backoff") == nil)
         #expect(CodeLookup.identifier("hamming distance") == nil)
+        // Punctuation-only tokens have no searchable word parts and must return nil.
+        #expect(CodeLookup.identifier("_") == nil)
+        #expect(CodeLookup.identifier("__") == nil)
+        #expect(CodeLookup.identifier("$") == nil)
+        #expect(CodeLookup.identifier("_._") == nil)
+    }
+
+    @Test func crlfLineCountAndMinifiedCheck() throws {
+        #expect(CodeExtractor.lineCount("") == 0)
+        #expect(CodeExtractor.lineCount("a\r\nb\r\n") == 2)
+        #expect(CodeExtractor.lineCount("a\r\nb") == 2)
+        // Wide non-minified CRLF file (avg > 300 chars/line, total > 3000 chars, each line 400 <= 3000) must pass.
+        let wideLine = "let value = \"" + String(repeating: "x", count: 380) + "\";"
+        let wideCRLF = Array(repeating: wideLine, count: 12).joined(separator: "\r\n") + "\r\n"
+        try CodeExtractor.check(wideCRLF, source: true)
+        // Truly minified CRLF file (> 3000 chars on one line) must still be left out.
+        let minifiedCRLF = "!function(){" + String(repeating: "var a=1;", count: 500) + "}();\r\n"
+        #expect(throws: ExtractError.self) { try CodeExtractor.check(minifiedCRLF, source: true) }
+    }
+
+    @Test func placeTerminatesOutsideHomeAndPreservesRootRepoTitle() {
+        // Must terminate promptly on drive-style paths outside the user's home folder.
+        let outside = CodeExtractor.place(of: "D:/Temp/loose.py")
+        #expect(outside.repo == nil)
+        #expect(outside.title == "Temp/loose.py")
+        // Root-level repositories must not lose the first character of their name.
+        #expect(CodeExtractor.repoTitle(of: "/myrepo/src/a.py", inRepo: "/myrepo") == "myrepo/src/a.py")
+        #expect(CodeExtractor.repoTitle(of: "C:/myrepo/src/a.py", inRepo: "C:/myrepo") == "myrepo/src/a.py")
+        #expect(CodeExtractor.repoTitle(of: "/Users/me/billing/payments/retry.py", inRepo: "/Users/me/billing")
+                == "billing/payments/retry.py")
     }
 
     @Test func definitionsOverUses() {
@@ -372,5 +402,35 @@ import Testing
         #expect(estimate.files[.code] == 3)
         #expect(abs(estimate.seconds - 21 * Costs().codeStretch) < 1e-9)
         #expect(estimate.bytes > 21 * 1600 && estimate.bytes < 200_000)
+    }
+
+    @Test func smallCodeFilesBatchIntoFewerEmbeddingCalls() throws {
+        final class CountingEmbedder: Embedder {
+            let info = WorkerInfo(model: "count", revision: "0000000", runtime: "test", dtype: "f32",
+                                  dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            var calls = 0
+            var texts = 0
+            func embedTexts(_ inputs: [String]) throws -> [[Float]] {
+                calls += 1
+                texts += inputs.count
+                return inputs.map(FakeEmbedder.vector(for:))
+            }
+            func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] { [] }
+            func embedAudio(_ paths: [String]) throws -> [Embedding] { [] }
+            func close() {}
+        }
+        try write("repo/.git/HEAD", "ref: refs/heads/main\n")
+        for i in 0..<8 {
+            try write("repo/mod\(i).py", "def helper_\(i)(value):\n    return value + \(i)\n")
+        }
+        let store = try IndexStore(directory: folder.appendingPathComponent("index"), file: IndexStore.codeFile)
+        let embedder = CountingEmbedder()
+        let indexer = try Indexer(store: store, options: codeOptions, makeEmbedder: { embedder })
+        _ = try indexer.sync([folder.appendingPathComponent("repo")])
+        let states = try indexer.run()
+        #expect(states == ["done": 8])
+        #expect(embedder.texts == 8)
+        // Cold-start file 0 runs alone, remaining 7 small source files batch into 1 RPC (total 2 calls).
+        #expect(embedder.calls == 2)
     }
 }

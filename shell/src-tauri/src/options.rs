@@ -54,8 +54,33 @@ pub struct Options {
     pub debug_update_install: bool,
 }
 
+fn split_nonempty_paths(raw: &str) -> Vec<PathBuf> {
+    std::env::split_paths(raw)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
+
+/// Returns true for OS/desktop-injected launch flags that should be ignored rather than causing an immediate exit.
+fn is_ignored_os_flag(arg: &str) -> bool {
+    arg.starts_with("-psn_")
+        || arg == "--gapplication-service"
+        || arg.starts_with("--gtk-")
+        || arg.starts_with("--gdk-")
+        || arg.starts_with("--wayland-display")
+        || arg.starts_with("--display=")
+        || arg.starts_with("--squirrel-")
+        || arg == "--updated"
+}
+
 impl Options {
     pub fn from_args() -> Result<Options, String> {
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned());
+        Self::parse_args(args)
+    }
+
+    fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Options, String> {
         let mut options = Options {
             helper: default_helper(),
             index: None,
@@ -78,7 +103,7 @@ impl Options {
             debug_update_check: false,
             debug_update_install: false,
         };
-        let mut args = std::env::args().skip(1);
+        let mut args = iter.into_iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
             match arg.as_str() {
@@ -86,12 +111,12 @@ impl Options {
                 "--index" => options.index = Some(value()?.into()),
                 "--models" => options.models = Some(value()?.into()),
                 // Separated as PATH is: ":" here, ";" on Windows.
-                "--roots" => options.roots = std::env::split_paths(&value()?).collect(),
-                "--code-roots" => options.code_roots = std::env::split_paths(&value()?).collect(),
+                "--roots" => options.roots = split_nonempty_paths(&value()?),
+                "--code-roots" => options.code_roots = split_nonempty_paths(&value()?),
                 "--hotkey" => options.hotkey = Some(value()?),
                 "--settings" => options.settings = Some(value()?.into()),
-                "--offer" => options.offered = Some(std::env::split_paths(&value()?).collect()),
-                "--offer-code" => options.offered_code = Some(std::env::split_paths(&value()?).collect()),
+                "--offer" => options.offered = Some(split_nonempty_paths(&value()?)),
+                "--offer-code" => options.offered_code = Some(split_nonempty_paths(&value()?)),
                 "--debug-setup" => options.debug_setup = true,
                 "--debug-query" => options.debug_query = Some(value()?),
                 "--debug-quit" => options.debug_quit = true,
@@ -103,6 +128,10 @@ impl Options {
                 "--at-login" => options.at_login = true,
                 "--debug-update-check" => options.debug_update_check = true,
                 "--debug-update-install" => options.debug_update_install = true,
+                "--display" | "-display" => {
+                    let _ = args.next();
+                }
+                other if is_ignored_os_flag(other) => {}
                 _ => return Err(format!("unknown argument {arg}")),
             }
         }
@@ -140,4 +169,53 @@ fn default_helper() -> PathBuf {
         .into_iter()
         .find(|helper| helper.is_file())
         .unwrap_or_else(|| folder.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        let mut list: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        if cfg!(target_os = "macos") && !list.iter().any(|a| a == "--index") {
+            list.extend(["--index".into(), "/tmp/digup-test-index".into()]);
+        }
+        Options::parse_args(list)
+    }
+
+    #[test]
+    fn empty_split_paths_do_not_produce_empty_roots() {
+        let opts = parse(&["--roots", "", "--code-roots", "", "--offer", "", "--offer-code", ""]).unwrap();
+        assert!(opts.roots.is_empty());
+        assert!(opts.code_roots.is_empty());
+        assert_eq!(opts.offered, Some(Vec::new()));
+        assert_eq!(opts.offered_code, Some(Vec::new()));
+    }
+
+    #[test]
+    fn ignores_os_injected_flags_and_rejects_unknown_flags() {
+        let opts = parse(&[
+            "-psn_0_123456",
+            "--gapplication-service",
+            "--gtk-debug=misc",
+            "--display",
+            ":0",
+            "--wayland-display=wayland-0",
+            "--at-login",
+        ])
+        .unwrap();
+        assert!(opts.at_login);
+
+        assert!(parse(&["--definitely-not-a-flag"]).is_err());
+        assert!(parse(&["--hotkey"]).is_err());
+    }
+
+    #[test]
+    fn parses_multiple_roots_and_ignores_trailing_separator() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let joined = format!("/a{sep}{sep}/b{sep}");
+        let opts = parse(&["--roots", &joined, "--toggle"]).unwrap();
+        assert_eq!(opts.roots, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert!(opts.toggle);
+    }
 }

@@ -37,7 +37,7 @@ final class AddFoldersController {
         // Snapshot runs never put an open panel on screen (-debugChoices picks folders instead).
         guard suggestions.isEmpty, !AppController.offscreen else { return present(choices, on: window) }
         app.pickFolders(for: window) { [weak self] picked in
-            guard let self else { return }
+            guard let self, self.choices === choices else { return }
             guard !picked.isEmpty else {
                 self.choices = nil
                 return

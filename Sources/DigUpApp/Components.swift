@@ -71,18 +71,21 @@ struct MomentBar: View {
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let from = max(0, min(1, start / duration)), to = max(from, min(1, end / duration))
+            let safeDuration = duration.isFinite && duration > 0 ? duration : 1
+            let safeStart = start.isFinite ? start : 0
+            let safeEnd = end.isFinite ? end : safeStart
+            let from = max(0, min(1, safeStart / safeDuration)), to = max(from, min(1, safeEnd / safeDuration))
             ZStack(alignment: .leading) {
                 Capsule().fill(onImage ? Color.white.opacity(0.3) : Color.primary.opacity(0.12))
                 Capsule()
                     .fill(onImage ? Color.white : Color.accentColor)
                     .frame(width: max(4, width * (to - from)))
                     .offset(x: width * from)
-                if let playhead {
+                if let playhead, playhead.isFinite {
                     Circle()
                         .fill(Color.primary)
                         .frame(width: 9, height: 9)
-                        .offset(x: width * max(0, min(1, playhead / duration)) - 4.5)
+                        .offset(x: width * max(0, min(1, playhead / safeDuration)) - 4.5)
                 }
             }
         }
@@ -219,7 +222,7 @@ struct ShortcutRecorder: View {
                 .foregroundStyle(problem == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.red))
                 .multilineTextAlignment(.center)
         }
-        .onDisappear { if recording { listening(false) } }
+        .onDisappear { setRecording(false) }
     }
 
     private func setRecording(_ on: Bool) {

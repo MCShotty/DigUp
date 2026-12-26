@@ -34,7 +34,9 @@ enum ModelSpeed {
         /// From `fields` (another process's measurement).
         init?(fields: [String: Double]) {
             guard let text = fields["text"], let picture = fields["picture"], let screen = fields["screen"],
-                  let frame = fields["frame"], let sound = fields["sound"] else { return nil }
+                  let frame = fields["frame"], let sound = fields["sound"],
+                  text.isFinite, text > 0, picture.isFinite, picture > 0, screen.isFinite, screen > 0,
+                  frame.isFinite, frame > 0, sound.isFinite, sound > 0 else { return nil }
             self.init(text: text, picture: picture, screen: screen, frame: frame, sound: sound)
         }
     }
@@ -78,17 +80,18 @@ enum ModelSpeed {
         vectors["sound"] = try embedded(model.embedAudio([sound.path]))
 
         func timed(_ work: () throws -> Void) throws -> Double {
-            let started = Date()
+            let started = ProcessInfo.processInfo.systemUptime
             try work()
-            return Date().timeIntervalSince(started)
+            return max(1e-6, ProcessInfo.processInfo.systemUptime - started)
         }
+        let runTries = max(1, tries)
         var best = (text: Double.infinity, picture: Double.infinity, sound: Double.infinity)
         var totals: [Double] = [], others: [Double] = []
         func matched() -> Bool {
             guard let fastest = totals.min() else { return false }
             return totals.filter { $0 <= fastest * agree }.count >= 2
         }
-        for _ in 0..<max(1, tries) {
+        for _ in 0..<runTries {
             let before = SystemLoad.sample()
             let seconds = (text: try timed { _ = try model.embedTexts([text]) },
                            picture: try timed { _ = try embedded(model.embedImages([picture.path], budget: 140)) },
@@ -100,18 +103,30 @@ enum ModelSpeed {
             if let rival, totals.filter({ $0 > rival * 1.3 }).count >= 2 { break }
         }
         return Measurement(times: Times(text: best.text, picture: best.picture, sound: best.sound), vectors: vectors,
-                           tries: totals, steady: matched(),
+                           tries: totals, steady: runTries == 1 ? true : matched(),
                            others: others.isEmpty ? 0 : others.reduce(0, +) / Double(others.count))
     }
 
-    /// How far two runs' vectors agree: the least cosine over the inputs both made (0 when one is missing).
+    /// How far two runs' vectors agree: the least cosine over the inputs both made (0 when one is missing or non-finite).
     static func agreement(_ one: [String: [Float]], _ other: [String: [Float]]) -> Double {
-        ["text", "picture", "sound"].map { name -> Double in
+        var lowest = Double.infinity
+        for name in ["text", "picture", "sound"] {
             guard let a = one[name], let b = other[name], a.count == b.count, !a.isEmpty else { return 0 }
-            let dot = zip(a, b).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
-            let norms = sqrt(a.reduce(0.0) { $0 + Double($1 * $1) }) * sqrt(b.reduce(0.0) { $0 + Double($1 * $1) })
-            return norms > 0 ? dot / norms : 0
-        }.min() ?? 0
+            var dot = 0.0, normA = 0.0, normB = 0.0
+            for (x, y) in zip(a, b) {
+                guard x.isFinite, y.isFinite else { return 0 }
+                let dx = Double(x), dy = Double(y)
+                dot += dx * dy
+                normA += dx * dx
+                normB += dy * dy
+            }
+            let norms = sqrt(normA) * sqrt(normB)
+            guard norms.isFinite, norms > 0 else { return 0 }
+            let cosine = dot / norms
+            guard cosine.isFinite else { return 0 }
+            if cosine < lowest { lowest = cosine }
+        }
+        return lowest.isFinite ? lowest : 0
     }
 
     /// True when text, picture, and sound all produced non-empty, finite, approximately unit-length vectors.

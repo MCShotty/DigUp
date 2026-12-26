@@ -85,4 +85,63 @@ import Testing
                                forgetTallies: true)
         #expect(MeasuredCosts.load(from: folder).tallies.isEmpty)   // measured on the other device
     }
+
+    @Test func resilientCodableAndForcedFlag() throws {
+        // Minimal/partial JSON without `tallies` or optional fields still decodes cleanly.
+        let partial = Data(#"{"speed":{"device":"cpu","forced":true}}"#.utf8)
+        let decoded = try JSONDecoder().decode(MeasuredCosts.self, from: partial)
+        #expect(decoded.tallies.isEmpty)
+        #expect(decoded.speed?.device == "cpu")
+        #expect(decoded.speed?.forced == true)
+        #expect(decoded.speed?.embedding == 1)
+        #expect(decoded.speed?.ocr == 1)
+
+        // Empty JSON object decodes to default MeasuredCosts.
+        let empty = try JSONDecoder().decode(MeasuredCosts.self, from: Data("{}".utf8))
+        #expect(empty == MeasuredCosts())
+    }
+
+    @Test func nonFiniteValuesAreRejectedAndCannotPoisonCosts() {
+        var measured = MeasuredCosts()
+        measured.add("image", units: .infinity, seconds: 1)
+        measured.add("image", units: .nan, seconds: 1)
+        measured.add("image", units: 25, seconds: .infinity)
+        measured.add("image", units: 25, seconds: .nan)
+        measured.add("image", units: 25, seconds: 0)
+        measured.add("image", units: -5, seconds: 1)
+        #expect(measured.tallies.isEmpty)
+
+        measured.speed = MeasuredCosts.Speed(embedding: .nan, ocr: .infinity, kinds: ["image": .nan, "pdfPage": .infinity])
+        let c = measured.costs
+        #expect(c.image.isFinite && c.image > 0)
+        #expect(c.pdfPage.isFinite && c.pdfPage > 0)
+        #expect(c.screenshot.isFinite && c.screenshot > 0)
+    }
+
+    @Test func corruptOrEmptyCostsFileIsBackedUpAndSelfHealed() throws {
+        let dir = folder.appendingPathComponent("corrupt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let raw = Data("{truncated".utf8)
+        try raw.write(to: MeasuredCosts.file(in: dir))
+
+        var delta = MeasuredCosts()
+        delta.add("image", units: 5, seconds: 1)
+        MeasuredCosts.merge(delta, into: dir)
+        #expect(try Data(contentsOf: MeasuredCosts.corruptBackupFile(in: dir)) == raw)
+        #expect(MeasuredCosts.load(from: dir).tallies["image"] == MeasuredCosts.Tally(seconds: 1, units: 5))
+
+        // Empty 0-byte costs.json is also backed up and healed by setSpeed.
+        try Data().write(to: MeasuredCosts.file(in: dir))
+        MeasuredCosts.setSpeed(MeasuredCosts.Speed(embedding: 2, ocr: 1, device: "cpu", forced: true), in: dir)
+        #expect(try Data(contentsOf: MeasuredCosts.corruptBackupFile(in: dir)).isEmpty)
+        let healed = MeasuredCosts.load(from: dir)
+        #expect(healed.speed?.device == "cpu" && healed.speed?.forced == true && healed.speed?.embedding == 2)
+    }
+
+    @Test func emptySpeedKindsFallsBackToEmbeddingAndOCR() {
+        var measured = MeasuredCosts()
+        measured.speed = MeasuredCosts.Speed(embedding: 3, ocr: 2, kinds: [:])
+        #expect(abs(measured.costs.image - Costs().image * 3) < 1e-9)
+        #expect(abs(measured.costs.screenshot - Costs().screenshot * 3) < 1e-9)
+    }
 }

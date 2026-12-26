@@ -11,6 +11,7 @@ extension AudioExtractor {
     /// Streams: memory stays at one window, even for a 3-hour podcast.
     static func windows(of url: URL, window: Double, hop: Double, minimum: Double = 2, to folder: URL) async throws
         -> (pieces: [MediaPiece], duration: Double) {
+        guard window.isFinite, window > 0, hop.isFinite, hop > 0 else { return ([], 0) }
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return ([], 0) }
         let duration = try await asset.load(.duration).seconds
@@ -22,10 +23,13 @@ extension AudioExtractor {
         ])
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? ExtractError.unreadable("can't read audio") }
+        defer { if reader.status == .reading { reader.cancelReading() } }
 
-        let windowSamples = Int(window * sampleRate), hopSamples = Int(hop * sampleRate)
+        let windowSamples = max(1, Int(window * sampleRate)), hopSamples = max(1, Int(hop * sampleRate))
+        let minSamples = minimum.isFinite && minimum > 0 ? Int(minimum * sampleRate) : 0
         var buffer: [Int16] = []
         var offset = 0   // sample index of buffer[0] in the file
+        var skipSamples = 0
         var pieces: [MediaPiece] = []
         func emit(_ count: Int) throws {
             let slice = buffer[0..<count]
@@ -38,22 +42,44 @@ extension AudioExtractor {
         while let sampleBuffer = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
-            guard length >= 2 else { continue }   // an empty buffer has no base address to copy into
-            var chunk = [Int16](repeating: 0, count: length / 2)
-            _ = chunk.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length,
-                                                                          destination: $0.baseAddress!) }
-            buffer.append(contentsOf: chunk)
+            let sampleCount = length / 2
+            guard sampleCount > 0 else { continue }   // an empty buffer has no base address to copy into
+            let copyBytes = sampleCount * 2
+            var chunk = [Int16](repeating: 0, count: sampleCount)
+            var status: OSStatus = -1
+            chunk.withUnsafeMutableBytes { dst in
+                if let base = dst.baseAddress {
+                    status = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: copyBytes, destination: base)
+                }
+            }
+            guard status == kCMBlockBufferNoErr else { continue }
+            if skipSamples >= chunk.count {
+                skipSamples -= chunk.count
+                continue
+            }
+            if skipSamples > 0 {
+                buffer.append(contentsOf: chunk[skipSamples...])
+                skipSamples = 0
+            } else {
+                buffer.append(contentsOf: chunk)
+            }
             while buffer.count >= windowSamples {
                 try emit(windowSamples)
-                buffer.removeFirst(hopSamples)
                 offset += hopSamples
+                if hopSamples <= buffer.count {
+                    buffer.removeFirst(hopSamples)
+                } else {
+                    skipSamples = hopSamples - buffer.count
+                    buffer.removeAll(keepingCapacity: true)
+                }
             }
         }
         if reader.status == .failed { throw reader.error ?? ExtractError.unreadable("audio decoding failed") }
         // The tail: new audio beyond the previous window's overlap, or the whole file if it was shorter than a window.
-        let alreadyCovered = offset == 0 ? 0 : windowSamples - hopSamples
-        if buffer.count - alreadyCovered >= Int(minimum * sampleRate) { try emit(buffer.count) }
-        return (pieces, duration.isFinite ? duration : Double(offset + buffer.count) / sampleRate)
+        let alreadyCovered = offset == 0 ? 0 : max(0, windowSamples - hopSamples)
+        if buffer.count - alreadyCovered >= minSamples { try emit(buffer.count) }
+        let decodedSamples = max(0, offset - skipSamples + buffer.count)
+        return (pieces, duration.isFinite && duration > 0 ? duration : Double(decodedSamples) / sampleRate)
     }
 }
 
@@ -66,8 +92,9 @@ extension VideoExtractor {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
         let hasAudio = !(try await asset.loadTracks(withMediaType: .audio)).isEmpty
-        guard duration.isFinite, duration > 0, !(try await asset.loadTracks(withMediaType: .video)).isEmpty
-        else { return ([], duration.isFinite ? duration : 0, hasAudio) }
+        guard interval.isFinite, interval > 0, maxFrames > 0, maxPixel > 0,
+              duration.isFinite, duration > 0, !(try await asset.loadTracks(withMediaType: .video)).isEmpty
+        else { return ([], duration.isFinite && duration > 0 ? duration : 0, hasAudio) }
 
         let step = max(interval, duration / Double(maxFrames))
         let generator = AVAssetImageGenerator(asset: asset)
@@ -83,27 +110,51 @@ extension VideoExtractor {
         var frames: [MediaPiece] = []
         var lastHash: UInt64?
         for await result in generator.images(for: times) {
-            guard case let .success(_, image, actualTime) = result else { continue }
-            let hash = averageHash(image)
-            if let lastHash, (hash ^ lastHash).nonzeroBitCount <= 4 { continue }
-            lastHash = hash
-            let out = folder.appendingPathComponent(UUID().uuidString + ".jpg")
-            try ImageExtractor.write(image, to: out, png: false)
-            frames.append(MediaPiece(path: out.path, start: max(0, actualTime.seconds), end: duration))
+            guard case let .success(requestedTime, image, actualTime) = result else { continue }
+            let rawTime: Double
+            if actualTime.isNumeric, actualTime.seconds.isFinite {
+                rawTime = actualTime.seconds
+            } else if requestedTime.isNumeric, requestedTime.seconds.isFinite {
+                rawTime = requestedTime.seconds
+            } else {
+                rawTime = 0
+            }
+            let start = min(duration, max(0, rawTime))
+            let written: MediaPiece? = try autoreleasepool {
+                let hash = averageHash(image)
+                if let lastHash, (hash ^ lastHash).nonzeroBitCount <= 4 { return nil }
+                lastHash = hash
+                let out = folder.appendingPathComponent(UUID().uuidString + ".jpg")
+                try ImageExtractor.write(image, to: out, png: false)
+                return MediaPiece(path: out.path, start: start, end: duration)
+            }
+            if let written { frames.append(written) }
         }
         // Each kept frame stands for the stretch until the next kept frame.
-        for index in frames.indices.dropLast() { frames[index].end = frames[index + 1].start }
+        for index in frames.indices.dropLast() {
+            frames[index].end = max(frames[index].start, frames[index + 1].start)
+        }
         return (frames, duration, hasAudio)
     }
 
     /// The frame shown at `seconds`, its long side at most `pixels`, as a JPEG for a preview.
     static func frame(at seconds: Double, of url: URL, pixels: Int, to out: URL) async throws {
+        let at = seconds.isFinite ? max(0, seconds) : 0
+        let side = max(1, pixels)
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: pixels, height: pixels)
+        generator.maximumSize = CGSize(width: side, height: side)
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        let (image, _) = try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600))
+        let target = CMTime(seconds: at, preferredTimescale: 600)
+        let image: CGImage
+        do {
+            image = try await generator.image(at: target).image
+        } catch {
+            generator.requestedTimeToleranceBefore = .positiveInfinity
+            generator.requestedTimeToleranceAfter = .positiveInfinity
+            image = try await generator.image(at: target).image
+        }
         try ImageExtractor.write(image, to: out, png: false)
     }
 

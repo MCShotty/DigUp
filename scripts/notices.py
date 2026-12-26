@@ -4,12 +4,16 @@ the libraries' own license files (llama.cpp's and PDFium's from Vendor/, ffmpeg'
 ffmpeg scripts/build-ffmpeg.sh makes, Swift's from the toolchain or scripts/licenses), and of every Rust crate the app
 is built from (Cargo's own record of them, normal dependencies only: build tools and macros don't end up in the app).
 
-    scripts/notices.py linux|windows <out.txt>
+    scripts/notices.py linux|windows <out.txt> [--target <rust-triple>]
 
 Run it from the packaging scripts, after scripts/fetch-vendor.sh, scripts/build-llama.sh and scripts/build-ffmpeg.sh.
 It stops if a license it needs is missing: the packages don't go out without their notices.
 """
+import argparse
+from email.parser import Parser
 import json
+import os
+import platform as py_platform
 import re
 import shutil
 import subprocess
@@ -20,6 +24,9 @@ ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / "Vendor"
 RULE = "=" * 80
 LICENSE_FILE = re.compile(r"(?i)^(licen[cs]e|copying|copyright|notice|unlicense)([-_.].*)?$")
+NPU_LICENSE_FILE = re.compile(
+    r"(?i)^(licen[cs]e|copying|copyright|notice|unlicense|third[-_]party[-_a-z0-9]*)([-_.].*)?$"
+)
 
 
 def read(path):
@@ -69,10 +76,39 @@ def miniz_license():
     sys.exit("notices: Vendor/miniz/LICENSE is missing (run scripts/fetch-vendor.sh)")
 
 
-def rust_crates(platform):
+def llama_licenses():
+    """Read llama.cpp's LICENSE and bundled licenses from Vendor/llama/licenses first (so Vendor/llama can be cached
+    without Vendor/llama.cpp), falling back to LLAMA_SOURCE or Vendor/llama.cpp."""
+    cached = VENDOR / "llama" / "licenses"
+    if (cached / "LICENSE").is_file():
+        extras = [path for path in sorted(cached.glob("*")) if path.is_file() and path.name != "LICENSE"]
+        return need(cached / "LICENSE"), extras
+    candidates = []
+    env_source = os.environ.get("LLAMA_SOURCE")
+    if env_source:
+        candidates.append(Path(env_source))
+    candidates.append(VENDOR / "llama.cpp")
+    for source in candidates:
+        if (source / "LICENSE").is_file():
+            extras = [path for path in sorted((source / "licenses").glob("*")) if path.is_file()]
+            return need(source / "LICENSE"), extras
+    return need(cached / "LICENSE"), []
+
+
+def default_rust_target(os_name, machine=None):
+    arch = (machine or py_platform.machine()).lower()
+    rust_arch = "aarch64" if arch in ("aarch64", "arm64") else "x86_64"
+    if os_name == "linux":
+        return f"{rust_arch}-unknown-linux-gnu"
+    if os_name == "windows":
+        return f"{rust_arch}-pc-windows-msvc"
+    sys.exit(f"notices: unsupported platform {os_name!r}")
+
+
+def rust_crates(os_name, target=None):
     """The crates in the app's binary for the platform: Cargo's resolve graph from the app, through normal
     dependencies, without proc-macro crates (they run while compiling)."""
-    target = {"linux": "x86_64-unknown-linux-gnu", "windows": "x86_64-pc-windows-msvc"}[platform]
+    target = target or default_rust_target(os_name)
     metadata = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
         cwd=ROOT / "shell/src-tauri", check=True, capture_output=True, encoding="utf-8").stdout)
@@ -96,8 +132,8 @@ def rust_crates(platform):
     return sorted((packages[i] for i in seen), key=lambda package: (package["name"], package["version"]))
 
 
-def rust_section(platform):
-    crates = rust_crates(platform)
+def rust_section(os_name, target=None):
+    crates = rust_crates(os_name, target=target)
     by_text = {}   # a license file's text, its spacing aside → the text and the crates that ship it (printed once)
     without = []
     for crate in crates:
@@ -126,15 +162,162 @@ def rust_section(platform):
     return "\n".join(parts)
 
 
+def _find_cpython_license(worker_dir):
+    candidates = [
+        worker_dir / "python" / "LICENSE.txt",
+        worker_dir / "python" / "Lib" / "LICENSE.txt",
+        *sorted((worker_dir / "python").glob("lib/python*/LICENSE.txt")),
+        *sorted((worker_dir / "python").glob("cpython-*/LICENSE.txt")),
+        *sorted((worker_dir / "python").glob("cpython-*/Lib/LICENSE.txt")),
+        *sorted((worker_dir / "python").glob("cpython-*/lib/python*/LICENSE.txt")),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return read(path)
+    return None
+
+
+def _npu_site_packages(worker_dir):
+    dirs = [
+        worker_dir / "python" / "Lib" / "site-packages",
+        *sorted((worker_dir / "python").glob("lib/python*/site-packages")),
+        worker_dir / ".venv" / "Lib" / "site-packages",
+        *sorted((worker_dir / ".venv").glob("lib/python*/site-packages")),
+    ]
+    seen = set()
+    result = []
+    for path in dirs:
+        if path.is_dir():
+            key = path.resolve()
+            if key not in seen:
+                seen.add(key)
+                result.append(path)
+    return result
+
+
+def _dist_license_files(dist_info):
+    files = [
+        path for path in sorted(dist_info.iterdir())
+        if path.is_file() and NPU_LICENSE_FILE.match(path.name)
+    ]
+    for subdir_name in ("licenses", "license_files"):
+        subdir = dist_info / subdir_name
+        if subdir.is_dir():
+            files.extend(path for path in sorted(subdir.rglob("*")) if path.is_file())
+    return files
+
+
+def npu_worker_sections(worker_dir):
+    """Notices for the optional bundled Intel NPU worker (standalone CPython + OpenVINO Python packages)."""
+    if not ((worker_dir / "python").is_dir() or (worker_dir / ".venv").is_dir()):
+        return []
+
+    cpython_text = _find_cpython_license(worker_dir) or (
+        "Licensed under the Python Software Foundation License Version 2 (PSF-2.0, "
+        "https://docs.python.org/3/license.html)."
+    )
+    sections = [
+        section(
+            "CPython 3.12 (https://www.python.org), standalone Python runtime for the bundled Intel NPU worker "
+            "(PSF-2.0)",
+            cpython_text,
+        )
+    ]
+
+    dists = {}
+    for site_dir in _npu_site_packages(worker_dir):
+        for dist_info in sorted(site_dir.glob("*.dist-info")):
+            if not dist_info.is_dir():
+                continue
+            meta_path = dist_info / "METADATA"
+            msg = Parser().parsestr(read(meta_path)) if meta_path.is_file() else None
+            name = (msg.get("Name") if msg else None) or dist_info.name.split("-", 1)[0]
+            version = (msg.get("Version") if msg else None) or ""
+            key = (name.lower(), version)
+            if key in dists:
+                continue
+            raw_license = ""
+            if msg:
+                raw_license = (msg.get("License-Expression") or msg.get("License") or "").strip()
+            inline_license_text = None
+            if "\n" in raw_license or len(raw_license) > 120:
+                inline_license_text = raw_license
+                short_license = "see its license below"
+            else:
+                short_license = raw_license or "see its files"
+            source = ""
+            if msg:
+                home = (msg.get("Home-page") or "").strip()
+                if home and home.upper() != "UNKNOWN":
+                    source = home
+                else:
+                    for entry in msg.get_all("Project-URL") or []:
+                        _, _, url = entry.partition(",")
+                        url = url.strip()
+                        if url.startswith(("http://", "https://")):
+                            source = url
+                            break
+            if not source:
+                source = f"https://pypi.org/project/{name}/"
+            dists[key] = (name, version, short_license, source, _dist_license_files(dist_info), inline_license_text)
+
+    by_text = {}
+    without = []
+    for key in sorted(dists):
+        name, version, short_license, source, files, inline_text = dists[key]
+        label = f"{name} {version} ({short_license})".strip()
+        texts = [read(path) for path in files if read(path)]
+        if not texts and inline_text:
+            texts = [inline_text]
+        if not texts:
+            without.append((label, source))
+        for text in texts:
+            labels = by_text.setdefault(" ".join(text.split()), (text, []))[1]
+            if label not in labels:
+                labels.append(label)
+
+    parts = [
+        RULE,
+        "Intel NPU embedding worker Python packages (OpenVINO, tokenizers, NumPy, Pillow and dependencies)",
+        RULE,
+        "",
+        "When bundled with the Intel NPU worker, DigUp ships Intel OpenVINO "
+        "(https://github.com/openvinotoolkit/openvino, Apache-2.0), Hugging Face tokenizers "
+        "(https://github.com/huggingface/tokenizers, Apache-2.0), NumPy (https://numpy.org, BSD-3-Clause), "
+        "Pillow (https://python-pillow.org, MIT-CMU), and their Python dependencies under helper/npu-worker/. "
+        "The license files bundled by those packages follow; a text several packages share is printed once, after "
+        "their names.",
+        "",
+    ]
+    for text, labels in sorted(by_text.values(), key=lambda item: item[1][0].lower()):
+        parts += ["-" * 80, *labels, "-" * 80, "", text, ""]
+    if without:
+        parts += [
+            "-" * 80,
+            "Bundled Python packages without a separate license file in their distribution metadata:",
+            "-" * 80,
+            "",
+        ]
+        for label, source in without:
+            parts += [f"{label}: source {source}"]
+        parts += [""]
+    sections.append("\n".join(parts))
+    return sections
+
+
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("linux", "windows"):
-        sys.exit(__doc__)
-    platform, out = sys.argv[1], Path(sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("platform", choices=("linux", "windows"))
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--target", help="Rust target triple for cargo metadata (default: derived from host arch)")
+    args = parser.parse_args()
+
+    os_name, out = args.platform, args.out
     ffmpeg, dav1d = build_ffmpeg_versions()
-    llama = VENDOR / "llama.cpp"
+    llama_license, llama_extra = llama_licenses()
     pdfium = VENDOR / "pdfium"
     ffmpeg_licenses = VENDOR / "ffmpeg/licenses"
-    windows = platform == "windows"
+    windows = os_name == "windows"
 
     parts = [
         "DigUp for Windows and Linux includes code from these projects, under their own licenses. Thank you.",
@@ -146,8 +329,8 @@ def main():
         section("DigUp", need(ROOT / "LICENSE")),
         section("llama.cpp and ggml (https://github.com/ggml-org/llama.cpp), the embedding runtime, with one small "
                 "change in scripts/llama.cpp-no-logits.patch",
-                need(llama / "LICENSE"),
-                *[f"{path.name}:\n\n{read(path)}" for path in sorted((llama / "licenses").glob("*")) if path.is_file()]),
+                llama_license,
+                *[f"{path.name}:\n\n{read(path)}" for path in llama_extra]),
         section("Vulkan headers (https://github.com/KhronosGroup/Vulkan-Headers), compiled into ggml's Vulkan backend",
                 "Copyright 2015-2026 The Khronos Group Inc. Licensed under the Apache License, Version 2.0 or the MIT "
                 "License, at your option (texts of both are in this file)."),
@@ -181,13 +364,7 @@ def main():
         section("ICU (https://icu.unicode.org), in Swift's Foundation and in PDFium (the same license, printed with "
                 "PDFium's above)", need(pdfium / "licenses/icu.txt")),
     ]
-    if (ROOT / "shell/src-tauri/helper/npu-worker/.venv").is_dir():
-        parts += [
-            section("Google AI Edge LiteRT-LM (https://github.com/google-ai-edge/LiteRT-LM) and "
-                    "Intel OpenVINO (https://github.com/openvinotoolkit/openvino), optional Intel NPU embedding worker",
-                    "Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). "
-                    "Bundled Python packages carry their own license metadata in helper/npu-worker/.venv."),
-        ]
+    parts += npu_worker_sections(ROOT / "shell/src-tauri/helper/npu-worker")
     if windows:
         parts += [section("Microsoft Visual C++ runtime and WebView2",
                           "DigUp's helper ships Microsoft's Visual C++ runtime libraries, which their license allows "
@@ -200,7 +377,7 @@ def main():
                           "its copyright file in usr/share/doc inside the AppImage. "
                           "Their source is Ubuntu's: https://packages.ubuntu.com/jammy. The .deb uses your system's "
                           "own copies instead.")]
-    parts.append(rust_section(platform))
+    parts.append(rust_section(os_name, target=args.target))
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")
     print(f"{out}: {out.stat().st_size // 1024} KB")
 

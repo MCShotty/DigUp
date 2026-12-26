@@ -22,6 +22,38 @@ if [[ -n "${APPCAST:-}" ]]; then
     exit 1
   fi
 fi
+STAGE=""
+cleanup() {
+  if [[ -n "$STAGE" ]]; then
+    rm -rf "$STAGE"
+  fi
+}
+trap cleanup EXIT
+
+notarize() {
+  local target="$1"
+  local result parsed status sub_id
+  result=$(xcrun notarytool submit "$target" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)
+  echo "$result"
+  parsed=$(python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+print(data.get("status") or "")
+print(data.get("id") or "")
+' "$result")
+  {
+    IFS= read -r status || true
+    IFS= read -r sub_id || true
+  } <<< "$parsed"
+  if [[ "$status" != "Accepted" ]]; then
+    echo "notarization failed for $target (status=${status:-unknown}, id=${sub_id:-unknown})" >&2
+    if [[ -n "${sub_id:-}" ]]; then
+      xcrun notarytool log "$sub_id" --keychain-profile "$NOTARY_PROFILE" >&2 || true
+    fi
+    exit 1
+  fi
+}
+
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
@@ -30,9 +62,9 @@ codesign --verify --strict --deep --verbose=2 "$APP"
 
 # The app itself is notarized and stapled first, so a copy dragged out of the DMG passes Gatekeeper offline too.
 ditto -c -k --keepParent "$APP" "$OUT/DigUp.zip"
-xcrun notarytool submit "$OUT/DigUp.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+notarize "$OUT/DigUp.zip"
 xcrun stapler staple "$APP"
-rm "$OUT/DigUp.zip"
+rm -f "$OUT/DigUp.zip"
 
 # The DMG: the app beside a link to /Applications. Signed, notarized and stapled as well.
 STAGE="$OUT/dmg"
@@ -42,8 +74,9 @@ ln -s /Applications "$STAGE/Applications"
 DMG="$OUT/DigUp-$VERSION.dmg"
 hdiutil create -quiet -volname "DigUp" -srcfolder "$STAGE" -fs HFS+ -format ULFO -ov "$DMG"
 rm -rf "$STAGE"
+STAGE=""
 codesign --force --sign "$SIGN_ID" --timestamp "$DMG"
-xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+notarize "$DMG"
 xcrun stapler staple "$DMG"
 
 spctl --assess --type execute --verbose=2 "$APP"

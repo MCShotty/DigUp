@@ -53,15 +53,15 @@ def main():
         if not signature.is_file():
             sys.exit(f"update-feed: {package.name} has no {signature.name}: build the packages with the signing key")
         versions.add(pattern.match(package.name)["version"])
-        platforms[key] = {"package": package.name, "signature": signature.read_text().strip()}
+        platforms[key] = {"package": package.name, "signature": signature.read_text(encoding="utf-8").strip()}
     if not platforms:
         sys.exit(f"update-feed: no package in {folder} (an installer or an AppImage, with its .sig)")
     if len(versions) != 1:
         sys.exit(f"update-feed: the packages are of different versions: {sorted(versions)}")
     version = versions.pop()
     tag = args.tag or f"v{version}"
-    base = os.environ.get("DOWNLOAD_BASE", f"https://github.com/ARahim3/DigUp/releases/download/{tag}/")
-    notes = Path(args.notes).read_text().strip() if args.notes else ""
+    base = os.environ.get("DOWNLOAD_BASE", f"https://github.com/ARahim3/DigUp/releases/download/{tag}/").rstrip("/") + "/"
+    notes = Path(args.notes).read_text(encoding="utf-8").strip() if args.notes else ""
     date = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     def feed(keys):
@@ -78,7 +78,7 @@ def main():
         written["latest"] = out / "latest.json"
     for name, path in written.items():
         keys = list(platforms) if name == "latest" else [name]
-        path.write_text(json.dumps(feed(keys), indent=2, ensure_ascii=False) + "\n")
+        path.write_text(json.dumps(feed(keys), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"{path}: DigUp {version}, " + ", ".join(f"{key} → {base + platforms[key]['package']}" for key in keys))
 
 

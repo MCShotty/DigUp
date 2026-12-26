@@ -16,7 +16,7 @@ on:
         description: Branch or tag to build
         default: main
       bundle_npu:
-        description: Bundle the LiteRT-LM + OpenVINO Intel NPU Python worker
+        description: Bundle the OpenVINO Intel NPU Python worker
         type: boolean
         default: false
 
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: packages-${{ github.ref }}
+  group: packages-${{ github.ref }}-${{ inputs.ref || '' }}-${{ inputs.bundle_npu || false }}
   cancel-in-progress: true
 
 jobs:
@@ -46,50 +46,94 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: swift-cache
+        with:
+          path: ${{ runner.temp }}/swift
+          key: swift-ubuntu2204-6.4.0-RELEASE
       - name: Swift
         run: |
-          version=6.4.0
-          url=https://download.swift.org/swift-$version-release/ubuntu2204/swift-$version-RELEASE/swift-$version-RELEASE-ubuntu22.04.tar.gz
-          curl -fsSL -o swift.tar.gz "$url"
-          curl -fsSL -o swift.tar.gz.sig "$url.sig"
-          curl -fsSL --compressed https://www.swift.org/keys/all-keys.asc | gpg --quiet --import
-          gpg --verify swift.tar.gz.sig swift.tar.gz
-          mkdir -p "$RUNNER_TEMP/swift"
-          tar -xzf swift.tar.gz -C "$RUNNER_TEMP/swift" --strip-components 1
-          rm swift.tar.gz swift.tar.gz.sig
+          if [ "${{ steps.swift-cache.outputs.cache-hit }}" != "true" ]; then
+            version=6.4.0
+            url=https://download.swift.org/swift-$version-release/ubuntu2204/swift-$version-RELEASE/swift-$version-RELEASE-ubuntu22.04.tar.gz
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o swift.tar.gz "$url"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o swift.tar.gz.sig "$url.sig"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --compressed https://www.swift.org/keys/all-keys.asc | gpg --quiet --import
+            gpg --verify swift.tar.gz.sig swift.tar.gz
+            mkdir -p "$RUNNER_TEMP/swift"
+            tar -xzf swift.tar.gz -C "$RUNNER_TEMP/swift" --strip-components 1
+            rm -f swift.tar.gz swift.tar.gz.sig
+          fi
           echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
       - name: Rust and Node
         run: |
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y -q --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           # Node runs Tauri's CLI (Ubuntu 22.04's own Node is too old for it).
           node=node-v24.20.0-linux-x64
-          curl -fsSL -o "$RUNNER_TEMP/node.tar.xz" "https://nodejs.org/dist/v24.20.0/$node.tar.xz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/node.tar.xz" "https://nodejs.org/dist/v24.20.0/$node.tar.xz"
           echo "2f2c0da162318f0de47665410c7c8c2ed3d36c8f3105de4bbc61176c70a7cbf2  $RUNNER_TEMP/node.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/node.tar.xz"
           echo "$RUNNER_TEMP/$node/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vulkan-cache
+        with:
+          path: ${{ runner.temp }}/1.4.363.0
+          key: vulkan-linux-x64-1.4.363.0
       - name: Vulkan SDK
         # Its shader compiler and headers (Ubuntu 22.04 has no glslc); the backend loads the system's Vulkan at run time.
         run: |
           version=1.4.363.0
-          curl -fsSL -o "$RUNNER_TEMP/vulkansdk.tar.xz" \
-            "https://sdk.lunarg.com/sdk/download/$version/linux/vulkansdk-linux-x86_64-$version.tar.xz"
-          echo "197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43  $RUNNER_TEMP/vulkansdk.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/vulkansdk.tar.xz" -C "$RUNNER_TEMP"
-          rm "$RUNNER_TEMP/vulkansdk.tar.xz"
+          if [ "${{ steps.vulkan-cache.outputs.cache-hit }}" != "true" ]; then
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/vulkansdk.tar.xz" \
+              "https://sdk.lunarg.com/sdk/download/$version/linux/vulkansdk-linux-x86_64-$version.tar.xz"
+            echo "197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43  $RUNNER_TEMP/vulkansdk.tar.xz" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/vulkansdk.tar.xz" -C "$RUNNER_TEMP"
+            rm -f "$RUNNER_TEMP/vulkansdk.tar.xz"
+          fi
           sdk=$RUNNER_TEMP/$version/x86_64
           echo "VULKAN_SDK=$sdk" >> "$GITHUB_ENV"
           echo "CMAKE_PREFIX_PATH=$sdk:$sdk/lib/VulkanLoader" >> "$GITHUB_ENV"
           echo "$sdk/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          path: |
+            Vendor/sqlite
+            Vendor/stb
+            Vendor/miniz
+            Vendor/pdfium
+            Vendor/VENDOR
+          key: vendor-linux-x64-${{ hashFiles('scripts/fetch-vendor.sh', 'scripts/vendor-checksums.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
           path: Vendor/ffmpeg
           key: ffmpeg-linux-${{ hashFiles('scripts/build-ffmpeg.sh') }}
-      - name: uv (Intel NPU worker)
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Vendor/llama
+          key: llama-linux-vulkan-1.4.363.0-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/static
+          key: swift-static-linux-6.4.0-${{ hashFiles('Package.swift', 'scripts/fetch-vendor.sh', 'scripts/build-llama.sh') }}
+          restore-keys: |
+            swift-static-linux-6.4.0-
+      - name: Rust version
+        id: rustc
+        run: echo "version=$(rustc -V | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            shell/src-tauri/target
+          key: cargo-pkg-linux-${{ steps.rustc.outputs.version }}-${{ hashFiles('shell/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-pkg-linux-${{ steps.rustc.outputs.version }}-
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         if: ${{ inputs.bundle_npu }}
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1   # Tauri's AppImage tools are AppImages, and a container has no FUSE
@@ -100,13 +144,37 @@ jobs:
           scripts/fetch-vendor.sh
           scripts/build-llama.sh
           scripts/package-linux.sh
-      - name: Check the glibc asked for
+      - name: Check the glibc and libstdc++ asked for
+        shell: bash
         run: |
-          # ffmpeg and ffprobe are static: objdump has nothing to say about them.
-          newest=$( (objdump -T shell/src-tauri/target/release/digup-shell shell/src-tauri/helper/* 2>/dev/null || true) |
-            grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-          echo "newest glibc version asked for: $newest"
-          [ -n "$newest" ] && [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
+          # Inspect every dynamically linked ELF binary/shared object under shell/src-tauri/helper (including any bundled
+          # NPU Python extensions) and digup-shell without swallowing real objdump errors.
+          mapfile -d '' dyn_elfs < <(
+            find shell/src-tauri/target/release/digup-shell shell/src-tauri/helper -type f -print0 |
+            python3 -c '
+          import subprocess, sys
+          paths = [p for p in sys.stdin.buffer.read().split(b"\0") if p]
+          elfs = []
+          for raw in paths:
+              p = raw.decode("utf-8", "surrogateescape")
+              with open(p, "rb") as f:
+                  if f.read(4) == b"\x7fELF":
+                      elfs.append(p)
+          for p in elfs:
+              desc = subprocess.check_output(["file", "-b", p], text=True)
+              if "dynamically linked" in desc:
+                  sys.stdout.buffer.write(p.encode("utf-8", "surrogateescape") + b"\0")
+          ')
+          (( ${#dyn_elfs[@]} > 0 ))
+          syms=$(objdump -T "${dyn_elfs[@]}")
+          newest_glibc=$(printf '%s\n' "$syms" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)
+          newest_glibcxx=$(printf '%s\n' "$syms" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1 || true)
+          echo "newest glibc version asked for: ${newest_glibc:-none}"
+          echo "newest libstdc++ version asked for: ${newest_glibcxx:-none}"
+          [ -n "$newest_glibc" ] && [ "$(printf '%s\n' "$newest_glibc" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
+          if [ -n "$newest_glibcxx" ]; then
+            [ "$(printf '%s\n' "$newest_glibcxx" GLIBCXX_3.4.30 | sort -V | tail -1)" = GLIBCXX_3.4.30 ]
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: DigUp-linux-x64
@@ -129,11 +197,12 @@ jobs:
       # WebKit's web processes sandbox themselves with bubblewrap, whose namespaces Docker's default seccomp profile
       # refuses inside a container; on a desktop they're sandboxed as usual.
       WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: 1
+      DIGUP_EXPECT_BUNDLE_NPU: ${{ inputs.bundle_npu && '1' || '0' }}
     steps:
       - name: Tools
         run: |
           apt-get update -q
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates xvfb xauth dbus
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates xvfb xauth dbus jq
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
@@ -164,14 +233,22 @@ jobs:
         # Signed with the repository's key (once its secrets are set), the AppImage's signature must match the public key
         # installed copies check updates with (tauri.conf.json), or no update could ever be installed.
         if: matrix.image == 'ubuntu:24.04'
+        shell: bash
         run: |
-          signature=$(ls packages/appimage/*.AppImage.sig 2> /dev/null || true)
-          if [ -z "$signature" ]; then
+          shopt -s nullglob
+          sigs=(packages/appimage/*.AppImage.sig)
+          shopt -u nullglob
+          if (( ${#sigs[@]} == 0 )); then
             echo "not signed: the update signing key isn't in the repository's secrets"
             exit 0
           fi
+          if (( ${#sigs[@]} != 1 )); then
+            echo "expected 1 .AppImage.sig, found ${#sigs[@]}" >&2
+            exit 1
+          fi
+          signature=${sigs[0]}
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends minisign
-          sed -n 's/.*"pubkey": "\([^"]*\)".*/\1/p' shell/src-tauri/tauri.conf.json | base64 -d > "$RUNNER_TEMP/update.pub"
+          jq -er '.plugins.updater.pubkey' shell/src-tauri/tauri.conf.json | base64 -d > "$RUNNER_TEMP/update.pub"
           base64 -d "$signature" > "$RUNNER_TEMP/update.minisig"
           minisign -V -p "$RUNNER_TEMP/update.pub" -m "${signature%.sig}" -x "$RUNNER_TEMP/update.minisig"
 
@@ -206,24 +283,95 @@ jobs:
         with:
           swift-version: swift-6.4.0-release
           swift-build: 6.4.0-RELEASE
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: MSVC developer environment
+        # Invokes vswhere + vcvars64.bat directly instead of ilammy/msvc-dev-cmd (still on deprecated Node.js 20).
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with C++ x64 tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $bat = Join-Path $env:RUNNER_TEMP "vcvars64-export.cmd"
+          "@echo off`r`ncall `"$vcvars`" 1>&2 || exit /b 1`r`nset" | Set-Content -Path $bat -Encoding ascii
+          $lines = & $bat
+          Remove-Item -LiteralPath $bat -Force -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat exited $LASTEXITCODE" }
+          foreach ($line in $lines) {
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $k = $line.Substring(0, $idx)
+            $v = $line.Substring($idx + 1)
+            $ku = $k.ToUpperInvariant()
+            if ($ku -eq 'PROMPT') { continue }
+            if ($before.ContainsKey($ku) -and $before[$ku] -eq $v) { continue }
+            if ($ku -eq 'PATH') {
+              $oldSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+              foreach ($p in ($before['PATH'] -split ';')) { if ($p) { [void]$oldSet.Add($p) } }
+              $added = @($v -split ';' | Where-Object { $_ -and -not $oldSet.Contains($_) })
+              if ($added.Count -gt 0) {
+                $added | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            } else {
+              $eof = "EOF_$([guid]::NewGuid().ToString('N'))"
+              @("$k<<$eof", $v, $eof) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vulkan-cache
+        with:
+          path: C:\VulkanSDK\1.4.363.0
+          key: vulkan-windows-x64-1.4.363.0
       - name: Vulkan SDK
         shell: bash
         run: |
           version=1.4.363.0
-          temp=$(cygpath -u "$RUNNER_TEMP")
-          curl -fsSL -o "$temp/vulkansdk.exe" \
-            "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
-          echo "94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141  $temp/vulkansdk.exe" | sha256sum -c -
-          "$temp/vulkansdk.exe" --root "C:\\VulkanSDK\\$version" --accept-licenses --default-answer --confirm-command install
+          if [ "${{ steps.vulkan-cache.outputs.cache-hit }}" != "true" ]; then
+            temp=$(cygpath -u "$RUNNER_TEMP")
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$temp/vulkansdk.exe" \
+              "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
+            echo "94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141  $temp/vulkansdk.exe" | sha256sum -c -
+            "$temp/vulkansdk.exe" --root "C:\\VulkanSDK\\$version" --accept-licenses --default-answer --confirm-command install
+            rm -f "$temp/vulkansdk.exe"
+          fi
           echo "VULKAN_SDK=C:\\VulkanSDK\\$version" >> "$GITHUB_ENV"
           echo "C:\\VulkanSDK\\$version\\Bin" >> "$GITHUB_PATH"
-      - name: uv (Intel NPU worker)
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            Vendor/sqlite
+            Vendor/stb
+            Vendor/miniz
+            Vendor/pdfium
+            Vendor/VENDOR
+          key: vendor-windows-x64-${{ hashFiles('scripts/fetch-vendor.sh', 'scripts/vendor-checksums.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Vendor/llama
+          key: llama-windows-vulkan-1.4.363.0-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swift-pkg-windows-6.4.0-${{ hashFiles('Package.swift', 'scripts/fetch-vendor.sh', 'scripts/build-llama.sh') }}
+          restore-keys: |
+            swift-pkg-windows-6.4.0-
+      - name: Rust version
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc -V | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            shell/src-tauri/target
+          key: cargo-pkg-windows-${{ steps.rustc.outputs.version }}-${{ hashFiles('shell/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-pkg-windows-${{ steps.rustc.outputs.version }}-
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         if: ${{ inputs.bundle_npu }}
-        shell: pwsh
-        run: |
-          irm https://astral.sh/uv/install.ps1 | iex
-          echo "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build
         shell: bash
         run: |
@@ -236,6 +384,93 @@ jobs:
           DIGUP_BUNDLE_NPU: ${{ inputs.bundle_npu && '1' || '0' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: The update signature
+        shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          shopt -s nullglob
+          sigs=(shell/src-tauri/target/release/bundle/nsis/*.exe.sig)
+          shopt -u nullglob
+          if (( ${#sigs[@]} == 0 )); then
+            if [[ "$HAS_SIGNING_KEY" == "true" ]]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY is set, but no Windows .exe.sig was created" >&2
+              exit 1
+            fi
+            echo "not signed: the update signing key isn't in the repository's secrets"
+            exit 0
+          fi
+          if (( ${#sigs[@]} != 1 )); then
+            echo "expected 1 .exe.sig, found ${#sigs[@]}" >&2
+            exit 1
+          fi
+          python=python3
+          python3 -c '' 2>/dev/null || python=python
+          "$python" - shell/src-tauri/tauri.conf.json "${sigs[0]}" <<'PY'
+          import base64, hashlib, json, os, subprocess, sys, tempfile
+
+          conf_path, sig_path = sys.argv[1], sys.argv[2]
+          exe_path = sig_path[:-4]
+          assert os.path.isfile(exe_path), f"missing signed artifact: {exe_path}"
+
+          with open(conf_path, encoding="utf-8") as f:
+              pub_b64 = json.load(f)["plugins"]["updater"]["pubkey"].strip()
+          pub_lines = base64.b64decode(pub_b64).decode("utf-8").splitlines()
+          pub_raw = base64.b64decode(pub_lines[1].strip())
+          assert len(pub_raw) == 42 and pub_raw[:2] == b"Ed", "invalid minisign public key"
+          pub_key_id, pub_key = pub_raw[2:10], pub_raw[10:42]
+
+          with open(sig_path, "rb") as f:
+              minisig_lines = base64.b64decode(f.read().strip()).decode("utf-8").splitlines()
+          assert len(minisig_lines) >= 4, "invalid minisign signature file"
+          sig_raw = base64.b64decode(minisig_lines[1].strip())
+          assert len(sig_raw) == 74, "invalid minisign signature payload length"
+          sig_alg, sig_key_id, sig_bytes = sig_raw[:2], sig_raw[2:10], sig_raw[10:74]
+          assert sig_alg in (b"ED", b"Ed"), f"unsupported minisign algorithm: {sig_alg!r}"
+          assert sig_key_id == pub_key_id, "signature key id does not match tauri.conf.json pubkey"
+          assert minisig_lines[2].startswith("trusted comment: "), "missing trusted comment line"
+          trusted_comment = minisig_lines[2][len("trusted comment: "):].encode("utf-8")
+          global_sig = base64.b64decode(minisig_lines[3].strip())
+          assert len(global_sig) == 64, "invalid global signature length"
+
+          spki_der = bytes.fromhex("302a300506032b6570032100") + pub_key
+          with tempfile.TemporaryDirectory() as td:
+              pub_der = os.path.join(td, "pub.der")
+              sig_bin = os.path.join(td, "sig.bin")
+              gsig_bin = os.path.join(td, "gsig.bin")
+              gmsg_bin = os.path.join(td, "gmsg.bin")
+              for path, data in (
+                  (pub_der, spki_der),
+                  (sig_bin, sig_bytes),
+                  (gsig_bin, global_sig),
+                  (gmsg_bin, sig_bytes + trusted_comment),
+              ):
+                  with open(path, "wb") as f:
+                      f.write(data)
+
+              if sig_alg == b"ED":
+                  h = hashlib.blake2b(digest_size=64)
+                  with open(exe_path, "rb") as ef:
+                      for chunk in iter(lambda: ef.read(1 << 20), b""):
+                          h.update(chunk)
+                  msg_path = os.path.join(td, "digest.bin")
+                  with open(msg_path, "wb") as f:
+                      f.write(h.digest())
+              else:
+                  msg_path = exe_path
+
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_der, "-keyform", "DER",
+                   "-rawin", "-in", msg_path, "-sigfile", sig_bin],
+                  check=True,
+              )
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_der, "-keyform", "DER",
+                   "-rawin", "-in", gmsg_bin, "-sigfile", gsig_bin],
+                  check=True,
+              )
+          print(f"verified Windows update signature: {sig_path}")
+          PY
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: DigUp-windows-x64
@@ -248,4 +483,11 @@ jobs:
           key: embeddinggemma-2-q8_0-bfcd298-windows
       - name: The installer
         shell: bash
-        run: MODELS="$PWD/models" scripts/check-windows-package.sh shell/src-tauri/target/release/bundle/nsis/*-setup.exe
+        env:
+          DIGUP_EXPECT_BUNDLE_NPU: ${{ inputs.bundle_npu && '1' || '0' }}
+        run: |
+          shopt -s nullglob
+          installers=(shell/src-tauri/target/release/bundle/nsis/*-setup.exe)
+          shopt -u nullglob
+          (( ${#installers[@]} == 1 )) || { echo "expected 1 installer, found ${#installers[@]}" >&2; exit 1; }
+          MODELS="$PWD/models" scripts/check-windows-package.sh "${installers[0]}"

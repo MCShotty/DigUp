@@ -25,8 +25,11 @@ fi
 # Only an earlier run of this same copy is stopped: an installed DigUp in use keeps running.
 APP="${APP:-build.noindex/DigUp.app}"
 EXE="$(cd "$APP" && pwd -P)/Contents/MacOS/DigUp"
-for pid in $(pgrep -x DigUp); do
-  [[ "$(ps -o comm= -p "$pid")" == "$EXE" ]] && kill "$pid" && sleep 0.5
+for pid in $(pgrep -x DigUp || true); do
+  if [[ "$(ps -o comm= -p "$pid" 2>/dev/null || true)" == "$EXE" ]]; then
+    kill "$pid" 2>/dev/null || true
+    sleep 0.5
+  fi
 done
 ARGS=(-indexDir "$INDEX" -modelsDir "$MODELS" -defaultsSuite "$SUITE")
 if [[ -z "${ROOTS+set}" ]]; then

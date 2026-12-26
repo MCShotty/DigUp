@@ -99,6 +99,7 @@ nonisolated final class Engine: @unchecked Sendable {
     // indexQueue only
     private var helper: Process?
     private var helperInput: FileHandle?
+    private var helperGeneration = 0
     private var helperStarted = Date()
     private var helperOutput = Data()
     /// The folders changed while a helper ran: start a new one with them when it's gone.
@@ -116,6 +117,7 @@ nonisolated final class Engine: @unchecked Sendable {
     /// When a sync was last asked for that no helper has started yet; a helper that exits before doing it is
     /// restarted.
     private var syncWantedAt: Date?
+    private var codeSyncWantedAt: Date?
     private var lastSearcherRefresh = Date.distantPast
 
     /// Code search: the code index once code has been quiet this long (a file being edited changes on every save, a
@@ -130,6 +132,8 @@ nonisolated final class Engine: @unchecked Sendable {
     private var watchedSkips: [String] = []
     private var syncDebounce: DispatchWorkItem?
     private var codeWatcher: FolderWatcher?
+    private var watchedCodeRoots: [String] = []
+    private var watchedCodeSkips: [String] = []
     private var codeSyncDebounce: DispatchWorkItem?
     private var codeChangedSince: Date?
 
@@ -157,11 +161,13 @@ nonisolated final class Engine: @unchecked Sendable {
     // encoderQueue only
     private var encoder: EmbeddingWorker?
     private var encoderFailed = false
+    private var encoderFailedAt = Date.distantPast
+    private static let encoderRetryBackoff: TimeInterval = 30
     private var encoderIdleExit: DispatchWorkItem?
     private var vectorCache = QueryVectorCache(limit: 256)
 
-    // Any thread, under `lock`: the newest text typed, so embed-ahead requests that went stale are skipped.
-    private var newestTyped: String?
+    // Any thread, under `lock`: the newest text typed per caller ("panel", "window"), so stale embed-ahead requests are skipped.
+    private var newestTyped: [String: String] = [:]
 
     // Any thread, under `lock`
     private let lock = NSLock()
@@ -256,6 +262,7 @@ nonisolated final class Engine: @unchecked Sendable {
             }
             indexQueue.async { [self] in
                 pruneWanted = true
+                if roots.isEmpty { codeSyncWantedAt = nil }
                 // Off: the index goes once no helper has it open. On again before that: it stays (and is pruned).
                 deleteCodeIndex = roots.isEmpty && (wasOn || deleteCodeIndex)
                 if helper != nil {
@@ -287,6 +294,7 @@ nonisolated final class Engine: @unchecked Sendable {
         watchQueue.async { [self] in startWatching() }
         indexQueue.async { [self] in
             pruneWanted = true
+            if roots.isEmpty { syncWantedAt = nil }
             if helper != nil {
                 restartHelper = true
                 stopHelper()
@@ -299,7 +307,14 @@ nonisolated final class Engine: @unchecked Sendable {
     /// The model has finished downloading: index what's waiting, and meaning search may start.
     func modelArrived() {
         update { $0.waitingForModel = false }
-        encoderQueue.async { [self] in encoderFailed = false }
+        encoderQueue.async { [self] in
+            encoderFailed = false
+            encoderFailedAt = .distantPast
+            vectorCache.removeAll()
+        }
+        searchQueue.async { [self] in
+            warnedAboutSource = false
+        }
         indexQueue.async { [self] in requestSync() }
     }
 
@@ -310,8 +325,11 @@ nonisolated final class Engine: @unchecked Sendable {
             startWatchingCode()
         }
         indexQueue.async { [self] in
+            let wasRunning = helper != nil
             requestSync()
-            if hasCode { send("sync code") }
+            if hasCode {
+                if wasRunning { requestCodeSync() } else { codeSyncWantedAt = Date() }
+            }
         }
     }
 
@@ -394,16 +412,21 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // MARK: Indexing (in the helper process)
 
+    private static func spellings(_ folders: [URL]) -> [String] {
+        Set(folders.flatMap { [FolderWatcher.normalizePath($0.path),
+                               FolderWatcher.normalizePath(FolderSelection.realPath($0.path))] })
+            .sorted { $0.count > $1.count }
+    }
+
     /// Watches the chosen folders that are there (a missing one is picked up when a drive connects).
     private func startWatching() {
         watcher = nil
+        syncDebounce?.cancel()
+        syncDebounce = nil
         let (roots, excluded) = lock.withLock { (self.roots, self.excluded) }
         let present = roots.filter(AppSettings.isFolder)
-        func spellings(_ folders: [URL]) -> [String] {
-            Array(Set(folders.flatMap { [$0.path, FolderSelection.realPath($0.path)] }))
-        }
-        watchedRoots = spellings(present)
-        watchedSkips = spellings(excluded)
+        watchedRoots = Self.spellings(present)
+        watchedSkips = Self.spellings(excluded)
         guard !present.isEmpty else { return }
         watcher = FolderWatcher(paths: present.map(\.path), latency: 0.25, queue: watchQueue) { [weak self] changes in
             self?.foldersChanged(changes)
@@ -415,8 +438,12 @@ nonisolated final class Engine: @unchecked Sendable {
     private func startWatchingCode() {
         codeWatcher = nil
         codeSyncDebounce?.cancel()
+        codeSyncDebounce = nil
         codeChangedSince = nil
-        let present = lock.withLock { codeRoots }.filter(AppSettings.isFolder)
+        let (roots, excluded) = lock.withLock { (codeRoots, codeExcluded) }
+        let present = roots.filter(AppSettings.isFolder)
+        watchedCodeRoots = Self.spellings(present)
+        watchedCodeSkips = Self.spellings(excluded)
         guard !present.isEmpty else { return }
         codeWatcher = FolderWatcher(paths: present.map(\.path), latency: 2, queue: watchQueue) { [weak self] changes in
             self?.codeChanged(changes.map(\.path))
@@ -426,11 +453,15 @@ nonisolated final class Engine: @unchecked Sendable {
 
     /// FSEvents in the code folders, on watchQueue. Code that's being worked on changes all the time: the code index
     /// catches up once it's been quiet for `codeQuietSeconds` (or every `codeLongestWait` while it isn't). Changes
-    /// code search never reads (git's own files, builds, dependencies) don't count.
+    /// code search never reads (git's own files, builds, dependencies, excluded folders) don't count.
     private func codeChanged(_ paths: [String]) {
         let relevant = paths.filter { path in
-            !path.split(separator: "/").contains { part in
-                part.hasPrefix(".") || Self.codeNoise.contains(String(part))
+            guard FolderSelection.isSearched(path, folders: watchedCodeRoots, skipped: watchedCodeSkips) else {
+                return false
+            }
+            let relative = FolderWatcher.relativePath(of: path, under: watchedCodeRoots)
+            return !relative.split(separator: "/").contains { part in
+                part.hasPrefix(".") || Self.codeWatchedNoise.contains(String(part))
             }
         }
         guard !relevant.isEmpty else { return }
@@ -447,14 +478,13 @@ nonisolated final class Engine: @unchecked Sendable {
         watchQueue.asyncAfter(deadline: .now() + max(0, min(codeQuietSeconds, codeLongestWait - waited)), execute: work)
     }
 
-    /// Folders whose changes don't concern the code index (what `Rules` keeps code search out of, by name).
-    private static let codeNoise: Set<String> = [
+    /// Folders whose changes don't concern the code index (shared `Rules.codeSkippedFolderNames` plus package dirs).
+    private static let codeWatchedNoise: Set<String> = Rules.codeSkippedFolderNames.union([
         "node_modules", "bower_components", "venv", "site-packages", "__pycache__", "DerivedData", "Pods", "Carthage",
-        "vendor", "Vendor", "third_party", "build", "Build", "dist", "out", "target", "obj", "coverage", "wandb",
-        "mlruns", "lightning_logs",
-    ]
+    ])
 
     private func requestCodeSync() {
+        codeSyncWantedAt = Date()
         if helper != nil { send("sync code") } else { startHelper() }
     }
 
@@ -521,27 +551,41 @@ nonisolated final class Engine: @unchecked Sendable {
         process.environment = ProcessInfo.processInfo.environment.merging(["DIGUP_MODELS": modelsDirectory.path]) { $1 }
         process.qualityOfService = .utility
         let input = Pipe(), output = Pipe()
+        let stderrHandle = Self.appendingHandle(indexDirectory.appendingPathComponent("indexer.log"))
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = Self.appendingHandle(indexDirectory.appendingPathComponent("indexer.log"))
+        process.standardError = stderrHandle ?? FileHandle.nullDevice
+        helperGeneration += 1
+        let generation = helperGeneration
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            guard let self else { return }
-            indexQueue.async { self.received(data) }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                try? handle.close()
+            }
+            guard let self, !data.isEmpty else { return }
+            indexQueue.async { self.received(data, generation: generation) }
         }
         process.terminationHandler = { [weak self] process in
             let status = process.terminationStatus
             guard let self else { return }
-            indexQueue.async { self.helperExited(status: status) }
+            indexQueue.async { self.helperExited(status: status, generation: generation) }
         }
         do {
             try process.run()
         } catch {
+            output.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            try? stderrHandle?.close()
+            try? input.fileHandleForReading.close()
+            try? input.fileHandleForWriting.close()
+            try? output.fileHandleForReading.close()
+            try? output.fileHandleForWriting.close()
             log("indexer: can't start \(process.executableURL?.path ?? "the helper"): \(error)")
             update { $0.activity = .failed("Can't start indexing") }
             return
         }
+        try? stderrHandle?.close()   // child inherited its own descriptor
         helper = process
         helperInput = input.fileHandleForWriting
         helperStarted = Date()
@@ -578,7 +622,8 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func received(_ data: Data) {
+    private func received(_ data: Data, generation: Int) {
+        guard generation == helperGeneration else { return }
         helperOutput.append(data)
         while let newline = helperOutput.firstIndex(of: 0x0A) {
             let line = helperOutput[helperOutput.startIndex..<newline]
@@ -591,11 +636,14 @@ nonisolated final class Engine: @unchecked Sendable {
     private func handle(_ event: [String: Any]) {
         func int(_ key: String) -> Int { event[key] as? Int ?? 0 }
         if event["code"] as? Bool == true { return handleCode(event) }
+        let running = helper != nil
         switch event["event"] as? String {
         case "scanning":
-            update {
-                if case .failed = $0.activity { return }
-                $0.activity = .syncing
+            if running {
+                update {
+                    if case .failed = $0.activity { return }
+                    $0.activity = .syncing
+                }
             }
         case "sync":
             if let started = event["started"] as? Double, let wanted = syncWantedAt,
@@ -605,19 +653,23 @@ nonisolated final class Engine: @unchecked Sendable {
             applyCounts(event)
             if let leftOut = event["left_out"] as? [String: [String: Int]] { update { $0.leftOut = leftOut } }
             update { if case .syncing = $0.activity { $0.activity = .idle } }
-            if int("new") > 0 { update { $0.activity = .indexing(done: 0, total: int("new")) } }
+            if running, int("new") > 0 { update { $0.activity = .indexing(done: 0, total: int("new")) } }
             log("sync: \(int("added")) new · \(int("changed")) changed · \(int("moved")) moved · "
                 + "\(int("removed")) removed · \(int("unchanged")) unchanged in \(int("ms")) ms")
         case "file":
-            let (done, total) = (int("done"), int("total"))
-            update { $0.activity = .indexing(done: done, total: total) }
+            if running {
+                let (done, total) = (int("done"), int("total"))
+                update { $0.activity = .indexing(done: done, total: total) }
+            }
             if event["new"] as? Bool == true, let path = event["path"] as? String {
                 log(String(format: "index: %@ %@ in %.2f s", (path as NSString).lastPathComponent,
                            event["state"] as? String ?? "?", event["seconds"] as? Double ?? 0))
             }
             refreshSearcher(force: false)
         case "rest":
-            update { $0.activity = .finishing(done: int("done"), total: int("total"), files: int("files")) }
+            if running {
+                update { $0.activity = .finishing(done: int("done"), total: int("total"), files: int("files")) }
+            }
             refreshSearcher(force: false)
         case "summary":
             let states = (event["states"] as? [String: Int] ?? [:]).sorted { $0.key < $1.key }
@@ -667,15 +719,24 @@ nonisolated final class Engine: @unchecked Sendable {
     /// Events about the code index ("code": true).
     private func handleCode(_ event: [String: Any]) {
         func int(_ key: String) -> Int { event[key] as? Int ?? 0 }
+        let running = helper != nil
         switch event["event"] as? String {
         case "sync":
+            if let started = event["started"] as? Double, let wanted = codeSyncWantedAt,
+               started >= wanted.timeIntervalSince1970 {
+                codeSyncWantedAt = nil
+            }
             applyCounts(event)
             // New code is read right away only when the main index has nothing waiting; else it waits its turn.
-            if int("new") > 0, int("pending") == 0 { update { $0.code.indexing = .init(done: 0, total: int("new")) } }
+            if running, int("new") > 0, int("pending") == 0 {
+                update { $0.code.indexing = .init(done: 0, total: int("new")) }
+            }
             log("code sync: \(int("added")) new · \(int("changed")) changed · \(int("moved")) moved · "
                 + "\(int("removed")) removed · \(int("unchanged")) unchanged in \(int("ms")) ms")
         case "file":
-            update { $0.code.indexing = .init(done: int("done"), total: int("total")) }
+            if running {
+                update { $0.code.indexing = .init(done: int("done"), total: int("total")) }
+            }
             refreshCodeSearcher(force: false)
         case "summary":
             let states = (event["states"] as? [String: Int] ?? [:]).sorted { $0.key < $1.key }
@@ -726,9 +787,11 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func helperExited(status: Int32) {
-        helper = nil
+    private func helperExited(status: Int32, generation: Int) {
+        guard generation == helperGeneration else { return }
+        try? helperInput?.close()
         helperInput = nil
+        helper = nil
         log("indexer: exited (\(status)) after \(ms(since: helperStarted))")
         update {
             if case .indexing = $0.activity { $0.activity = .idle }
@@ -751,22 +814,27 @@ nonisolated final class Engine: @unchecked Sendable {
             // over and over, though, if something else is wrong.
             watchdogStops = watchdogStops.filter { Date().timeIntervalSince($0) < 600 } + [Date()]
             if watchdogStops.count <= 3 { startHelper() } else { log("indexer: stopped on files 4 times in 10 min") }
-        } else if syncWantedAt != nil, status == 0 {
+        } else if (syncWantedAt != nil || codeSyncWantedAt != nil), status == 0 {
             // A sync asked for while it was on its way out still has to happen.
             startHelper()
         }
     }
 
     /// New vectors reach the panel: reload the searcher's copy, at most every 2 s during a long pass. If the panel
-    /// hasn't been used lately the vectors aren't loaded at all, and they load fresh when it opens.
+    /// hasn't been used lately the vectors aren't loaded at all, so only file kinds and vector source refresh.
     private func refreshSearcher(force: Bool) {
         guard force || Date().timeIntervalSince(lastSearcherRefresh) > 2 else { return }
         lastSearcherRefresh = Date()
         searchQueue.async { [self] in
-            guard let searcher, searcher.vectorsLoaded else { return }
+            guard let searcher else { return }
             let started = Date()
-            try? searcher.reload()
-            log("engine: searcher reloaded, \(searcher.vectorCount) vectors in \(ms(since: started))")
+            if searcher.vectorsLoaded {
+                try? searcher.reload()
+                log("engine: searcher reloaded, \(searcher.vectorCount) vectors in \(ms(since: started))")
+            } else {
+                try? searcher.reloadFiles()
+            }
+            warnedAboutSource = false
         }
     }
 
@@ -777,8 +845,12 @@ nonisolated final class Engine: @unchecked Sendable {
         guard force || Date().timeIntervalSince(lastCodeRefresh) > 2 else { return }
         lastCodeRefresh = Date()
         searchQueue.async { [self] in
-            guard let codeSearcher, codeSearcher.vectorsLoaded else { return }
-            try? codeSearcher.reload()
+            guard let codeSearcher else { return }
+            if codeSearcher.vectorsLoaded {
+                try? codeSearcher.reload()
+            } else {
+                try? codeSearcher.reloadFiles()
+            }
         }
     }
 
@@ -816,12 +888,13 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private static func appendingHandle(_ url: URL) -> FileHandle {
+    private static func appendingHandle(_ url: URL) -> FileHandle? {
+        AppLog.rotateIfNeeded(url)
         if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return FileHandle.nullDevice }
-        handle.seekToEndOfFile()
+        guard let handle = try? FileHandle(forWritingTo: url) else { return nil }
+        _ = try? handle.seekToEnd()
         return handle
     }
 
@@ -836,28 +909,26 @@ nonisolated final class Engine: @unchecked Sendable {
         if code { return await searchCode(text, vector: vector, prefixLast: prefixLast, limit: limit) }
         return await withCheckedContinuation { continuation in
             searchQueue.async { [self] in
-                var values = vector?.values
-                if let vector, let indexed = searcher?.vectorSource, indexed != vector.source {
-                    if !warnedAboutSource {
-                        log("meaning search is off: the index was built with \(indexed), the encoder is \(vector.source)")
-                        warnedAboutSource = true
-                    }
-                    values = nil
+                let fetchLimit = min(max(limit * 2, limit), 240)
+                let hits = (try? searcher?.search(text, queryVector: vector?.values, kinds: kinds, limit: fetchLimit,
+                                                  prefixLast: prefixLast, queryVectorSource: vector?.source)) ?? []
+                if let vector, let indexed = searcher?.vectorSource, indexed != vector.source, !warnedAboutSource {
+                    log("meaning search is off: the index was built with \(indexed), the encoder is \(vector.source)")
+                    warnedAboutSource = true
                 }
-                let hits = try? searcher?.search(text, queryVector: values, kinds: kinds, limit: limit,
-                                                 prefixLast: prefixLast)
                 // Only files that are searched (`FolderSelection`'s rule, as the crawler walks them) and of types not
                 // skipped: a removed folder's rows (or a newly skipped type's) can outlive it until a helper syncs
                 // (indexing was paused, or the app quit first).
                 let (chosen, excluded, types): ([URL], [URL], Set<String>) = lock.withLock {
                     (self.roots, self.excluded, Set(self.excludedTypes))
                 }
-                let folders = chosen.map(\.path), skipped = excluded.map(\.path)
-                continuation.resume(returning: (hits ?? []).filter { hit in
-                    FolderSelection.isSearched(hit.path, folders: folders, skipped: skipped)
+                let matcher = FolderSelection.Matcher(folders: chosen.map(\.path), skipped: excluded.map(\.path))
+                let filtered = hits.filter { hit in
+                    matcher.isSearched(hit.path, isFile: true)
                         && !types.contains((hit.path as NSString).pathExtension.lowercased())
                         && FileManager.default.fileExists(atPath: hit.path)
-                })
+                }
+                continuation.resume(returning: Array(filtered.prefix(limit)))
             }
         }
     }
@@ -867,13 +938,15 @@ nonisolated final class Engine: @unchecked Sendable {
             searchQueue.async { [self] in
                 let (roots, skipped) = lock.withLock { (codeRoots.map(\.path), codeExcluded.map(\.path)) }
                 guard !roots.isEmpty, let codeSearcher else { return continuation.resume(returning: []) }
-                var values = vector?.values
-                if let vector, let indexed = codeSearcher.vectorSource, indexed != vector.source { values = nil }
-                let hits = (try? codeSearcher.search(text, queryVector: values, limit: limit, prefixLast: prefixLast)) ?? []
-                continuation.resume(returning: hits.filter { hit in
-                    FolderSelection.isSearched(hit.path, folders: roots, skipped: skipped)
+                let fetchLimit = min(max(limit * 2, limit), 240)
+                let hits = (try? codeSearcher.search(text, queryVector: vector?.values, limit: fetchLimit,
+                                                     prefixLast: prefixLast, queryVectorSource: vector?.source)) ?? []
+                let matcher = FolderSelection.Matcher(folders: roots, skipped: skipped)
+                let filtered = hits.filter { hit in
+                    matcher.isSearched(hit.path, isFile: true)
                         && FileManager.default.fileExists(atPath: hit.path)
-                })
+                }
+                continuation.resume(returning: Array(filtered.prefix(limit)))
             }
         }
     }
@@ -906,6 +979,14 @@ nonisolated final class Engine: @unchecked Sendable {
         var id: String { path }
     }
 
+    /// A file that couldn't be read, for the folder popover in Settings.
+    struct FailedFile: Sendable, Identifiable {
+        let path: String
+        let kind: FileKind
+        let detail: String?
+        var id: String { path }
+    }
+
     /// What's indexed under each folder; `code`: each code folder, in the code index.
     func rootSummaries(code: Bool = false) async -> [RootSummary] {
         await withCheckedContinuation { continuation in
@@ -918,24 +999,32 @@ nonisolated final class Engine: @unchecked Sendable {
                     var summary = RootSummary(path: root.path, missing: !AppSettings.isFolder(root),
                                               unreadable: unreadable.contains(root.path))
                     summary.leftOut = leftOut[root.path] ?? leftOut[FolderSelection.realPath(root.path)] ?? [:]
-                    for file in (try? store?.files(under: [root.path])) ?? [] {
-                        summary.files += 1
-                        summary.kinds[file.kind, default: 0] += 1
-                        switch file.state {
-                        case "done": summary.indexed += 1
-                        case "partial":
-                            summary.indexed += 1
-                            summary.unfinished += 1
-                        case "pending": summary.pending += 1
-                        case "failed": summary.failed += 1
-                        default:
-                            summary.skipped += 1
-                            summary.skippedReasons[file.detail ?? "not read", default: 0] += 1
-                        }
+                    if let raw = try? store?.rootSummary(under: root.path) {
+                        summary.files = raw.files
+                        summary.indexed = raw.searchable
+                        summary.pending = raw.pending
+                        summary.unfinished = raw.unfinished
+                        summary.failed = raw.failed
+                        summary.skipped = raw.skipped
+                        summary.kinds = raw.kinds
+                        summary.skippedReasons = raw.skippedReasons
                     }
                     return summary
                 }
                 continuation.resume(returning: summaries)
+            }
+        }
+    }
+
+    /// Files under `root` that couldn't be read, most recent first, for the folder popover in Settings.
+    func failedFiles(under root: String, code: Bool = false, limit: Int = 20) async -> [FailedFile] {
+        await withCheckedContinuation { continuation in
+            searchQueue.async { [self] in
+                let store = code ? codeStore : searchStore
+                let items = (try? store?.failedFilesDetailed(limit: limit, under: root).items) ?? []
+                continuation.resume(returning: items.map {
+                    FailedFile(path: $0.path, kind: $0.kind, detail: $0.detail)
+                })
             }
         }
     }
@@ -952,11 +1041,10 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // MARK: Query encoder
 
-    /// Gets meaning search ready as the panel opens: starts the query encoder (~0.35 s cold) and loads the vectors,
-    /// in parallel, so both are usually done by the time you've typed a few words.
+    /// Gets meaning search ready as the panel or search window opens: starts the query encoder (~0.35 s cold) and loads
+    /// the vectors, in parallel, so both are usually done by the time you've typed a few words.
     func prewarm() {
         encoderQueue.async { [self] in
-            encoderFailed = false   // opening the panel is a fresh chance
             if runningEncoder() != nil { scheduleIdleExit() }
         }
         searchQueue.async { [self] in
@@ -971,14 +1059,14 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    /// Embeds what's typed so far, right away, and caches it. The panel calls this on every keystroke: the GPU stays
-    /// awake (after even 150 ms idle a query takes ~19 ms instead of ~6), and when typing pauses the vector is
-    /// usually ready. Skipped when newer text arrives before its turn.
-    func embedAhead(_ text: String, code: Bool = false) {
+    /// Embeds what's typed so far, right away, and caches it. The panel and search window call this on every keystroke:
+    /// the GPU stays awake (after even 150 ms idle a query takes ~19 ms instead of ~6), and when typing pauses the
+    /// vector is usually ready. Skipped when newer text arrives in the same caller scope before its turn.
+    func embedAhead(_ text: String, code: Bool = false, scope: String = "panel") {
         let key = Self.cacheKey(text, code: code)
-        lock.withLock { newestTyped = key }
+        lock.withLock { newestTyped[scope] = key }
         encoderQueue.async { [self] in
-            guard lock.withLock({ newestTyped }) == key else { return }
+            guard lock.withLock({ newestTyped[scope] }) == key else { return }
             _ = vector(for: text, code: code)
         }
     }
@@ -987,12 +1075,13 @@ nonisolated final class Engine: @unchecked Sendable {
     private static func cacheKey(_ text: String, code: Bool) -> String { code ? "code\u{0}" + text : text }
 
     /// The query's vector, or nil when the encoder can't run (keyword results still work). Also nil, at once, for
-    /// text that's no longer the newest typed: its results would be thrown away.
-    func embedQuery(_ text: String, code: Bool = false) async -> QueryVector? {
+    /// text that's no longer the newest typed in the same caller scope: its results would be thrown away.
+    func embedQuery(_ text: String, code: Bool = false, scope: String? = nil) async -> QueryVector? {
         let key = Self.cacheKey(text, code: code)
         return await withCheckedContinuation { continuation in
             encoderQueue.async { [self] in
-                if vectorCache[key] == nil, let newest = lock.withLock({ newestTyped }), newest != key {
+                if let scope, vectorCache[key] == nil,
+                   let newest = lock.withLock({ newestTyped[scope] }), newest != key {
                     return continuation.resume(returning: nil)
                 }
                 continuation.resume(returning: vector(for: text, code: code))
@@ -1007,6 +1096,11 @@ nonisolated final class Engine: @unchecked Sendable {
         defer { scheduleIdleExit() }
         do {
             let values = try worker.embedTexts([code ? Prompts.codeQuery(text) : Prompts.query(text)]).first ?? []
+            let expectedDim = worker.info.dim > 0 ? worker.info.dim : 768
+            guard values.count == expectedDim, values.allSatisfy(\.isFinite) else {
+                log("encoder: invalid query vector (count \(values.count), expected \(expectedDim))")
+                return nil
+            }
             let vector = QueryVector(values: values, source: worker.info.vectorSource)
             vectorCache[key] = vector
             return vector
@@ -1019,7 +1113,10 @@ nonisolated final class Engine: @unchecked Sendable {
 
     private func runningEncoder() -> EmbeddingWorker? {
         if let encoder { return encoder }
-        guard !encoderFailed else { return nil }
+        if encoderFailed {
+            guard Date().timeIntervalSince(encoderFailedAt) >= Self.encoderRetryBackoff else { return nil }
+            encoderFailed = false
+        }
         let python = try? WorkerConfig.fromEnvironment()
         // Still downloading: no meaning search yet, which isn't a failure.
         guard python != nil || FileManager.default.fileExists(
@@ -1039,6 +1136,7 @@ nonisolated final class Engine: @unchecked Sendable {
             return worker
         } catch {
             encoderFailed = true
+            encoderFailedAt = Date()
             log("encoder: can't start: \(error)")
             update { $0.encoder = .unavailable }
             return nil
@@ -1066,7 +1164,6 @@ nonisolated final class Engine: @unchecked Sendable {
     private func stopEncoder() {
         encoder?.close()
         encoder = nil
-        vectorCache.removeAll()
         encoderIdleExit?.cancel()
         encoderIdleExit = nil
         update { $0.encoder = .stopped }

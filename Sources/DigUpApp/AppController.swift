@@ -75,8 +75,13 @@ final class AppController {
             if let hotkeyTester { hotkeyTester() } else { panel.toggle() }
         }
         if let combo = KeyCombo(model.settings.hotkey) {
-            model.hotkey = hotkeys.register(combo) ? combo : nil
-            log(model.hotkey == nil ? "hotkey \(combo.display) is taken by another app" : "hotkey \(combo.display)")
+            if let conflict = combo.systemConflict {
+                model.hotkey = nil
+                log("hotkey \(combo.display) not registered: \(conflict)")
+            } else {
+                model.hotkey = hotkeys.register(combo) ? combo : nil
+                log(model.hotkey == nil ? "hotkey \(combo.display) is taken by another app" : "hotkey \(combo.display)")
+            }
         } else {
             log("hotkey: can't read \"\(model.settings.hotkey)\" (try cmd+shift+space)")
         }
@@ -107,7 +112,9 @@ final class AppController {
         guard let volume else { return }
         let prefix = volume.hasSuffix("/") ? volume : volume + "/"
         let affected = model.settings.roots.contains { $0.path == volume || $0.path.hasPrefix(prefix) }
+            || model.settings.codeRoots.contains { $0.path == volume || $0.path.hasPrefix(prefix) }
             || !model.status.missingRoots.isEmpty
+            || !model.status.code.missingRoots.isEmpty
         guard affected else { return }
         log("volume: \(volume) came or went")
         engine.volumesChanged()
@@ -120,7 +127,9 @@ final class AppController {
     /// twice), and so is a skip with nothing around it to skip from (`FolderSelection`).
     func applyFolders(_ roots: [URL], excluded: [URL]? = nil, types: [String]? = nil) {
         let selection = FolderSelection(chosen: roots.map { AppSettings.folderURL($0.path).path },
-                                        skipped: (excluded ?? model.settings.excludedFolders).map(\.path))
+                                        skipped: (excluded ?? model.settings.excludedFolders).map {
+                                            AppSettings.folderURL($0.path).path
+                                        })
         let roots = selection.folders.map(AppSettings.folderURL)
         let excluded = selection.effectiveSkips.map(AppSettings.folderURL)
         let types = types ?? model.settings.excludedTypes
@@ -144,9 +153,7 @@ final class AppController {
     }
 
     func setExcluded(_ folders: [URL]) {
-        AppSettings.save(excludedFolders: folders)
-        model.settings.excludedFolders = folders
-        engine.setFolders(roots: model.settings.roots, excluded: folders, excludedTypes: model.settings.excludedTypes)
+        applyFolders(model.settings.roots, excluded: folders)
     }
 
     /// File extensions never to index ("heic, .txt"); files of those types already indexed leave the index.
@@ -164,7 +171,7 @@ final class AppController {
     /// them, by `FolderSelection`'s rule.
     func applyCodeFolders(_ roots: [URL], excluded: [URL]) {
         let selection = FolderSelection(chosen: roots.map { AppSettings.folderURL($0.path).path },
-                                        skipped: excluded.map(\.path))
+                                        skipped: excluded.map { AppSettings.folderURL($0.path).path })
         let roots = selection.folders.map(AppSettings.folderURL)
         let excluded = selection.effectiveSkips.map(AppSettings.folderURL)
         guard roots != model.settings.codeRoots || excluded != model.settings.codeExcluded else { return }
@@ -244,7 +251,14 @@ final class AppController {
 
     /// The shortcut recorder is listening (the hotkey steps aside so pressing it reaches the recorder).
     func hotkeyRecording(_ on: Bool) {
-        if on { hotkeys.suspend() } else { hotkeys.resume() }
+        if on {
+            hotkeys.suspend()
+        } else if !hotkeys.resume() {
+            if let previous = model.hotkey {
+                log("hotkey \(previous.display) could not be re-registered")
+            }
+            model.hotkey = hotkeys.combo
+        }
     }
 
     // MARK: Login item
@@ -302,6 +316,19 @@ final class AppController {
         window.makeKeyAndOrderFront(nil)
     }
 
+    /// True while the search panel or any window is visible.
+    var hasVisibleUI: Bool {
+        [panel?.isVisible, searchWindow?.isVisible, settingsWindow?.isVisible, onboarding?.isVisible]
+            .contains { $0 == true }
+    }
+
+    /// Drops preview and thumbnail caches once neither the panel nor any window is visible.
+    func clearCachesIfIdle() {
+        guard !hasVisibleUI else { return }
+        Thumbnails.shared.clear()
+        Previews.shared.clear()
+    }
+
     /// A window closed: the Dock icon goes once none is left.
     func windowClosed() {
         DispatchQueue.main.async { [self] in
@@ -309,8 +336,7 @@ final class AppController {
                 .contains { $0 == true }
             if !open {
                 NSApp.setActivationPolicy(.accessory)
-                Thumbnails.shared.clear()
-                Previews.shared.clear()
+                clearCachesIfIdle()
             }
         }
     }
