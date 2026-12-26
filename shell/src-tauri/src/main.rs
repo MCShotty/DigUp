@@ -1500,7 +1500,7 @@ fn main() {
             copy_text, drag_out, set_hotkey, hold_hotkey, set_copilot_key, set_tray_click, check_for_updates,
             offer_update, set_update_checks, open_licenses, metrics_snapshot, diagnostics_info, diagnostics_snapshot,
             copy_diagnostics, export_diagnostics, read_log_tail, list_failed_files, retry_failed_files,
-            index_breakdown, open_logs_folder, rerun_speed_check, retry_model_download
+            index_breakdown, open_logs_folder, rerun_speed_check, retry_model_download, restart_search_encoder
         ])
         .build(tauri::generate_context!())
         .expect("DigUp couldn't start");
@@ -2912,6 +2912,34 @@ async fn retry_model_download(app: AppHandle, shell: State<'_, Arc<Shell>>) -> R
     if let Err(error) = result {
         model_event(&app, json!({"event": "error", "message": &error}));
         return Err(error);
+    }
+    Ok(())
+}
+
+/// Restarts `search-service` and prewarms the query encoder (Settings → Diagnostics recovery action).
+#[tauri::command]
+async fn restart_search_encoder(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    let shell_stop = shell.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        shell_stop.search.stop();
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    shell.metrics.lock().unwrap().record_search_event(&json!({"event": "exit"}));
+    changed(&app);
+    let reply = shell.search.ask(json!({"op": "prewarm"})).await?;
+    changed(&app);
+    if reply.get("encoder").and_then(Value::as_str) == Some("unavailable") {
+        let err = shell
+            .metrics
+            .lock()
+            .unwrap()
+            .snapshot()
+            .pointer("/search/encoder/error")
+            .and_then(Value::as_str)
+            .map(metrics::redact_paths)
+            .unwrap_or_else(|| "Search encoder failed to start".to_string());
+        return Err(err);
     }
     Ok(())
 }

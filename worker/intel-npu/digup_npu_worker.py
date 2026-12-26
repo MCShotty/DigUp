@@ -473,6 +473,11 @@ def _safe_reply(message: dict[str, Any]) -> bool:
         return True
     except OSError as exc:
         if _is_broken_pipe(exc):
+            if message.get("ready") is not None or exc.errno == errno.EINVAL:
+                log(
+                    f"protocol write closed ({type(exc).__name__} errno={exc.errno} "
+                    f"winerror={getattr(exc, 'winerror', None)}): {exc}"
+                )
             return False
         raise
 

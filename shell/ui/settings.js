@@ -2186,6 +2186,23 @@ function checkActionMeta(action) {
         }
       },
     },
+    restart_encoder: {
+      label: "Restart Encoder",
+      run: async (btn) => {
+        btn.disabled = true;
+        btn.textContent = "Restarting…";
+        try {
+          await invoke("restart_search_encoder");
+          showDiagFeedback("Search encoder restarted", "ok");
+          await loadDiagnostics(true, { silent: true });
+        } catch (error) {
+          fail(error);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Restart Encoder";
+        }
+      },
+    },
     rerun_speed: {
       label: "Re-run Benchmark",
       run: () => triggerRerunBenchmark(),

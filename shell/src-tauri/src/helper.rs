@@ -155,6 +155,7 @@ fn kill_tree(child: &mut Child, guard: &ProcessGuard) {
 /// and `libgomp.so.1`), so `LD_LIBRARY_PATH` is preserved for `digup` itself while AppImage `PYTHONPATH` and
 /// GTK/GStreamer hooks are stripped (`digup` strips `$APPDIR` from `LD_LIBRARY_PATH` when spawning external children).
 pub fn command(program: &Path) -> Command {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(target_os = "linux")]
     if let Ok(appdir) = std::env::var("APPDIR") {

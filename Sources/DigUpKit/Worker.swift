@@ -280,8 +280,13 @@ public final class EmbeddingWorker: Embedder {
                 pipeChannel.finish()
             }
             #if os(Windows)
+            // On Windows swift-corelibs-foundation, `FileHandle.read(upToCount: N)` calls `_readDataOfLength(N, untilEOF: true)`
+            // which loops `ReadFile` until all N bytes arrive or EOF — deadlocking on incremental JSON-line replies (< 64 KiB).
+            // `availableData` passes `untilEOF: false` (one `ReadFile`, returns immediately on any data and returns empty Data on
+            // `ERROR_BROKEN_PIPE`). This thread solely owns `outReader` and only closes it after exiting the loop.
             while true {
-                guard let chunk = try? outReader.value.read(upToCount: 65_536), !chunk.isEmpty else { break }
+                let chunk = outReader.value.availableData
+                if chunk.isEmpty { break }
                 pipeChannel.append(chunk)
             }
             #else
@@ -566,8 +571,15 @@ public final class EmbeddingWorker: Embedder {
             case .data(let chunk):
                 buffer.append(chunk)
             case .eof:
+                let waitDeadline = ProcessInfo.processInfo.systemUptime + 0.2
+                while process.isRunning, ProcessInfo.processInfo.systemUptime < waitDeadline {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                let exitDetail = process.isRunning
+                    ? "closed stdout unexpectedly"
+                    : "exited (status \(process.terminationStatus))"
                 close(force: true)
-                throw WorkerError.died("exited\(logTail())")
+                throw WorkerError.died("\(exitDetail)\(logTail())")
             case .timedOut:
                 close(force: true)
                 throw WorkerError.failed("timed out after \(Int(timeout.rounded()))s waiting for worker reply\(logTail())")
@@ -589,7 +601,10 @@ public final class EmbeddingWorker: Embedder {
         try? handle.seek(toOffset: start)
         guard let data = try? handle.read(upToCount: max(1, maxBytes)), !data.isEmpty else { return "" }
         let text = String(decoding: data, as: UTF8.self)
-        let tail = text.split(whereSeparator: \.isNewline).suffix(6).joined(separator: "\n  ")
+        var tail = text.split(whereSeparator: \.isNewline).suffix(6).joined(separator: "\n  ")
+        if tail.count > 600 {
+            tail = "…" + String(tail.suffix(600))
+        }
         return tail.isEmpty ? "" : "; worker log (\(log.path)):\n  \(tail)"
     }
 

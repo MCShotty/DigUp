@@ -1212,7 +1212,7 @@ final class SearchService: @unchecked Sendable {
                 encoderRunning = false
                 encoderFailedAt = Self.now()
             }
-            write(["event": "encoder", "state": "unavailable", "error": String("\(error)".prefix(300))])
+            write(["event": "encoder", "state": "unavailable", "error": String("\(error)".prefix(900))])
             return nil
         }
     }

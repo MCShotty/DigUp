@@ -482,6 +482,15 @@ pub fn build_health_checks(
         .unwrap_or("stopped");
     let enc_source = metrics.pointer("/search/encoder/source").and_then(Value::as_str);
     let enc_err = metrics.pointer("/search/encoder/error").and_then(Value::as_str);
+    let encoder_needs_model = model_state != "ready"
+        || enc_err.is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            lower.contains("not downloaded")
+                || lower.contains("aren't downloaded")
+                || lower.contains("missing model")
+                || lower.contains("missing required")
+                || lower.contains("no model")
+        });
     let encoder_check = match enc_state {
         "ready" => json!({
             "id": "encoder",
@@ -503,7 +512,7 @@ pub fn build_health_checks(
             "label": "Search Encoder",
             "status": "err",
             "summary": enc_err.map(redact_paths).unwrap_or_else(|| "Semantic search encoder unavailable".into()),
-            "action": "retry_model",
+            "action": if encoder_needs_model { "retry_model" } else { "restart_encoder" },
         }),
         _ => json!({
             "id": "encoder",
@@ -1059,12 +1068,27 @@ mod tests {
         assert_eq!(find("model")["status"], "err");
         assert_eq!(find("model")["action"], "retry_model");
         assert_eq!(find("encoder")["status"], "err");
+        assert_eq!(find("encoder")["action"], "retry_model");
         assert_eq!(find("index")["status"], "warn");
         assert_eq!(find("index")["action"], "retry_failed");
         assert_eq!(find("hardware")["status"], "warn");
         assert_eq!(find("hardware")["action"], "rerun_speed");
         assert_eq!(find("shortcut")["status"], "warn");
         assert_eq!(find("errors")["action"], "open_logs");
+
+        // When models are ready and the encoder failed at runtime, suggest restarting the encoder (not re-downloading models).
+        let ready_status = json!({
+            "activity": "idle",
+            "model": {"state": "ready"}
+        });
+        let crash_metrics = json!({
+            "search": {"encoder": {"state": "unavailable", "error": "worker stopped: exited (status 1)"}},
+            "recentErrors": []
+        });
+        let crash_checks = build_health_checks(&ready_status, &doctor, &crash_metrics, false, "auto", None);
+        let enc = crash_checks.iter().find(|c| c["id"] == "encoder").unwrap();
+        assert_eq!(enc["status"], "err");
+        assert_eq!(enc["action"], "restart_encoder");
     }
 
     #[test]
