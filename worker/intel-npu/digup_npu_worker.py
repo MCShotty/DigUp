@@ -2355,7 +2355,12 @@ class OpenVINONPUEmbedder:
         elif _is_npu_device(device):
             is_interactive = stage_name == "text_q32" or self.text_only
             if _is_writable_property(supported, "WORKLOAD_TYPE"):
-                config["WORKLOAD_TYPE"] = "DEFAULT" if is_interactive else "BACKGROUND"
+                # OpenVINO ov::WorkloadType only accepts DEFAULT or EFFICIENT (never BACKGROUND).
+                wl_env = os.environ.get("DIGUP_NPU_WORKLOAD", "").strip().upper()
+                if wl_env in ("DEFAULT", "EFFICIENT"):
+                    config["WORKLOAD_TYPE"] = wl_env
+                else:
+                    config["WORKLOAD_TYPE"] = "DEFAULT" if is_interactive else "EFFICIENT"
             if (
                 is_interactive
                 and _is_writable_property(supported, "NPU_TURBO")
@@ -2382,6 +2387,36 @@ class OpenVINONPUEmbedder:
 
         return config
 
+    _OPTIONAL_COMPILE_HINTS = ("WORKLOAD_TYPE", "NPU_TURBO", "CACHE_MODE", "PERFORMANCE_HINT")
+
+    @staticmethod
+    def _is_compile_option_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in (
+                "failed to parse",
+                "unsupported workload type",
+                "unsupported property",
+                "property is not supported",
+                "is not supported",
+                "unknown property",
+            )
+        )
+
+    def _compile_with_hint_fallback(self, onnx_path: Path, device: str, config: dict[str, Any], stage_name: str) -> Any:
+        try:
+            return self.core.compile_model(str(onnx_path), device, config)
+        except Exception as exc:
+            if self._is_compile_option_error(exc) and any(k in config for k in self._OPTIONAL_COMPILE_HINTS):
+                trimmed = {k: v for k, v in config.items() if k not in self._OPTIONAL_COMPILE_HINTS}
+                log(
+                    f"stage {stage_name} compile config rejected optional hint on {device} ({exc}); "
+                    f"retrying with minimal config keys {sorted(trimmed.keys())}"
+                )
+                return self.core.compile_model(str(onnx_path), device, trimmed)
+            raise
+
     def _compile_on(
         self,
         onnx_path: Path,
@@ -2395,14 +2430,14 @@ class OpenVINONPUEmbedder:
         cache_status = "disabled"
 
         if stage_cache is None:
-            compiled = self.core.compile_model(str(onnx_path), device, config)
+            compiled = self._compile_with_hint_fallback(onnx_path, device, config, stage_name)
         else:
             lock_path = stage_cache.parent / f".{stage_cache.name}.lock"
             with _file_lock(lock_path):
                 had_cached_files = self._has_cache_entries(stage_cache)
                 try:
                     # Compiling straight from path lets OpenVINO load cached .blob/.cl_cache files without reading .onnx_data.
-                    compiled = self.core.compile_model(str(onnx_path), device, config)
+                    compiled = self._compile_with_hint_fallback(onnx_path, device, config, stage_name)
                     cache_status = "hit" if had_cached_files else "miss_compiled"
                 except Exception as first_error:
                     purged = self._purge_stage_cache(stage_cache)
@@ -2423,7 +2458,7 @@ class OpenVINONPUEmbedder:
                             f"purged {purged} file(s) and retrying once"
                         )
                     try:
-                        compiled = self.core.compile_model(str(onnx_path), device, retry_config)
+                        compiled = self._compile_with_hint_fallback(onnx_path, device, retry_config, stage_name)
                         cache_status = "purged_recompiled"
                     except BaseException:
                         if "CACHE_DIR" in retry_config:

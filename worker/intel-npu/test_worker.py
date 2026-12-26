@@ -2100,10 +2100,10 @@ class IntelNPUWorkerTests(unittest.TestCase):
                 self.assertGreaterEqual(q32_req.async_calls, 2)
                 self.assertEqual(q32_req.async_calls, q32_req.wait_calls)
 
-                # Long doc uses BACKGROUND workload type.
+                # Long doc uses valid OpenVINO EFFICIENT workload type (never invalid BACKGROUND).
                 emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
                 d256_cfg = [c for fn, _d, c in compile_configs if fn == "model_text_d256.onnx"][0]
-                self.assertEqual(d256_cfg["WORKLOAD_TYPE"], "BACKGROUND")
+                self.assertEqual(d256_cfg["WORKLOAD_TYPE"], "EFFICIENT")
 
                 # 4. Multi-item embed_images: zero-copy set_tensor + async overlap + cached prompt.
                 i_vecs, i_errs = emb.embed_images([str(img1), str(img2)], budget=140)
@@ -2711,6 +2711,107 @@ class IntelNPUWorkerTests(unittest.TestCase):
                 )
                 self.assertEqual(compile_log[-1][2], {})
                 emb_ro_gpu.close()
+
+    def test_npu_workload_type_valid_enum_and_compile_option_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "models"
+            cache_dir = Path(tmp) / "cache"
+            model_dir.mkdir()
+            for fname in worker.REQUIRED_TEXT_FILES + worker.REQUIRED_MULTIMODAL_FILES:
+                (model_dir / fname).write_bytes(b"x")
+
+            class _RejectFirstHintCore:
+                def __init__(self) -> None:
+                    self.available_devices = ["CPU", "NPU"]
+                    self.compile_calls: list[tuple[str, dict[str, Any]]] = []
+
+                def get_property(self, device: str, prop: str) -> Any:
+                    if prop == "FULL_DEVICE_NAME":
+                        return "Intel(R) AI Boost"
+                    if prop == "DEVICE_ARCHITECTURE":
+                        return "4000"
+                    if prop == "SUPPORTED_PROPERTIES":
+                        return {
+                            "PERFORMANCE_HINT": "RW",
+                            "WORKLOAD_TYPE": "RW",
+                            "NPU_TURBO": "RW",
+                            "CACHE_DIR": "RW",
+                            "CACHE_MODE": "RW",
+                        }
+                    raise KeyError(prop)
+
+                def compile_model(self, path: str, device: str, config: dict[str, Any] | None = None) -> Any:
+                    cfg = dict(config or {})
+                    self.compile_calls.append((Path(path).name, cfg))
+                    # Simulate real OpenVINO rejecting an unsupported WORKLOAD_TYPE or hint option.
+                    if "WORKLOAD_TYPE" in cfg and cfg["WORKLOAD_TYPE"] not in ("DEFAULT", "EFFICIENT"):
+                        raise RuntimeError("Failed to parse 'WORKLOAD_TYPE' option : Unsupported workload type")
+                    if Path(path).name == "model_text_d256.onnx" and "WORKLOAD_TYPE" in cfg:
+                        raise RuntimeError(
+                            "Failed to parse 'WORKLOAD_TYPE' option : Exception from runtime/properties.hpp:847: "
+                            "Unsupported workload type: efficient"
+                        )
+                    out_vec = np.ones((1, worker.DIM), dtype=np.float32)
+
+                    class _Req:
+                        def infer(self, _inputs: Any = None) -> dict[Any, Any]:
+                            return {0: out_vec}
+
+                        def start_async(self, _inputs: Any = None) -> None:
+                            pass
+
+                        def wait(self) -> None:
+                            pass
+
+                        def get_output_tensor(self, _idx: int = 0) -> Any:
+                            return mock.MagicMock(data=out_vec)
+
+                        def get_tensor(self, _key: Any) -> Any:
+                            return mock.MagicMock(data=out_vec)
+
+                    class _Compiled:
+                        def output(self, idx: int = 0) -> int:
+                            return idx
+
+                        def create_infer_request(self) -> _Req:
+                            return _Req()
+
+                    return _Compiled()
+
+            core = _RejectFirstHintCore()
+            fake_ov = mock.MagicMock()
+            fake_ov.__version__ = "2026.5.0"
+            fake_ov.Core.return_value = core
+            fake_tok_mod = mock.MagicMock()
+            fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_NPU_WORKLOAD": "invalid_mode"}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+            ):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False, cache_dir=str(cache_dir))
+                # First compile (text_q32) uses DEFAULT.
+                self.assertEqual(core.compile_calls[0][1]["WORKLOAD_TYPE"], "DEFAULT")
+                # Loading text_d256 attempts EFFICIENT, hits RuntimeError, and retries cleanly with CACHE_DIR kept.
+                vecs, errs = emb.embed_texts([" ".join(f"tok{i}" for i in range(40))])
+                self.assertEqual(errs, [None])
+                self.assertIsNotNone(vecs[0])
+                d256_calls = [cfg for fn, cfg in core.compile_calls if fn == "model_text_d256.onnx"]
+                self.assertEqual(len(d256_calls), 2)
+                self.assertEqual(d256_calls[0]["WORKLOAD_TYPE"], "EFFICIENT")
+                self.assertNotIn("WORKLOAD_TYPE", d256_calls[1])
+                self.assertIn("CACHE_DIR", d256_calls[1])
+                emb.close()
+
+            # Explicit DIGUP_NPU_WORKLOAD=DEFAULT overrides non-interactive EFFICIENT.
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_NPU_WORKLOAD": "default"}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+            ):
+                emb2 = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False, cache_dir=str(cache_dir))
+                cfg_d256 = emb2._build_compile_config("text_d256", "NPU", None)
+                self.assertEqual(cfg_d256["WORKLOAD_TYPE"], "DEFAULT")
+                emb2.close()
 
     def test_sliding_window_prefix_preserving_text_pooling_and_async_overlap(self) -> None:
         self.assertEqual(worker.TEXT_MAX_TOKENS, 2048)
