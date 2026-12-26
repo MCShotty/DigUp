@@ -41,12 +41,15 @@ pub struct Settings {
     /// whose results come back wrong or empty. The helpers get `DIGUP_DEVICE=cpu`.
     pub processor_only: bool,
     /// Preferred compute device for the embedding model: "" (automatic — fastest measured), "npu" (Intel NPU via
-    /// OpenVINO), "gpu", or "cpu". Supersedes `processor_only` when set.
+    /// OpenVINO), "intel-gpu" (Intel GPU via OpenVINO), "gpu" (Vulkan/Metal), or "cpu". Supersedes `processor_only`
+    /// when set.
     pub device_preference: String,
     /// Windows: also toggle the search panel when pressing the dedicated hardware Copilot key (Win+Shift+F23).
     pub copilot_key: bool,
     /// When DigUp last checked for updates (seconds since 1970).
     pub update_checked: u64,
+    /// Persisted flag indicating folders were removed and `--prune` is still owed on the next index sync.
+    pub needs_prune: bool,
 }
 
 /// The window's size inside its frame (logical pixels), where it was (physical; Wayland doesn't tell), whether it
@@ -100,8 +103,26 @@ pub(crate) fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-/// Atomically writes `bytes` to `path` using a unique temporary file + `sync_all()`, keeping a `.bak` copy of the last
-/// known-good file when overwriting.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_error = None;
+    for attempt in 0..6u32 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let retryable = is_retryable_fs_error(&error);
+                last_error = Some(error);
+                if !retryable || attempt == 5 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
+/// Atomically writes `bytes` to `path` using a unique temporary file + `sync_all()`, keeping an atomically replaced
+/// `.bak` copy of the last known-good file when overwriting.
 pub(crate) fn save_atomic_with_backup(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,8 +133,24 @@ pub(crate) fn save_atomic_with_backup(path: &Path, bytes: &[u8]) -> std::io::Res
         std::fs::create_dir_all(folder)?;
     }
     if path.is_file() {
-        let backup = path_with_suffix(path, ".bak");
-        let _ = std::fs::copy(path, &backup);
+        if let Ok(existing) = read_with_retry(path) {
+            let backup = path_with_suffix(path, ".bak");
+            let bak_seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak_tmp = path_with_suffix(path, &format!(".bak.{}.{bak_seq}.tmp", std::process::id()));
+            let wrote = (|| -> std::io::Result<()> {
+                let mut file = std::fs::File::create(&bak_tmp)?;
+                file.write_all(&existing)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if wrote.is_ok() {
+                if rename_with_retry(&bak_tmp, &backup).is_err() {
+                    let _ = std::fs::remove_file(&bak_tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&bak_tmp);
+            }
+        }
     }
     let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let temporary = path_with_suffix(path, &format!(".{}.{seq}.tmp", std::process::id()));
@@ -127,22 +164,11 @@ pub(crate) fn save_atomic_with_backup(path: &Path, bytes: &[u8]) -> std::io::Res
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    let mut last_error = None;
-    for attempt in 0..6u32 {
-        match std::fs::rename(&temporary, path) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let retryable = is_retryable_fs_error(&error);
-                last_error = Some(error);
-                if !retryable || attempt == 5 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
-            }
-        }
+    if let Err(error) = rename_with_retry(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
     }
-    let _ = std::fs::remove_file(&temporary);
-    Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+    Ok(())
 }
 
 /// Loads a JSON file with sharing-violation retry, `.corrupt` backup on parse failure, and `.bak` recovery.
@@ -181,10 +207,12 @@ where
 }
 
 impl Settings {
-    /// Explicit device override to pass in `DIGUP_DEVICE` ("npu", "gpu", or "cpu"), or None for automatic selection.
+    /// Explicit device override to pass in `DIGUP_DEVICE` ("npu", "intel-gpu", "gpu", or "cpu"), or None for
+    /// automatic selection.
     pub fn effective_device(&self) -> Option<&str> {
         match self.device_preference.as_str() {
-            "npu" | "gpu" | "cpu" => Some(self.device_preference.as_str()),
+            "npu" | "intel-gpu" | "gpu" | "cpu" => Some(self.device_preference.as_str()),
+            "intel_gpu" | "igpu" | "openvino-gpu" | "ov-gpu" => Some("intel-gpu"),
             "auto" => None,
             _ if self.processor_only => Some("cpu"),
             _ => None,
@@ -221,6 +249,12 @@ mod tests {
 
         settings.device_preference = "npu".into();
         assert_eq!(settings.effective_device(), Some("npu"));
+
+        settings.device_preference = "intel-gpu".into();
+        assert_eq!(settings.effective_device(), Some("intel-gpu"));
+
+        settings.device_preference = "igpu".into();
+        assert_eq!(settings.effective_device(), Some("intel-gpu"));
 
         settings.processor_only = false;
         settings.device_preference = "gpu".into();

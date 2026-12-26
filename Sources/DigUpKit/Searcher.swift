@@ -52,14 +52,24 @@ public enum SearchSort: String, Sendable, Codable, CaseIterable {
 public struct SearchFilter: Sendable, Equatable {
     public var kinds: Set<FileKind>?
     public var excludedKinds: Set<FileKind>
-    public var extensions: Set<String>          // lowercase, no leading dot
+    public var extensions: Set<String> {          // lowercase, no leading dot
+        didSet { hasDisjointExtensions = false }
+    }
     public var excludedExtensions: Set<String>
-    public var folders: [String]                // normalized prefix or folder name match
+    public var folders: [String] {                // normalized prefix or folder name match
+        didSet { mergedFolderGroups = [] }
+    }
     public var excludedFolders: [String]
     public var modifiedAfter: Double?           // Unix epoch seconds, inclusive
     public var modifiedBefore: Double?          // Unix epoch seconds, exclusive
     public var minSize: Int64?                  // bytes, inclusive
     public var maxSize: Int64?                  // bytes, inclusive
+
+    /// True when merging two non-empty `extensions` constraints produced an empty intersection (matches zero files).
+    private var hasDisjointExtensions: Bool = false
+    /// When merging two filters that both specify `folders`, stores the AND-of-ORs folder groups so each merged
+    /// filter's folder constraint must be satisfied rather than OR-widening.
+    private var mergedFolderGroups: [[String]] = []
 
     public init(
         kinds: Set<FileKind>? = nil,
@@ -85,12 +95,28 @@ public struct SearchFilter: Sendable, Equatable {
         self.maxSize = maxSize
     }
 
+    /// Conjunction (AND) of disjunction (OR) folder groups: a file must match at least one folder in every group.
+    var effectiveFolderGroups: [[String]] {
+        if !mergedFolderGroups.isEmpty {
+            return mergedFolderGroups
+        }
+        let clean = Self.uniqueStrings(folders.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        return clean.isEmpty ? [] : [clean]
+    }
+
+    /// True when no file can satisfy this filter (e.g. disjoint kind or extension intersections).
+    var isUnsatisfiable: Bool {
+        hasDisjointExtensions || kinds?.isEmpty == true
+    }
+
     public var isEmpty: Bool {
         kinds == nil
             && excludedKinds.isEmpty
             && extensions.isEmpty
+            && !hasDisjointExtensions
             && excludedExtensions.isEmpty
             && folders.isEmpty
+            && mergedFolderGroups.isEmpty
             && excludedFolders.isEmpty
             && modifiedAfter == nil
             && modifiedBefore == nil
@@ -98,13 +124,35 @@ public struct SearchFilter: Sendable, Equatable {
             && maxSize == nil
     }
 
-    /// Combines two filters (e.g., inline query operators merged with explicit UI/CLI filter controls).
+    /// Combines two filters (e.g., inline query operators merged with explicit UI/CLI filter controls), strictly
+    /// narrowing every constraint via logical AND.
     public func merged(with other: SearchFilter) -> SearchFilter {
         let mergedKinds: Set<FileKind>?
         if let a = kinds, let b = other.kinds {
             mergedKinds = a.intersection(b)
         } else {
             mergedKinds = kinds ?? other.kinds
+        }
+        let aExts = Self.normalizeExtensions(extensions)
+        let bExts = Self.normalizeExtensions(other.extensions)
+        let mergedExtensions: Set<String>
+        let mergedDisjointExtensions: Bool
+        if hasDisjointExtensions || other.hasDisjointExtensions {
+            mergedExtensions = []
+            mergedDisjointExtensions = true
+        } else if !aExts.isEmpty && !bExts.isEmpty {
+            let intersection = aExts.intersection(bExts)
+            mergedExtensions = intersection
+            mergedDisjointExtensions = intersection.isEmpty
+        } else {
+            mergedExtensions = aExts.isEmpty ? bExts : aExts
+            mergedDisjointExtensions = false
+        }
+        var combinedGroups: [[String]] = []
+        for group in effectiveFolderGroups + other.effectiveFolderGroups where !group.isEmpty {
+            if !combinedGroups.contains(group) {
+                combinedGroups.append(group)
+            }
         }
         let mergedAfter: Double? = switch (modifiedAfter, other.modifiedAfter) {
         case let (a?, b?): max(a, b)
@@ -130,18 +178,23 @@ public struct SearchFilter: Sendable, Equatable {
         case let (nil, b?): b
         case (nil, nil): nil
         }
-        return SearchFilter(
+        var merged = SearchFilter(
             kinds: mergedKinds,
             excludedKinds: excludedKinds.union(other.excludedKinds),
-            extensions: extensions.union(other.extensions),
+            extensions: mergedExtensions,
             excludedExtensions: excludedExtensions.union(other.excludedExtensions),
-            folders: Self.uniqueStrings(folders + other.folders),
+            folders: Self.uniqueStrings(combinedGroups.flatMap { $0 }),
             excludedFolders: Self.uniqueStrings(excludedFolders + other.excludedFolders),
             modifiedAfter: mergedAfter,
             modifiedBefore: mergedBefore,
             minSize: mergedMinSize,
             maxSize: mergedMaxSize
         )
+        merged.hasDisjointExtensions = mergedDisjointExtensions
+        if combinedGroups.count > 1 {
+            merged.mergedFolderGroups = combinedGroups
+        }
+        return merged
     }
 
     /// Evaluates whether a file matches every active constraint in this filter.
@@ -163,8 +216,9 @@ public struct SearchFilter: Sendable, Equatable {
         let kinds: Set<FileKind>?
         let excludedKinds: Set<FileKind>
         let extensions: Set<String>
+        let hasDisjointExtensions: Bool
         let excludedExtensions: Set<String>
-        let folders: [FolderRule]
+        let folderGroups: [[FolderRule]]
         let excludedFolders: [FolderRule]
         let modifiedAfter: Double?
         let modifiedBefore: Double?
@@ -175,8 +229,12 @@ public struct SearchFilter: Sendable, Equatable {
             kinds = filter.kinds
             excludedKinds = filter.excludedKinds
             extensions = SearchFilter.normalizeExtensions(filter.extensions)
+            hasDisjointExtensions = filter.hasDisjointExtensions
             excludedExtensions = SearchFilter.normalizeExtensions(filter.excludedExtensions)
-            folders = filter.folders.compactMap(Self.compileFolder)
+            folderGroups = filter.effectiveFolderGroups.compactMap { group in
+                let compiled = group.compactMap(Self.compileFolder)
+                return compiled.isEmpty ? nil : compiled
+            }
             excludedFolders = filter.excludedFolders.compactMap(Self.compileFolder)
             modifiedAfter = filter.modifiedAfter
             modifiedBefore = filter.modifiedBefore
@@ -188,16 +246,19 @@ public struct SearchFilter: Sendable, Equatable {
                      includeKinds: Bool) -> Bool {
             if includeKinds, let kinds, !kinds.contains(kind) { return false }
             if excludedKinds.contains(kind) { return false }
+            if hasDisjointExtensions { return false }
             if !extensions.isEmpty, !extensions.contains(ext) { return false }
             if !excludedExtensions.isEmpty, excludedExtensions.contains(ext) { return false }
             if let after = modifiedAfter, !(modified >= after) { return false }
             if let before = modifiedBefore, !(modified < before) { return false }
             if let minS = minSize, size < minS { return false }
             if let maxS = maxSize, size > maxS { return false }
-            if !folders.isEmpty || !excludedFolders.isEmpty {
+            if !folderGroups.isEmpty || !excludedFolders.isEmpty {
                 let normPath = SearchFilter.normalizedSlashPath(path)
-                if !folders.isEmpty, !folders.contains(where: { Self.matchesFolder($0, normPath: normPath) }) {
-                    return false
+                for group in folderGroups {
+                    if !group.contains(where: { Self.matchesFolder($0, normPath: normPath) }) {
+                        return false
+                    }
                 }
                 if !excludedFolders.isEmpty, excludedFolders.contains(where: { Self.matchesFolder($0, normPath: normPath) }) {
                     return false
@@ -1120,7 +1181,7 @@ public final class Searcher {
             return (SearchResponse(hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
                                    parsedQuery: parsed, usedMeaning: true), sourceInfo)
         }
-        if let kinds = filter.kinds, kinds.isEmpty {
+        if filter.isUnsatisfiable {
             return (SearchResponse(hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
                                    parsedQuery: parsed, usedMeaning: true), sourceInfo)
         }
@@ -1201,7 +1262,7 @@ public final class Searcher {
             return SearchResponse(hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
                                   parsedQuery: parsed, usedMeaning: false)
         }
-        if let kinds = effectiveFilter.kinds, kinds.isEmpty {
+        if effectiveFilter.isUnsatisfiable {
             return SearchResponse(hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
                                   parsedQuery: parsed, usedMeaning: false)
         }

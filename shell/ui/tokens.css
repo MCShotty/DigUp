@@ -1,25 +1,40 @@
-/* Shared DigUp design tokens across Panel, Search Window, Settings, and Setup.
-   Warm paper light surfaces and espresso-charcoal dark surfaces with moss and amber
-   brand accents, tuned for WCAG AA contrast and Windows High Contrast (forced-colors). */
+/* Shared DigUp design tokens and base primitives across Panel, Search Window, Settings, and Setup.
+   Warm paper light surfaces and espresso-charcoal dark surfaces with moss and ember brand accents,
+   tuned for WCAG AA contrast and Windows High Contrast (forced-colors). Zero glows, zero gradients. */
 
 :root {
   color-scheme: light dark;
+
+  /* 4-step type scale */
+  --text-xs: 11px;
+  --text-sm: 13px;
+  --text-md: 15px;
+  --text-lg: 20px;
 
   /* Surfaces & borders */
   --surface: #faf9f7;
   --surface-subtle: #f3f1ed;
   --card: #ffffff;
   --card-subtle: #f3f1ed;
+  --fill: rgba(29, 29, 31, 0.06);
+  --fill-strong: rgba(29, 29, 31, 0.11);
   --line: rgba(29, 29, 31, 0.10);
   --line-strong: rgba(29, 29, 31, 0.18);
   --hover: rgba(29, 29, 31, 0.05);
+
+  /* Highlight & progress bars */
+  --mark: rgba(242, 162, 42, 0.30);
+  --bar-track: rgba(29, 29, 31, 0.09);
+  --bar-muted: rgba(29, 29, 31, 0.24);
+  --kind-audio: #5e6d7e;
+  --kind-video: #8a5678;
 
   /* Typography colors (AA >= 4.5:1 on --surface and --card) */
   --ink: #1d1d1f;
   --muted: #57575d;
   --subtle: #66666d;
 
-  /* Brand controls: moss (primary brand) & amber/ember (semantic search glow) */
+  /* Brand controls: moss (primary brand) & amber/ember (semantic accent) */
   --moss: #31604d;
   --moss-hover: #264d3d;
   --moss-soft: rgba(49, 96, 77, 0.11);
@@ -51,6 +66,7 @@
   --secondary: var(--muted);
   --tertiary: var(--subtle);
   --hover-bg: var(--hover);
+  --muted-bg: var(--fill);
   --ok-bg: var(--moss-soft);
   --ok-border: rgba(49, 96, 77, 0.25);
   --warn-bg: var(--ember-soft);
@@ -75,14 +91,23 @@
     --surface-subtle: #242427;
     --card: #27272a;
     --card-subtle: #232326;
+    --fill: rgba(255, 255, 255, 0.08);
+    --fill-strong: rgba(255, 255, 255, 0.15);
     --line: rgba(255, 255, 255, 0.11);
     --line-strong: rgba(255, 255, 255, 0.19);
     --hover: rgba(255, 255, 255, 0.065);
 
-    /* Typography colors */
+    /* Highlight & progress bars */
+    --mark: rgba(242, 162, 42, 0.36);
+    --bar-track: rgba(255, 255, 255, 0.10);
+    --bar-muted: rgba(255, 255, 255, 0.26);
+    --kind-audio: #8a9bb0;
+    --kind-video: #be86aa;
+
+    /* Typography colors (AA >= 4.5:1 on --surface, --card, and --fill) */
     --ink: #f2f2f7;
     --muted: #aeaeb5;
-    --subtle: #96969e;
+    --subtle: #9e9ea6;
 
     /* Brand controls */
     --moss: #356652;
@@ -117,6 +142,363 @@
   }
 }
 
+/* Global slim scrollbars without arrow buttons */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--subtle);
+}
+
+/* Shared button primitives */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.btn:active:not(:disabled) {
+  background: var(--fill-strong);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.btn-primary {
+  background: var(--moss);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled),
+.btn-primary:active:not(:disabled) {
+  background: var(--moss-hover);
+  color: #ffffff;
+}
+
+.btn-danger {
+  background: var(--danger-solid);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled),
+.btn-danger:active:not(:disabled) {
+  background: var(--danger-solid-hover);
+  color: #ffffff;
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.btn-ghost:active:not(:disabled) {
+  background: var(--fill-strong);
+  color: var(--ink);
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: var(--text-xs);
+}
+
+.btn-sm svg {
+  width: 14px;
+  height: 14px;
+}
+
+.btn-icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+/* Shared boolean switch (34x20px track, 16px thumb) */
+input[type="checkbox"].switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--fill-strong);
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+input[type="checkbox"].switch::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 140ms ease-out;
+}
+
+input[type="checkbox"].switch:hover:not(:disabled) {
+  border-color: var(--subtle);
+}
+
+input[type="checkbox"].switch:checked {
+  background: var(--moss);
+  border-color: transparent;
+}
+
+input[type="checkbox"].switch:checked::after {
+  transform: translateX(14px);
+  background: #ffffff;
+}
+
+input[type="checkbox"].switch:checked:hover:not(:disabled) {
+  background: var(--moss-hover);
+  border-color: transparent;
+}
+
+input[type="checkbox"].switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+input[type="checkbox"].switch:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Shared segmented control */
+.seg-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--fill);
+  border: 1px solid var(--line);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease-out, color 110ms ease-out;
+}
+
+.seg-btn:hover:not(:disabled):not([aria-pressed="true"]) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.seg-btn[aria-pressed="true"],
+.seg-btn.active {
+  background: var(--card);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Shared full-row clickable target */
+.row-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+}
+
+.row-item.clickable {
+  cursor: pointer;
+  transition: background-color 110ms ease-out;
+}
+
+.row-item.clickable:hover {
+  background: var(--hover);
+}
+
+.row-item.clickable:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Exception-only badges (no routine OK/ready pills) */
+.badge-warn,
+.badge-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.badge-warn {
+  background: var(--warn-bg);
+  color: var(--ember-text);
+  border: 1px solid var(--warn-border);
+}
+
+.badge-error {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
+/* True live activity dot (only rendered while actively running) */
+.live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--moss-text);
+  animation: digupLivePulse 1.4s ease-in-out infinite;
+}
+
+.badge-warn .live-dot {
+  background: var(--ember);
+}
+
+.badge-error .live-dot {
+  background: var(--danger);
+}
+
+@keyframes digupLivePulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+/* Unified geometry-matched skeleton primitives */
+.skeleton {
+  display: block;
+  background: var(--fill);
+  border-radius: var(--radius-sm);
+  animation: digupSkeletonPulse 1.4s ease-in-out infinite;
+}
+
+.skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  min-height: 46px;
+  border-radius: var(--radius-md);
+}
+
+.skeleton-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+@keyframes digupSkeletonPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  input[type="checkbox"].switch,
+  input[type="checkbox"].switch::after,
+  .seg-btn,
+  .row-item.clickable,
+  .live-dot,
+  .skeleton {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
 /* Windows High Contrast / forced-colors baseline helpers */
 @media (forced-colors: active) {
   :root {
@@ -134,6 +516,32 @@
   select,
   input {
     border-color: ButtonText;
+  }
+
+  .btn-primary,
+  .btn-danger,
+  .badge-warn,
+  .badge-error {
+    border: 1px solid ButtonText;
+  }
+
+  input[type="checkbox"].switch {
+    border: 1px solid ButtonText;
+    background: Canvas;
+  }
+
+  input[type="checkbox"].switch::after {
+    background: ButtonText;
+    box-shadow: none;
+  }
+
+  input[type="checkbox"].switch:checked {
+    background: Highlight;
+    border-color: Highlight;
+  }
+
+  input[type="checkbox"].switch:checked::after {
+    background: HighlightText;
   }
 
   [aria-selected="true"],

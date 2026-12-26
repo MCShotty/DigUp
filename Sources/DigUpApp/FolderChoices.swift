@@ -24,9 +24,10 @@ final class FolderChoices {
     /// Each row's latest estimate run: an answer from an earlier one (before what's skipped changed) is dropped.
     @ObservationIgnored private var runs: [String: Int] = [:]
     @ObservationIgnored private var run = 0
-    /// The estimate helpers started for this list: stopped when it goes (onboarding done, Add Folders closed), since a
+    /// The estimate helpers started for this list: stopped when superseded or when this list goes away, since a
     /// big folder can keep one walking for minutes.
     @ObservationIgnored private var helpers: [Process] = []
+    @ObservationIgnored private var helperRuns: [(run: Int, folders: Set<String>, process: Process)] = []
 
     init(rows: [URL], selection: FolderSelection, types: [String], code: Bool = false) {
         self.rows = rows
@@ -210,20 +211,31 @@ final class FolderChoices {
         guard !folders.isEmpty else { return }
         run += 1
         let run = self.run
-        for folder in folders {
-            runs[folder.path] = run
-            estimates[folder.path] = nil
+        let paths = Set(folders.map(\.path))
+        for path in paths {
+            runs[path] = run
+            estimates[path] = nil
         }
+        // Terminate any earlier estimate helpers whose folders have all been superseded by newer runs.
+        for entry in helperRuns where entry.process.isRunning {
+            if entry.folders.allSatisfy({ runs[$0] != entry.run }) {
+                entry.process.terminate()
+            }
+        }
+        helperRuns.removeAll { !$0.process.isRunning }
+        helpers.removeAll { !$0.isRunning }
         let left = selection.kept + selection.skipped.filter { skip in
             !rows.contains { $0.path == FolderSelection.parent(skip) }
         }
-        helpers.removeAll { !$0.isRunning }
         let helper = Estimates.run(folders, excluded: left.map(AppSettings.folderURL), types: types,
                                    code: code) { [weak self] estimate in
             guard let self, runs[estimate.folder] == run else { return }
             estimates[estimate.folder] = estimate
         }
-        if let helper { helpers.append(helper) }
+        if let helper {
+            helpers.append(helper)
+            helperRuns.append((run: run, folders: paths, process: helper))
+        }
     }
 }
 
@@ -235,6 +247,7 @@ struct FolderList: View {
     let choices: FolderChoices
     let addTitle: String
     let add: () -> Void
+    @State private var hoveringAdd = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -243,17 +256,20 @@ struct FolderList: View {
             }
             Button(action: add) {
                 Label(addTitle, systemImage: "plus")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Typography.bodyMedium)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 42)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(hoveringAdd ? Color.primary.opacity(0.05) : Color.clear))
                     .contentShape(Rectangle())
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.18), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             }
             .buttonStyle(.plain)
+            .onHover { hoveringAdd = $0 }
             if let note = choices.note {
                 Label(note, systemImage: "info.circle")
-                    .font(.system(size: 11))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 4)
@@ -266,11 +282,12 @@ private struct FolderRow: View {
     let choices: FolderChoices
     let row: URL
     @State private var showAll = false
+    @State private var hoveringHeader = false
 
     static let laterHelp = "The first pass takes this long. Long PDFs and documents get their first pages in it, "
         + "and the rest afterwards, once everything else is in."
-    static let codeHelp = "How long reading this code takes, once, and about how much room its index needs. After "
-        + "that, only what changes is read again."
+    static let codeHelp = "How long indexing this code takes initially, and about how much space its index needs. After "
+        + "that, only changed files are re-indexed."
 
     /// Subfolders shown before "Show N more".
     private static let shortList = 8
@@ -291,7 +308,7 @@ private struct FolderRow: View {
                     if !showAll, subfolders.count > Self.shortList {
                         Button("Show \(subfolders.count - Self.shortList) more") { showAll = true }
                             .buttonStyle(.link)
-                            .font(.system(size: 11))
+                            .font(Typography.caption)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.leading, 56)
                             .padding(.vertical, 5)
@@ -317,16 +334,16 @@ private struct FolderRow: View {
                 withAnimation(.easeOut(duration: 0.15)) { choices.toggleExpanded(row) }
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: Typography.captionSize, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 14, height: 30)
+                    .frame(width: 16, height: 30)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .opacity(canOpen ? 1 : 0)
             .disabled(!canOpen)
-            .help(open ? "Hide its subfolders" : "Choose among its subfolders")
+            .help(open ? "Hide subfolders" : "Choose among subfolders")
             .accessibilityLabel(open ? "Hide the subfolders of \(row.lastPathComponent)"
                                 : "Show the subfolders of \(row.lastPathComponent)")
             Checkbox(mark: mark, label: row.lastPathComponent) { choices.toggle(row) }
@@ -334,57 +351,63 @@ private struct FolderRow: View {
                 .resizable()
                 .frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.lastPathComponent).font(.system(size: 13, weight: .semibold))
+                Text(row.lastPathComponent).font(Typography.bodySemibold)
                 if let estimate, estimate.failed {
-                    Text("Couldn't look inside it; it can still be searched.")
-                        .font(.system(size: 11))
+                    Text("Could not estimate folder.")
+                        .font(Typography.caption)
                         .foregroundStyle(.secondary)
                 } else if let estimate, !estimate.readable {
                     HStack(spacing: 6) {
-                        Text("macOS isn't letting DigUp read it.")
-                            .font(.system(size: 11))
+                        Text("macOS is blocking access to this folder.")
+                            .font(Typography.caption)
                             .foregroundStyle(.orange)
                         Button("Allow in Settings…", action: openFolderPrivacySettings)
                             .buttonStyle(.link)
-                            .font(.system(size: 11))
+                            .font(Typography.caption)
                     }
                 } else if let part, !part.files.isEmpty {
                     KindCounts(counts: part.files)
                 } else {
                     Text(estimate == nil ? tildePath(row.path)
                          : estimate!.files.isEmpty ? (choices.code ? "No code here" : "Nothing to search here yet")
-                         : "Nothing to search in the subfolders checked")
-                        .font(.system(size: 11))
+                         : "Nothing to search in the selected subfolders")
+                        .font(Typography.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
             Spacer(minLength: 8)
-            if let estimate {
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(estimate.files.isEmpty ? "—" : approximately(part?.seconds ?? 0))
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(mark == .off ? .tertiary : .primary)
-                    if choices.code, let bytes = part?.bytes, bytes > 0 {
-                        Text(roughBytes(bytes))
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    } else if let later = part?.later, later >= 30 {
-                        Text("+ \(roughDuration(later)) later")
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(.tertiary)
+            Group {
+                if let estimate {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(estimate.files.isEmpty ? "Empty" : approximately(part?.seconds ?? 0))
+                            .font(Typography.captionMedium.monospacedDigit())
+                            .foregroundStyle(mark == .off ? .tertiary : .primary)
+                        if choices.code, let bytes = part?.bytes, bytes > 0 {
+                            Text(roughBytes(bytes))
+                                .font(Typography.caption.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        } else if let later = part?.later, later >= 30 {
+                            Text("+ \(roughDuration(later)) later")
+                                .font(Typography.caption.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
                     }
+                    .help(choices.code ? Self.codeHelp : Self.laterHelp)
+                } else {
+                    SkeletonBar(width: 56, height: 12)
                 }
-                .help(choices.code ? Self.codeHelp : Self.laterHelp)
-            } else {
-                ProgressView().controlSize(.small)
             }
+            .frame(minWidth: 74, minHeight: 28, alignment: .trailing)
         }
         .padding(.leading, 6)
         .padding(.trailing, 12)
         .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(hoveringHeader ? Color.primary.opacity(0.05) : Color.clear))
         .contentShape(Rectangle())
+        .onHover { hoveringHeader = $0 }
         .onTapGesture { choices.toggle(row) }
         .accessibilityElement(children: .contain)
     }
@@ -394,6 +417,7 @@ private struct FolderRow: View {
 private struct SubfolderRow: View {
     let choices: FolderChoices
     let subfolder: FolderEstimate
+    @State private var hovering = false
 
     var body: some View {
         let on = choices.isSearched(subfolder.folder)
@@ -404,7 +428,7 @@ private struct SubfolderRow: View {
                 .resizable()
                 .frame(width: 18, height: 18)
             Text(name)
-                .font(.system(size: 12))
+                .font(Typography.body)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .layoutPriority(1)
@@ -412,16 +436,19 @@ private struct SubfolderRow: View {
                 .opacity(on ? 1 : 0.6)
             Spacer(minLength: 8)
             Text(approximately(subfolder.seconds)
-                 + (choices.code ? " · \(roughBytes(subfolder.bytes))"
+                 + (choices.code ? ", \(roughBytes(subfolder.bytes))"
                     : subfolder.laterSeconds >= 30 ? " + \(roughDuration(subfolder.laterSeconds)) later" : ""))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .font(Typography.captionMedium.monospacedDigit())
                 .foregroundStyle(on ? .secondary : .tertiary)
                 .help(choices.code ? FolderRow.codeHelp : FolderRow.laterHelp)
         }
         .padding(.leading, 56)
         .padding(.trailing, 12)
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(hovering ? Color.primary.opacity(0.05) : Color.clear))
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .onTapGesture { choices.toggle(subfolder: subfolder.folder) }
     }
 }

@@ -1,8 +1,9 @@
-"""DigUp Intel NPU embedding worker: EmbeddingGemma 2 on native OpenVINO.
+"""DigUp Intel NPU / Intel GPU embedding worker: EmbeddingGemma 2 on native OpenVINO.
 
 Runs EmbeddingGemma 2 (text, images, and audio) directly on Intel Core Ultra NPUs
-(Meteor Lake, Arrow Lake, Lunar Lake, Panther Lake, Wildcat Lake) on Windows and
-Linux using static-shape ONNX graphs and OpenVINO's native NPU blob cache.
+(Meteor Lake, Arrow Lake, Lunar Lake, Panther Lake, Wildcat Lake) and Intel GPUs
+(UHD, Iris Xe, Arc iGPU/dGPU) on Windows and Linux using static-shape ONNX graphs
+and OpenVINO's native model cache.
 
 Protocol: one JSON object per line on stdin, one JSON reply per line on stdout.
 Logs go to stderr. Matches `worker/digup_worker.py` and `Sources/DigUpKit/Worker.swift`:
@@ -16,8 +17,8 @@ Logs go to stderr. Matches `worker/digup_worker.py` and `Sources/DigUpKit/Worker
   Reply:  {"id": 2, "ok": true, "dim": 768, "count": N,
            "vectors": "<base64 float32 LE, N x dim>", "errors": [...]}
 
-Also supports `--probe` to check whether OpenVINO detects an Intel NPU without
-loading a model.
+Also supports `--probe` (optionally with `--device NPU|GPU|AUTO`) to check OpenVINO
+Intel NPU and Intel GPU availability without loading a model.
 """
 
 from __future__ import annotations
@@ -51,8 +52,26 @@ DIM = 768
 SUPPORTED_VISION_BUDGETS = (70, 140)
 QUERY_LEN = 32
 DOC_LEN = 256
+TEXT_MAX_TOKENS = 2048
+TEXT_MAX_WINDOWS = 8
+TEXT_PREFIX_MAX_TOKENS = 48
+TEXT_WINDOW_OVERLAP = 32
+_DOC_PREFIX_START = "title: "
+_DOC_PREFIX_SEP = " | text: "
 IMAGE_LEN = {70: 80, 140: 144}
 AUDIO_LEN = 256
+
+# Non-Intel / software OpenCL ICD tokens rejected when resolving an OpenVINO Intel GPU.
+_NON_INTEL_GPU_TOKENS = (
+    "nvidia",
+    "amd",
+    "radeon",
+    "geforce",
+    "microsoft basic",
+    "llvmpipe",
+    "swiftshader",
+    "dozen",
+)
 
 # Vision preprocessing constants (Gemma4ImageProcessor).
 VISION_PATCH = 16
@@ -171,6 +190,7 @@ DEFAULT_SPECIAL_IDS = {
 _NP_MODULE: Any = None
 _PROTOCOL_OUT: Any = None
 _AUDIO_TABLES_CACHE: tuple[Any, Any] | None = None
+_AUDIO_TABLES_F64_CACHE: tuple[Any, Any] | None = None
 _RESAMPLE_KERNEL_CACHE: dict[tuple[int, int], Any] = {}
 _VISION_POSITIONS_CACHE: dict[tuple[int, int, int], Any] = {}
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
@@ -376,7 +396,18 @@ def _format_error(error: BaseException, max_len: int = 300) -> str:
 
 
 def _is_cpu_device(device: str) -> bool:
-    return device == "CPU" or device.startswith("CPU.")
+    dev = device.strip().upper()
+    return dev == "CPU" or dev.startswith("CPU.")
+
+
+def _is_npu_device(device: str) -> bool:
+    dev = device.strip().upper()
+    return dev == "NPU" or dev.startswith("NPU.")
+
+
+def _is_gpu_device(device: str) -> bool:
+    dev = device.strip().upper()
+    return dev == "GPU" or dev.startswith("GPU.")
 
 
 def _safe_int(value: Any) -> int | None:
@@ -394,16 +425,84 @@ def _safe_str_list(value: Any) -> list[str] | None:
     return None
 
 
-def _get_supported_properties(core: Any, device: str) -> set[str]:
+def _normalize_device_type(value: Any) -> str | None:
+    if value is None:
+        return None
+    raw = getattr(value, "name", None)
+    text = str(raw if raw is not None else value).strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    if text in ("DISCRETE", "INTEGRATED"):
+        return text
+    return None
+
+
+def _get_supported_properties(core: Any, device: str) -> dict[str, str]:
+    """Return `{property_name: mutability}` (e.g. 'RO', 'RW', 'WO') from OpenVINO SUPPORTED_PROPERTIES."""
     try:
         raw = core.get_property(device, "SUPPORTED_PROPERTIES")
     except Exception:
-        return set()
+        return {}
     if isinstance(raw, dict):
-        return {str(k) for k in raw.keys()}
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            mut_raw = getattr(v, "name", None)
+            mut = str(mut_raw if mut_raw is not None else (v if v is not None else "")).strip().upper()
+            if "." in mut:
+                mut = mut.rsplit(".", 1)[-1]
+            out[str(k)] = mut
+        return out
     if isinstance(raw, (list, tuple, set)):
-        return {str(k) for k in raw}
-    return set()
+        return {str(k): "RW" for k in raw}
+    return {}
+
+
+def _is_writable_property(supported: dict[str, str] | set[str], name: str) -> bool:
+    """Return True if `name` is advertised by OpenVINO and not marked read-only ('RO')."""
+    if isinstance(supported, dict):
+        mut = supported.get(name)
+        if mut is None:
+            return False
+        return str(mut).strip().upper() != "RO"
+    return name in supported
+
+
+def _read_device_type(
+    core: Any,
+    device: str,
+    supported: dict[str, str],
+    full_name: str | None = None,
+) -> str | None:
+    if not supported or "DEVICE_TYPE" in supported:
+        try:
+            val = _normalize_device_type(core.get_property(device, "DEVICE_TYPE"))
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    if full_name:
+        low = full_name.lower()
+        if "(dgpu)" in low:
+            return "DISCRETE"
+        if "(igpu)" in low:
+            return "INTEGRATED"
+    return None
+
+
+def _read_gpu_total_mem_bytes(core: Any, device: str, supported: dict[str, str]) -> int | None:
+    if "GPU_DEVICE_TOTAL_MEM_SIZE" in supported:
+        try:
+            return _safe_int(core.get_property(device, "GPU_DEVICE_TOTAL_MEM_SIZE"))
+        except Exception:
+            return None
+    if not supported and _is_gpu_device(device):
+        try:
+            val = core.get_property(device, "GPU_DEVICE_TOTAL_MEM_SIZE")
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+        except Exception:
+            pass
+    return None
 
 
 def _process_rss_bytes() -> int | None:
@@ -517,6 +616,20 @@ def _l2_normalize(vector: Any) -> np.ndarray:
     return out
 
 
+def _resolve_requested_device(device: str | None = None) -> str:
+    """Resolve OpenVINO target device: CLI `--device` > `DIGUP_OPENVINO_DEVICE` > `DIGUP_NPU_OPENVINO_DEVICE` > 'NPU'."""
+    for raw in (
+        device,
+        os.environ.get("DIGUP_OPENVINO_DEVICE", ""),
+        os.environ.get("DIGUP_NPU_OPENVINO_DEVICE", ""),
+    ):
+        if raw is not None:
+            cleaned = str(raw).strip().upper()
+            if cleaned:
+                return cleaned
+    return "NPU"
+
+
 def _resolve_openvino_device(available_devices: list[str], target: str) -> str | None:
     """Match an exact OpenVINO device name or numbered variant (e.g. `NPU` -> `NPU.0`)."""
     if target in available_devices:
@@ -528,8 +641,69 @@ def _resolve_openvino_device(available_devices: list[str], target: str) -> str |
     return None
 
 
-def probe_npu() -> dict[str, Any]:
-    """Check OpenVINO Intel NPU device availability and required Python packages."""
+def _is_intel_gpu_vendor(full_name: str | None, arch: str | None) -> bool:
+    """Return True iff an OpenVINO GPU reports Intel vendor identity and is not a non-Intel/software ICD."""
+    name_low = (full_name or "").lower()
+    if any(tok in name_low for tok in _NON_INTEL_GPU_TOKENS):
+        return False
+    if "intel" in name_low:
+        return True
+    arch_low = (arch or "").lower()
+    if "0x8086" in arch_low:
+        return True
+    return False
+
+
+def _resolve_intel_gpu_device(core: Any, available_devices: list[str], target: str = "GPU") -> str | None:
+    """Resolve an Intel GPU device from OpenVINO `available_devices`, verifying Intel vendor and preferring dGPU."""
+    target_norm = target.strip().upper()
+    if not _is_gpu_device(target_norm):
+        return None
+
+    if target_norm == "GPU":
+        candidates = [dev for dev in available_devices if _is_gpu_device(dev)]
+    else:
+        candidates = [dev for dev in available_devices if dev.strip().upper() == target_norm]
+
+    if not candidates:
+        return None
+
+    eligible: list[tuple[int, int, int, str]] = []
+    for idx, dev in enumerate(candidates):
+        full_name: str | None = None
+        arch: str | None = None
+        try:
+            val = core.get_property(dev, "FULL_DEVICE_NAME")
+            if val is not None:
+                full_name = str(val)
+        except Exception:
+            pass
+        try:
+            val = core.get_property(dev, "DEVICE_ARCHITECTURE")
+            if val is not None:
+                arch = str(val)
+        except Exception:
+            pass
+
+        if not _is_intel_gpu_vendor(full_name, arch):
+            continue
+
+        supported = _get_supported_properties(core, dev)
+        dev_type = _read_device_type(core, dev, supported, full_name)
+        total_mem = _read_gpu_total_mem_bytes(core, dev, supported)
+
+        is_discrete = 1 if dev_type == "DISCRETE" else 0
+        mem_score = total_mem if total_mem is not None and total_mem > 0 else 0
+        eligible.append((is_discrete, mem_score, -idx, dev))
+
+    if not eligible:
+        return None
+    eligible.sort(reverse=True)
+    return eligible[0][3]
+
+
+def probe_npu(device: str | None = None) -> dict[str, Any]:
+    """Check OpenVINO Intel NPU and Intel GPU device availability and required Python packages."""
     t0 = time.perf_counter()
     result: dict[str, Any] = {
         "available": False,
@@ -537,12 +711,20 @@ def probe_npu() -> dict[str, Any]:
         "arch": platform.machine(),
         "devices": [],
         "device": None,
+        "npu_available": False,
         "npu_name": None,
         "npu_arch": None,
         "npu_driver_version": None,
         "npu_max_tiles": None,
         "npu_total_mem_bytes": None,
         "npu_alloc_mem_bytes": None,
+        "gpu_available": False,
+        "gpu_device": None,
+        "gpu_name": None,
+        "gpu_arch": None,
+        "gpu_type": None,
+        "gpu_total_mem_bytes": None,
+        "gpu_error": None,
         "optimization_capabilities": None,
         "openvino_version": None,
         "probe_ms": 0.0,
@@ -552,25 +734,33 @@ def probe_npu() -> dict[str, Any]:
         try:
             _np()
         except Exception as error:
-            result["error"] = f"numpy not importable: {error}"
+            msg = f"numpy not importable: {error}"
+            result["error"] = msg
+            result["gpu_error"] = msg
             return result
 
         try:
             import PIL.Image  # noqa: F401
         except Exception as error:
-            result["error"] = f"Pillow (PIL) not importable: {error}"
+            msg = f"Pillow (PIL) not importable: {error}"
+            result["error"] = msg
+            result["gpu_error"] = msg
             return result
 
         try:
             import tokenizers  # noqa: F401
         except Exception as error:
-            result["error"] = f"tokenizers not importable: {error}"
+            msg = f"tokenizers not importable: {error}"
+            result["error"] = msg
+            result["gpu_error"] = msg
             return result
 
         try:
             import openvino as ov
         except Exception as error:
-            result["error"] = f"openvino not importable: {error}"
+            msg = f"openvino not importable: {error}"
+            result["error"] = msg
+            result["gpu_error"] = msg
             return result
 
         result["openvino_version"] = getattr(ov, "__version__", "unknown")
@@ -580,64 +770,167 @@ def probe_npu() -> dict[str, Any]:
             devices = list(core.available_devices)
             result["devices"] = devices
         except Exception as error:
-            result["error"] = f"OpenVINO Core initialization failed: {error}"
+            msg = f"OpenVINO Core initialization failed: {error}"
+            result["error"] = msg
+            result["gpu_error"] = msg
             return result
 
-        override = os.environ.get("DIGUP_NPU_OPENVINO_DEVICE", "").strip().upper()
-        target = override or "NPU"
-        resolved = _resolve_openvino_device(devices, target)
-        if resolved is None:
-            if target == "NPU":
-                result["error"] = f"no Intel NPU reported by OpenVINO (devices: {devices})"
-            else:
-                result["error"] = f"OpenVINO device '{target}' not reported (devices: {devices})"
-            return result
+        target = _resolve_requested_device(device)
 
-        result["device"] = resolved
-        npu_name = "Intel NPU"
-        try:
-            npu_name = str(core.get_property(resolved, "FULL_DEVICE_NAME"))
-        except Exception:
-            pass
-        result["npu_name"] = npu_name
-
-        try:
-            result["npu_arch"] = str(core.get_property(resolved, "DEVICE_ARCHITECTURE"))
-        except Exception:
-            pass
-
-        supported = _get_supported_properties(core, resolved)
-        if "NPU_DRIVER_VERSION" in supported:
+        # Probe Intel NPU.
+        npu_target = target if _is_npu_device(target) else "NPU"
+        resolved_npu = _resolve_openvino_device(devices, npu_target)
+        npu_opt_caps: list[str] | None = None
+        if resolved_npu is not None:
+            result["npu_available"] = True
+            npu_name = "Intel NPU"
             try:
-                val = core.get_property(resolved, "NPU_DRIVER_VERSION")
+                val = core.get_property(resolved_npu, "FULL_DEVICE_NAME")
                 if val is not None:
-                    result["npu_driver_version"] = str(val)
+                    npu_name = str(val)
             except Exception:
                 pass
-        if "NPU_MAX_TILES" in supported:
+            result["npu_name"] = npu_name
             try:
-                result["npu_max_tiles"] = _safe_int(core.get_property(resolved, "NPU_MAX_TILES"))
+                val = core.get_property(resolved_npu, "DEVICE_ARCHITECTURE")
+                if val is not None:
+                    result["npu_arch"] = str(val)
             except Exception:
                 pass
-        if "NPU_DEVICE_TOTAL_MEM_SIZE" in supported:
-            try:
-                result["npu_total_mem_bytes"] = _safe_int(core.get_property(resolved, "NPU_DEVICE_TOTAL_MEM_SIZE"))
-            except Exception:
-                pass
-        if "NPU_DEVICE_ALLOC_MEM_SIZE" in supported:
-            try:
-                result["npu_alloc_mem_bytes"] = _safe_int(core.get_property(resolved, "NPU_DEVICE_ALLOC_MEM_SIZE"))
-            except Exception:
-                pass
-        if "OPTIMIZATION_CAPABILITIES" in supported:
-            try:
-                result["optimization_capabilities"] = _safe_str_list(
-                    core.get_property(resolved, "OPTIMIZATION_CAPABILITIES")
-                )
-            except Exception:
-                pass
+            npu_supported = _get_supported_properties(core, resolved_npu)
+            if "NPU_DRIVER_VERSION" in npu_supported:
+                try:
+                    val = core.get_property(resolved_npu, "NPU_DRIVER_VERSION")
+                    if val is not None:
+                        result["npu_driver_version"] = str(val)
+                except Exception:
+                    pass
+            if "NPU_MAX_TILES" in npu_supported:
+                try:
+                    result["npu_max_tiles"] = _safe_int(core.get_property(resolved_npu, "NPU_MAX_TILES"))
+                except Exception:
+                    pass
+            if "NPU_DEVICE_TOTAL_MEM_SIZE" in npu_supported:
+                try:
+                    result["npu_total_mem_bytes"] = _safe_int(
+                        core.get_property(resolved_npu, "NPU_DEVICE_TOTAL_MEM_SIZE")
+                    )
+                except Exception:
+                    pass
+            if "NPU_DEVICE_ALLOC_MEM_SIZE" in npu_supported:
+                try:
+                    result["npu_alloc_mem_bytes"] = _safe_int(
+                        core.get_property(resolved_npu, "NPU_DEVICE_ALLOC_MEM_SIZE")
+                    )
+                except Exception:
+                    pass
+            if "OPTIMIZATION_CAPABILITIES" in npu_supported:
+                try:
+                    npu_opt_caps = _safe_str_list(core.get_property(resolved_npu, "OPTIMIZATION_CAPABILITIES"))
+                except Exception:
+                    pass
 
-        result["available"] = True
+        # Probe Intel GPU (verifying Intel vendor and preferring discrete over integrated).
+        gpu_target = target if _is_gpu_device(target) else "GPU"
+        resolved_gpu = _resolve_intel_gpu_device(core, devices, gpu_target)
+        gpu_opt_caps: list[str] | None = None
+        if resolved_gpu is not None:
+            result["gpu_available"] = True
+            result["gpu_device"] = resolved_gpu
+            gpu_name = "Intel GPU"
+            try:
+                val = core.get_property(resolved_gpu, "FULL_DEVICE_NAME")
+                if val is not None:
+                    gpu_name = str(val)
+            except Exception:
+                pass
+            result["gpu_name"] = gpu_name
+            try:
+                val = core.get_property(resolved_gpu, "DEVICE_ARCHITECTURE")
+                if val is not None:
+                    result["gpu_arch"] = str(val)
+            except Exception:
+                pass
+            gpu_supported = _get_supported_properties(core, resolved_gpu)
+            result["gpu_type"] = _read_device_type(core, resolved_gpu, gpu_supported, gpu_name)
+            result["gpu_total_mem_bytes"] = _read_gpu_total_mem_bytes(core, resolved_gpu, gpu_supported)
+            if "OPTIMIZATION_CAPABILITIES" in gpu_supported:
+                try:
+                    gpu_opt_caps = _safe_str_list(core.get_property(resolved_gpu, "OPTIMIZATION_CAPABILITIES"))
+                except Exception:
+                    pass
+        else:
+            has_any_gpu = (
+                any(_is_gpu_device(d) for d in devices)
+                if gpu_target == "GPU"
+                else any(d.strip().upper() == gpu_target for d in devices)
+            )
+            if has_any_gpu:
+                result["gpu_error"] = (
+                    f"no Intel GPU reported by OpenVINO for '{gpu_target}' (non-Intel GPU skipped; devices: {devices})"
+                )
+            elif gpu_target == "GPU":
+                result["gpu_error"] = f"no Intel GPU reported by OpenVINO (devices: {devices})"
+            else:
+                result["gpu_error"] = f"OpenVINO GPU device '{gpu_target}' not reported (devices: {devices})"
+
+        # Determine top-level `available`, `device`, `optimization_capabilities`, and `error` for requested target.
+        if _is_gpu_device(target):
+            result["available"] = bool(result["gpu_available"])
+            result["device"] = resolved_gpu
+            result["optimization_capabilities"] = gpu_opt_caps
+            if not result["available"]:
+                result["error"] = result["gpu_error"]
+        elif target == "AUTO":
+            result["available"] = bool(result["npu_available"] or result["gpu_available"])
+            if resolved_npu is not None:
+                result["device"] = resolved_npu
+                result["optimization_capabilities"] = npu_opt_caps
+            elif resolved_gpu is not None:
+                result["device"] = resolved_gpu
+                result["optimization_capabilities"] = gpu_opt_caps
+            else:
+                result["error"] = f"no Intel NPU or Intel GPU reported by OpenVINO (devices: {devices})"
+        elif _is_npu_device(target):
+            result["available"] = bool(result["npu_available"])
+            result["device"] = resolved_npu
+            result["optimization_capabilities"] = npu_opt_caps
+            if not result["available"]:
+                if target == "NPU":
+                    result["error"] = f"no Intel NPU reported by OpenVINO (devices: {devices})"
+                else:
+                    result["error"] = f"OpenVINO device '{target}' not reported (devices: {devices})"
+        else:
+            resolved_other = _resolve_openvino_device(devices, target)
+            if resolved_other is None:
+                result["available"] = False
+                result["error"] = f"OpenVINO device '{target}' not reported (devices: {devices})"
+            else:
+                result["available"] = True
+                result["device"] = resolved_other
+                if result["npu_name"] is None:
+                    try:
+                        val = core.get_property(resolved_other, "FULL_DEVICE_NAME")
+                        if val is not None:
+                            result["npu_name"] = str(val)
+                    except Exception:
+                        pass
+                if result["npu_arch"] is None:
+                    try:
+                        val = core.get_property(resolved_other, "DEVICE_ARCHITECTURE")
+                        if val is not None:
+                            result["npu_arch"] = str(val)
+                    except Exception:
+                        pass
+                other_supported = _get_supported_properties(core, resolved_other)
+                if "OPTIMIZATION_CAPABILITIES" in other_supported:
+                    try:
+                        result["optimization_capabilities"] = _safe_str_list(
+                            core.get_property(resolved_other, "OPTIMIZATION_CAPABILITIES")
+                        )
+                    except Exception:
+                        pass
+
         return result
     finally:
         result["probe_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -852,6 +1145,117 @@ def text_fits(tokenizer: Any, text: str, length: int) -> bool:
     return len(enc.ids) + _special_token_count(tokenizer) <= length
 
 
+def _split_text_prefix_and_body(
+    tokenizer: Any,
+    raw_text: Any,
+    enc: Any,
+    forbidden_ids: frozenset[int],
+    *,
+    prefix_max_tokens: int = TEXT_PREFIX_MAX_TOKENS,
+    max_tokens: int = TEXT_MAX_TOKENS,
+) -> tuple[list[int], list[int]]:
+    """Extract `"title: ... | text: "` prefix tokens (<= `prefix_max_tokens`) and body tokens for sliding windows."""
+    all_ids = list(enc.ids)
+    if not all_ids or prefix_max_tokens <= 0:
+        return [], all_ids
+
+    clean = sanitize_text(raw_text, max_chars=MAX_TEXT_CHARS)
+    if not clean.startswith(_DOC_PREFIX_START):
+        return [], all_ids
+
+    sep_idx = clean.find(_DOC_PREFIX_SEP, len(_DOC_PREFIX_START), 1024)
+    if sep_idx == -1:
+        return [], all_ids
+
+    prefix_str = clean[: sep_idx + len(_DOC_PREFIX_SEP)]
+    body_str = clean[sep_idx + len(_DOC_PREFIX_SEP) :]
+    if not body_str.strip():
+        return [], all_ids
+
+    prefix_enc = _encode_user_text(
+        tokenizer,
+        prefix_str,
+        forbidden_ids=forbidden_ids,
+        max_tokens=prefix_max_tokens + 1,
+    )
+    if not prefix_enc.ids:
+        return [], all_ids
+
+    if len(prefix_enc.ids) <= prefix_max_tokens:
+        prefix_ids = list(prefix_enc.ids)
+        if len(all_ids) > len(prefix_ids) and all_ids[: len(prefix_ids)] == prefix_ids:
+            body_ids = all_ids[len(prefix_ids) :]
+        else:
+            body_budget = max(1, max_tokens - len(prefix_ids))
+            body_enc = _encode_user_text(
+                tokenizer,
+                body_str,
+                forbidden_ids=forbidden_ids,
+                max_tokens=body_budget,
+            )
+            body_ids = list(body_enc.ids)
+    else:
+        sep_enc = _encode_user_text(
+            tokenizer,
+            _DOC_PREFIX_SEP,
+            forbidden_ids=forbidden_ids,
+            max_tokens=prefix_max_tokens,
+        )
+        sep_ids = list(sep_enc.ids)
+        if 0 < len(sep_ids) < prefix_max_tokens:
+            head_budget = prefix_max_tokens - len(sep_ids)
+            prefix_ids = list(prefix_enc.ids[:head_budget]) + sep_ids
+        else:
+            prefix_ids = list(prefix_enc.ids[:prefix_max_tokens])
+        body_budget = max(1, max_tokens - len(prefix_ids))
+        body_enc = _encode_user_text(
+            tokenizer,
+            body_str,
+            forbidden_ids=forbidden_ids,
+            max_tokens=body_budget,
+        )
+        body_ids = list(body_enc.ids)
+
+    if not body_ids:
+        return [], all_ids
+    return prefix_ids, body_ids
+
+
+def _build_text_windows(
+    prefix_ids: list[int],
+    body_ids: list[int],
+    max_content: int,
+    *,
+    overlap: int = TEXT_WINDOW_OVERLAP,
+    max_windows: int = TEXT_MAX_WINDOWS,
+) -> list[tuple[list[int], int]]:
+    """Slide overlapping windows across `body_ids`, prepending `prefix_ids` to every window.
+
+    Returns a list of `(window_content_ids, body_token_weight)` pairs, capped at `max_windows`.
+    """
+    if max_content <= 0:
+        raise ValueError(f"max_content must be positive, got {max_content}")
+    if not body_ids:
+        return [(list(prefix_ids[:max_content]), max(1, min(len(prefix_ids), max_content)))]
+
+    eff_prefix = prefix_ids[: min(len(prefix_ids), max_content // 2)]
+    win_body = max_content - len(eff_prefix)
+    eff_overlap = min(max(0, overlap), win_body // 4)
+    stride = max(1, win_body - eff_overlap)
+
+    windows: list[tuple[list[int], int]] = []
+    total_body = len(body_ids)
+    start = 0
+    while start < total_body and len(windows) < max_windows:
+        end = min(total_body, start + win_body)
+        chunk = body_ids[start:end]
+        windows.append((eff_prefix + chunk, len(chunk)))
+        if end >= total_body:
+            break
+        start += stride
+    return windows
+
+
 def build_media_prompt(
     specials: tuple[int, int, int, int, int],
     media_tokens: int,
@@ -908,7 +1312,7 @@ def _normalize_high_depth_to_l(img: Any) -> Any:
     from PIL import Image
 
     np = _np()
-    arr = np.asarray(img, dtype=np.float32)
+    arr = np.asarray(img, dtype=np.float64)
     mode = img.mode
     finite_mask = np.isfinite(arr)
     has_nonfinite = not bool(np.all(finite_mask))
@@ -1089,6 +1493,10 @@ def preprocess_image(
     )
 
     with Image.open(file_path) as raw:
+        if raw.format != "JPEG":
+            # Match PIL.ImageOps.exif_transpose(): decoders such as libtiff apply EXIF orientation
+            # during load() and clear tag 274; keep JPEGs unloaded until after draft().
+            raw.load()
         orig_w, orig_h = raw.size
         orient = 1
         try:
@@ -1195,6 +1603,21 @@ def _audio_tables() -> tuple[np.ndarray, np.ndarray]:
     return _AUDIO_TABLES_CACHE
 
 
+def _audio_tables_f64() -> tuple[np.ndarray, np.ndarray]:
+    """Cached float64 views of `_audio_tables()` for overflow-safe STFT and mel projection."""
+    global _AUDIO_TABLES_F64_CACHE
+    if _AUDIO_TABLES_F64_CACHE is not None:
+        return _AUDIO_TABLES_F64_CACHE
+
+    np = _np()
+    window_f32, filters_f32 = _audio_tables()
+    _AUDIO_TABLES_F64_CACHE = (
+        np.ascontiguousarray(window_f32, dtype=np.float64),
+        np.ascontiguousarray(filters_f32, dtype=np.float64),
+    )
+    return _AUDIO_TABLES_F64_CACHE
+
+
 def compute_log_mel(samples: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
     """Compute Gemma4AudioFeatureExtractor log-mel features for up to 10 s of 16 kHz mono float32 audio.
 
@@ -1213,19 +1636,23 @@ def compute_log_mel(samples: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
     if valid_frames <= 0:
         raise ValueError("audio clip too short for even one mel frame")
 
-    window, filters = _audio_tables()
+    window_f32, _ = _audio_tables()
+    _, filters_f64 = _audio_tables_f64()
     half = AUDIO_FRAME_LEN // 2
     padded = np.pad(arr, (half, AUDIO_FRAME_LEN), mode="constant", constant_values=0.0)
 
-    # Zero-copy stride-trick framing: frame i covers padded[i * HOP : i * HOP + FRAME].
+    # Zero-copy stride-trick framing; promote windowed frames to float64 before rfft/matmul
+    # to avoid NumPy 2.x complex64/float32 overflow NaNs while matching float32 Hann framing exactly.
     strided = np.lib.stride_tricks.sliding_window_view(padded, AUDIO_FRAME_LEN)
     frames_view = strided[::AUDIO_HOP_LEN][:valid_frames]
-    frames_f32 = frames_view * window[None, :]
-    spec = np.fft.rfft(frames_f32, n=AUDIO_FFT_LEN, axis=-1)
-    mag = np.abs(spec).astype(np.float32, copy=False)
-    mel_energy = mag @ filters
-    mel_energy += np.float32(AUDIO_MEL_FLOOR)
-    log_mel = np.log(mel_energy, out=mel_energy)
+    frames_f32 = frames_view * window_f32[None, :]
+    spec = np.fft.rfft(frames_f32.astype(np.float64), n=AUDIO_FFT_LEN, axis=-1)
+    mag = np.abs(spec)
+    mel_energy = mag @ filters_f64
+    mel_energy += AUDIO_MEL_FLOOR
+    log_mel = np.log(mel_energy, out=mel_energy).astype(np.float32, copy=False)
+    if not np.all(np.isfinite(log_mel)):
+        raise ValueError("log-mel features contain non-finite values")
 
     features = np.zeros((1, AUDIO_FRAMES, AUDIO_MELS), dtype=np.float32)
     features[0, :valid_frames, :] = log_mel
@@ -1238,7 +1665,7 @@ def compute_log_mel(samples: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
 
 
 def _lowpass_kernel(src_rate: int, dst_rate: int) -> np.ndarray:
-    """Cached Kaiser-windowed sinc anti-aliasing FIR kernel for downsampling `src_rate -> dst_rate`."""
+    """Cached Kaiser-windowed sinc anti-aliasing FIR kernel (float64) for downsampling `src_rate -> dst_rate`."""
     key = (src_rate, dst_rate)
     cached = _RESAMPLE_KERNEL_CACHE.get(key)
     if cached is not None:
@@ -1250,7 +1677,7 @@ def _lowpass_kernel(src_rate: int, dst_rate: int) -> np.ndarray:
     num_taps = min(num_taps, 511)
     n = np.arange(num_taps, dtype=np.float64) - (num_taps - 1) / 2.0
     kernel = np.sinc(n * cutoff) * np.kaiser(num_taps, 6.0)
-    kernel = (kernel / np.sum(kernel)).astype(np.float32)
+    kernel = np.ascontiguousarray(kernel / np.sum(kernel), dtype=np.float64)
     if len(_RESAMPLE_KERNEL_CACHE) >= 32:
         _RESAMPLE_KERNEL_CACHE.clear()
     _RESAMPLE_KERNEL_CACHE[key] = kernel
@@ -1258,54 +1685,68 @@ def _lowpass_kernel(src_rate: int, dst_rate: int) -> np.ndarray:
 
 
 def _resample_audio(samples: np.ndarray, src_rate: int, dst_rate: int = AUDIO_SAMPLE_RATE) -> np.ndarray:
-    """Anti-aliased resampling using Kaiser-sinc low-pass filtering + exact-step chunked interpolation."""
+    """Anti-aliased resampling using float64 Kaiser-sinc low-pass filtering + exact-step chunked interpolation."""
     np = _np()
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     if src_rate == dst_rate or arr.size == 0:
         return arr
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("audio contains non-finite samples")
 
-    out_len = max(1, int(round(arr.size * (float(dst_rate) / float(src_rate)))))
-    if src_rate > dst_rate and arr.size > 1:
+    arr64 = arr.astype(np.float64, copy=False)
+    out_len = max(1, int(round(arr64.size * (float(dst_rate) / float(src_rate)))))
+    if src_rate > dst_rate and arr64.size > 1:
         kernel = _lowpass_kernel(src_rate, dst_rate)
         num_taps = int(kernel.size)
         half = num_taps // 2
-        padded = np.pad(arr, (half, half), mode="edge")
+        padded = np.pad(arr64, (half, half), mode="edge")
         if num_taps <= 65:
             if src_rate % dst_rate == 0:
                 # Decimated strided BLAS dot product skips computing discarded intermediate samples.
                 stride = src_rate // dst_rate
                 views = np.lib.stride_tricks.sliding_window_view(padded, num_taps)[::stride][:out_len]
-                return np.ascontiguousarray(views @ kernel[::-1], dtype=np.float32)
-            filtered = np.convolve(padded, kernel, mode="valid").astype(np.float32, copy=False)
+                with np.errstate(over="ignore"):
+                    out = np.ascontiguousarray(views @ kernel[::-1], dtype=np.float32)
+                if not np.all(np.isfinite(out)):
+                    raise ValueError("resampled audio contains non-finite samples")
+                return out
+            filtered = np.convolve(padded, kernel, mode="valid")
         else:
-            block = min(arr.size, 65_536)
+            block = min(arr64.size, 65_536)
             fft_len = 1 << (block + num_taps - 2).bit_length()
             k_fft = np.fft.rfft(kernel, n=fft_len)
-            filtered = np.empty(arr.size, dtype=np.float32)
-            for start in range(0, arr.size, block):
-                end = min(arr.size, start + block)
+            filtered = np.empty(arr64.size, dtype=np.float64)
+            for start in range(0, arr64.size, block):
+                end = min(arr64.size, start + block)
                 seg = padded[start : end + num_taps - 1]
                 conv = np.fft.irfft(np.fft.rfft(seg, n=fft_len) * k_fft, n=fft_len)
-                filtered[start:end] = conv[num_taps - 1 : num_taps - 1 + (end - start)].astype(np.float32)
+                filtered[start:end] = conv[num_taps - 1 : num_taps - 1 + (end - start)]
     else:
-        filtered = arr
+        filtered = arr64
 
     if src_rate > dst_rate and src_rate % dst_rate == 0:
         stride = src_rate // dst_rate
-        return np.ascontiguousarray(filtered[::stride][:out_len], dtype=np.float32)
+        with np.errstate(over="ignore"):
+            out = np.ascontiguousarray(filtered[::stride][:out_len], dtype=np.float32)
+        if not np.all(np.isfinite(out)):
+            raise ValueError("resampled audio contains non-finite samples")
+        return out
 
     step = float(src_rate) / float(dst_rate)
     out = np.empty(out_len, dtype=np.float32)
     last_idx = filtered.size - 1
     chunk = 32_768
-    for start in range(0, out_len, chunk):
-        end = min(out_len, start + chunk)
-        pos = np.arange(start, end, dtype=np.float64) * step
-        idx0 = np.floor(pos).astype(np.int64)
-        frac = (pos - idx0).astype(np.float32)
-        np.clip(idx0, 0, last_idx, out=idx0)
-        idx1 = np.minimum(idx0 + 1, last_idx)
-        out[start:end] = filtered[idx0] * (1.0 - frac) + filtered[idx1] * frac
+    with np.errstate(over="ignore"):
+        for start in range(0, out_len, chunk):
+            end = min(out_len, start + chunk)
+            pos = np.arange(start, end, dtype=np.float64) * step
+            idx0 = np.floor(pos).astype(np.int64)
+            frac = pos - idx0
+            np.clip(idx0, 0, last_idx, out=idx0)
+            idx1 = np.minimum(idx0 + 1, last_idx)
+            out[start:end] = (filtered[idx0] * (1.0 - frac) + filtered[idx1] * frac).astype(np.float32)
+    if not np.all(np.isfinite(out)):
+        raise ValueError("resampled audio contains non-finite samples")
     return out
 
 
@@ -1508,6 +1949,8 @@ def read_wav_mono_16k(path: str, max_seconds: float = AUDIO_WINDOW_SECONDS * AUD
 
     if rate != AUDIO_SAMPLE_RATE:
         samples = _resample_audio(samples, rate, AUDIO_SAMPLE_RATE)
+        if not np.all(np.isfinite(samples)):
+            raise ValueError("audio contains non-finite samples")
 
     return samples
 
@@ -1596,7 +2039,7 @@ def _parse_max_non_pinned_stages(override: int | None) -> int:
 
 
 class OpenVINONPUEmbedder:
-    """EmbeddingGemma 2 running on Intel NPU via native OpenVINO static ONNX graphs."""
+    """EmbeddingGemma 2 running on Intel NPU or Intel GPU via native OpenVINO static ONNX graphs."""
 
     def __init__(
         self,
@@ -1604,6 +2047,7 @@ class OpenVINONPUEmbedder:
         text_only: bool,
         cache_dir: str | None = None,
         max_non_pinned_stages: int | None = None,
+        device: str | None = None,
     ) -> None:
         import openvino as ov
         from tokenizers import Tokenizer
@@ -1622,19 +2066,35 @@ class OpenVINONPUEmbedder:
 
         self.core = ov.Core()
         available_devices = list(self.core.available_devices)
-        override = os.environ.get("DIGUP_NPU_OPENVINO_DEVICE", "").strip().upper()
-        target = override or "NPU"
-        resolved = _resolve_openvino_device(available_devices, target)
-        if resolved is None:
-            raise RuntimeError(
-                f"OpenVINO device '{target}' is not available (devices: {available_devices})"
+        target = _resolve_requested_device(device)
+        if _is_gpu_device(target):
+            resolved = _resolve_intel_gpu_device(self.core, available_devices, target)
+            if resolved is None:
+                raise RuntimeError(
+                    f"Intel GPU OpenVINO device '{target}' is not available (devices: {available_devices})"
+                )
+        elif target == "AUTO":
+            resolved = _resolve_openvino_device(available_devices, "NPU") or _resolve_intel_gpu_device(
+                self.core, available_devices, "GPU"
             )
+            if resolved is None:
+                raise RuntimeError(
+                    f"no Intel NPU or Intel GPU reported by OpenVINO (devices: {available_devices})"
+                )
+        else:
+            resolved = _resolve_openvino_device(available_devices, target)
+            if resolved is None:
+                raise RuntimeError(
+                    f"OpenVINO device '{target}' is not available (devices: {available_devices})"
+                )
         self.device = resolved
-        self._device_supported_props: dict[str, set[str]] = {}
+        self._device_supported_props: dict[str, dict[str, str]] = {}
         self._device_name: str | None = None
         self._device_arch: str | None = None
+        self._device_type: str | None = None
         self._driver_version: str | None = None
         self._npu_total_mem_bytes: int | None = None
+        self._gpu_total_mem_bytes: int | None = None
         self._init_device_metadata()
 
         started = time.perf_counter()
@@ -1666,7 +2126,7 @@ class OpenVINONPUEmbedder:
         # Document, vision, and audio stages compile lazily and are LRU-evicted to keep RAM bounded.
         self._load_stage("text_q32", "model_text_q32.onnx", allow_cpu_fallback=False)
 
-        # Warm up query pipeline on NPU and verify it yields a valid finite unit vector.
+        # Warm up query pipeline on target device and verify it yields a valid finite unit vector.
         warm_vecs, warm_errs = self.embed_texts(["task: search result | query: warm up"])
         if not warm_vecs or warm_errs[0] is not None or warm_vecs[0] is None:
             raise RuntimeError(f"query warmup failed: {warm_errs[0] if warm_errs else 'no output'}")
@@ -1711,8 +2171,10 @@ class OpenVINONPUEmbedder:
                 )
             except Exception:
                 pass
+        self._device_type = _read_device_type(self.core, self.device, supported, self._device_name)
+        self._gpu_total_mem_bytes = _read_gpu_total_mem_bytes(self.core, self.device, supported)
 
-    def _supported_properties(self, device: str) -> set[str]:
+    def _supported_properties(self, device: str) -> dict[str, str]:
         cached = self._device_supported_props.get(device)
         if cached is not None:
             return cached
@@ -1808,10 +2270,12 @@ class OpenVINONPUEmbedder:
                     "device": self.device,
                     "device_name": self._device_name,
                     "device_arch": self._device_arch,
+                    "device_type": self._device_type,
                     "driver_version": self._driver_version,
                     "openvino_version": self._openvino_version,
                     "npu_alloc_mem_bytes": npu_alloc_mem,
                     "npu_total_mem_bytes": self._npu_total_mem_bytes,
+                    "gpu_total_mem_bytes": self._gpu_total_mem_bytes,
                     "rss_bytes": _process_rss_bytes(),
                     "uptime_seconds": round(time.monotonic() - self._started_monotonic, 2),
                     "requests_total": self._requests_total,
@@ -1880,29 +2344,37 @@ class OpenVINONPUEmbedder:
         config: dict[str, Any] = {}
         supported = self._supported_properties(device)
 
-        if "PERFORMANCE_HINT" in supported:
+        if _is_writable_property(supported, "PERFORMANCE_HINT"):
             config["PERFORMANCE_HINT"] = "LATENCY"
 
         if _is_cpu_device(device):
-            if "NUM_STREAMS" in supported:
+            if _is_writable_property(supported, "NUM_STREAMS"):
                 config["NUM_STREAMS"] = "1"
-            if "PERFORMANCE_HINT_NUM_REQUESTS" in supported:
+            if _is_writable_property(supported, "PERFORMANCE_HINT_NUM_REQUESTS"):
                 config["PERFORMANCE_HINT_NUM_REQUESTS"] = 1
-        else:
+        elif _is_npu_device(device):
             is_interactive = stage_name == "text_q32" or self.text_only
-            if "WORKLOAD_TYPE" in supported:
+            if _is_writable_property(supported, "WORKLOAD_TYPE"):
                 config["WORKLOAD_TYPE"] = "DEFAULT" if is_interactive else "BACKGROUND"
             if (
                 is_interactive
-                and "NPU_TURBO" in supported
+                and _is_writable_property(supported, "NPU_TURBO")
                 and os.environ.get("DIGUP_NPU_TURBO", "").strip().lower() in ("1", "true", "yes", "on")
             ):
                 config["NPU_TURBO"] = "YES"
+        elif _is_gpu_device(device):
+            # EmbeddingGemma 2 activations overflow float16 (OpenVINO GPU's default); force f32 activations.
+            if _is_writable_property(supported, "INFERENCE_PRECISION_HINT"):
+                precision = os.environ.get("DIGUP_OV_GPU_PRECISION", "").strip().lower() or "f32"
+                config["INFERENCE_PRECISION_HINT"] = precision
 
-        if stage_cache is not None:
+        if stage_cache is not None and supported.get("CACHE_DIR") != "RO":
             config["CACHE_DIR"] = str(stage_cache)
-            if "CACHE_MODE" in supported:
-                cache_mode_env = os.environ.get("DIGUP_NPU_CACHE_MODE", "").strip().upper()
+            if _is_writable_property(supported, "CACHE_MODE"):
+                cache_mode_env = (
+                    os.environ.get("DIGUP_OPENVINO_CACHE_MODE", "").strip().upper()
+                    or os.environ.get("DIGUP_NPU_CACHE_MODE", "").strip().upper()
+                )
                 if cache_mode_env:
                     config["CACHE_MODE"] = cache_mode_env
                 elif stage_name == "text_q32":
@@ -1929,7 +2401,7 @@ class OpenVINONPUEmbedder:
             with _file_lock(lock_path):
                 had_cached_files = self._has_cache_entries(stage_cache)
                 try:
-                    # Compiling straight from path lets OpenVINO load cached .blob files without reading .onnx_data.
+                    # Compiling straight from path lets OpenVINO load cached .blob/.cl_cache files without reading .onnx_data.
                     compiled = self.core.compile_model(str(onnx_path), device, config)
                     cache_status = "hit" if had_cached_files else "miss_compiled"
                 except Exception as first_error:
@@ -1953,9 +2425,15 @@ class OpenVINONPUEmbedder:
                     try:
                         compiled = self.core.compile_model(str(onnx_path), device, retry_config)
                         cache_status = "purged_recompiled"
-                    except Exception:
-                        self._purge_stage_cache(stage_cache)
+                    except BaseException:
+                        if "CACHE_DIR" in retry_config:
+                            self._purge_stage_cache(stage_cache)
                         raise
+                except BaseException:
+                    # Clean up torn/partial cache files if terminated (SIGTERM/SIGINT -> SystemExit) mid cold compile.
+                    if not had_cached_files:
+                        self._purge_stage_cache(stage_cache)
+                    raise
 
         req = compiled.create_infer_request()
         elapsed = time.perf_counter() - t0
@@ -2043,10 +2521,8 @@ class OpenVINONPUEmbedder:
             if views is not None and orig_data is not None:
                 views[feat_input_name] = orig_data
         except Exception:
-            # Never leave a detached buffer in _stage_input_views if restoring set_tensor failed.
-            views = self._stage_input_views.get(txt_stage)
-            if views is not None:
-                views.pop(feat_input_name, None)
+            # Invalidate all cached views for this stage so fallback dict-form infer() cannot detach surviving views.
+            self._stage_input_views.pop(txt_stage, None)
 
     def _unbind_stage_zero_copy(self, stage_name: str) -> None:
         """Detach any zero-copy handoff involving `stage_name`, restoring the fusion stage's original input tensor."""
@@ -2245,7 +2721,7 @@ class OpenVINONPUEmbedder:
                         self.tokenizer.encode_special_tokens = True
                     except Exception:
                         pass
-                cleaned = [sanitize_text(t, max_chars=TOKENIZE_MAX_CHARS) for t in texts]
+                cleaned = [sanitize_text(t, max_chars=MAX_TEXT_CHARS) for t in texts]
                 raw_encs = self.tokenizer.encode_batch(cleaned, add_special_tokens=False)
                 if len(raw_encs) != len(texts):
                     raise RuntimeError(f"encode_batch returned {len(raw_encs)} items for {len(texts)} inputs")
@@ -2255,7 +2731,7 @@ class OpenVINONPUEmbedder:
                         clean,
                         raw_enc,
                         self._forbidden_special_ids,
-                        max_tokens=DOC_LEN,
+                        max_tokens=TEXT_MAX_TOKENS,
                     )
                 return encs, tok_errors
             except Exception as batch_error:
@@ -2267,7 +2743,7 @@ class OpenVINONPUEmbedder:
                     self.tokenizer,
                     text,
                     forbidden_ids=self._forbidden_special_ids,
-                    max_tokens=DOC_LEN,
+                    max_tokens=TEXT_MAX_TOKENS,
                 )
             except Exception as error:
                 log(f"text item {idx} tokenization failed: {type(error).__name__}: {error}")
@@ -2316,7 +2792,8 @@ class OpenVINONPUEmbedder:
                     self._record_stage_error("text_q32")
                     continue
 
-                use_query = len(enc.ids) + self._added_specials <= QUERY_LEN
+                total_tokens = len(enc.ids) + self._added_specials
+                use_query = total_tokens <= QUERY_LEN
                 if use_query:
                     stage_name = "text_q32"
                     filename = "model_text_q32.onnx"
@@ -2334,6 +2811,114 @@ class OpenVINONPUEmbedder:
                 compiled, req = self._load_stage(stage_name, filename, allow_cpu_fallback=False)
 
                 try:
+                    # Overflow path (> DOC_LEN tokens): prefix-preserving overlapping windows on text_d256.
+                    if total_tokens > DOC_LEN:
+                        t_win0 = time.perf_counter()
+                        prefix_ids, body_ids = _split_text_prefix_and_body(
+                            self.tokenizer,
+                            texts[idx],
+                            enc,
+                            self._forbidden_special_ids,
+                            prefix_max_tokens=TEXT_PREFIX_MAX_TOKENS,
+                            max_tokens=TEXT_MAX_TOKENS,
+                        )
+                        windows = _build_text_windows(
+                            prefix_ids,
+                            body_ids,
+                            DOC_LEN - self._added_specials,
+                            overlap=TEXT_WINDOW_OVERLAP,
+                            max_windows=TEXT_MAX_WINDOWS,
+                        )
+                        stage_ids, stage_mask = self._get_text_staging(DOC_LEN)
+                        _finalize_encoding(
+                            self.tokenizer,
+                            _FilteredEncoding(windows[0][0], [1] * len(windows[0][0])),
+                            DOC_LEN,
+                            added=self._added_specials,
+                            pad_id=self._pad_id,
+                            out_ids=stage_ids,
+                            out_mask=stage_mask,
+                        )
+                        dt_w0 = (time.perf_counter() - t_win0) * 1000.0
+                        preprocess_ms += dt_w0
+                        self._record_preprocess(stage_name, dt_w0)
+
+                        # Complete any prior in-flight item before mutating InferRequest tensors.
+                        if pending is not None:
+                            _finish_pending()
+
+                        in_views = self._stage_input_views.get(stage_name)
+                        can_async = in_views is not None and self._can_async(stage_name, req)
+                        win_vecs: list[np.ndarray] = []
+                        win_weights: list[float] = []
+
+                        for w_idx in range(len(windows)):
+                            next_prepped = False
+                            if in_views is not None:
+                                self._copy_into_view(in_views["input_ids"], stage_ids)
+                                self._copy_into_view(in_views["attention_mask"], stage_mask)
+                                t_inf0 = time.perf_counter()
+                                if can_async and w_idx + 1 < len(windows):
+                                    req.start_async()
+                                    try:
+                                        # Overlap next window finalization on CPU with accelerator inference.
+                                        t_nf0 = time.perf_counter()
+                                        nxt_ids = windows[w_idx + 1][0]
+                                        _finalize_encoding(
+                                            self.tokenizer,
+                                            _FilteredEncoding(nxt_ids, [1] * len(nxt_ids)),
+                                            DOC_LEN,
+                                            added=self._added_specials,
+                                            pad_id=self._pad_id,
+                                            out_ids=stage_ids,
+                                            out_mask=stage_mask,
+                                        )
+                                        dt_nf = (time.perf_counter() - t_nf0) * 1000.0
+                                        preprocess_ms += dt_nf
+                                        self._record_preprocess(stage_name, dt_nf)
+                                        next_prepped = True
+                                    finally:
+                                        req.wait()
+                                else:
+                                    req.infer()
+                                dt_ms = (time.perf_counter() - t_inf0) * 1000.0
+                            else:
+                                t_inf0 = time.perf_counter()
+                                self._stage_input_views.pop(stage_name, None)
+                                req.infer({"input_ids": stage_ids.copy(), "attention_mask": stage_mask.copy()})
+                                dt_ms = (time.perf_counter() - t_inf0) * 1000.0
+
+                            infer_ms += dt_ms
+                            self._record_infer(stage_name, dt_ms)
+                            win_vecs.append(self._extract_sentence_embedding(stage_name, compiled, req))
+                            win_weights.append(float(windows[w_idx][1]))
+
+                            if w_idx + 1 < len(windows) and not next_prepped:
+                                t_nf0 = time.perf_counter()
+                                nxt_ids = windows[w_idx + 1][0]
+                                _finalize_encoding(
+                                    self.tokenizer,
+                                    _FilteredEncoding(nxt_ids, [1] * len(nxt_ids)),
+                                    DOC_LEN,
+                                    added=self._added_specials,
+                                    pad_id=self._pad_id,
+                                    out_ids=stage_ids,
+                                    out_mask=stage_mask,
+                                )
+                                dt_nf = (time.perf_counter() - t_nf0) * 1000.0
+                                preprocess_ms += dt_nf
+                                self._record_preprocess(stage_name, dt_nf)
+
+                        if len(win_vecs) == 1:
+                            vectors[idx] = win_vecs[0]
+                        else:
+                            np = _np()
+                            stacked = np.stack(win_vecs, axis=0).astype(np.float64)
+                            weighted = np.average(stacked, axis=0, weights=win_weights)
+                            vectors[idx] = _l2_normalize(weighted)
+                        errors[idx] = None
+                        continue
+
                     t_fin0 = time.perf_counter()
                     in_views = self._stage_input_views.get(stage_name)
                     if pending is None and in_views is not None and len(texts) == 1:
@@ -2377,7 +2962,7 @@ class OpenVINONPUEmbedder:
                         errors[idx] = None
                         continue
 
-                    # Finalize into reusable staging buffers on CPU (overlaps with `pending` on NPU!).
+                    # Finalize into reusable staging buffers on CPU (overlaps with `pending` on NPU/GPU!).
                     stage_ids, stage_mask = self._get_text_staging(length)
                     _finalize_encoding(
                         self.tokenizer,
@@ -2413,6 +2998,7 @@ class OpenVINONPUEmbedder:
                             errors[idx] = None
                     else:
                         t_inf0 = time.perf_counter()
+                        self._stage_input_views.pop(stage_name, None)
                         req.infer({"input_ids": stage_ids.copy(), "attention_mask": stage_mask.copy()})
                         dt_ms = (time.perf_counter() - t_inf0) * 1000.0
                         infer_ms += dt_ms
@@ -2541,6 +3127,7 @@ class OpenVINONPUEmbedder:
                     dt_vis = (time.perf_counter() - t_vis0) * 1000.0
                 else:
                     t_vis0 = time.perf_counter()
+                    self._stage_input_views.pop(vis_stage, None)
                     vis_req.infer({"pixel_values": pv, "pixel_position_ids": pos})
                     dt_vis = (time.perf_counter() - t_vis0) * 1000.0
                 infer_ms += dt_vis
@@ -2561,6 +3148,9 @@ class OpenVINONPUEmbedder:
                     txt_req.infer()
                 else:
                     feats = np.ascontiguousarray(vis_req.get_tensor(vis_out_port).data, dtype=np.float32)
+                    # Dict-form infer() binds new ov.Tensors in OpenVINO, detaching any previously cached input views.
+                    self._stage_input_views.pop(txt_stage, None)
+                    txt_views = None
                     txt_req.infer({"input_ids": ids, "attention_mask": mask, "image_features": feats})
                 dt_txt = (time.perf_counter() - t_txt0) * 1000.0
                 infer_ms += dt_txt
@@ -2666,7 +3256,7 @@ class OpenVINONPUEmbedder:
                 for w_idx in range(len(chunks)):
                     feats_in, mask_in, valid_tokens = cur_mel
                     nxt_mel: tuple[np.ndarray, np.ndarray, int] | None = None
-                    nxt_mel_err: BaseException | None = None
+                    nxt_mel_err: Exception | None = None
 
                     if aud_views is not None:
                         self._copy_into_view(aud_views["input_features"], feats_in)
@@ -2675,11 +3265,11 @@ class OpenVINONPUEmbedder:
                         if aud_async and w_idx + 1 < len(chunks):
                             aud_req.start_async()
                             try:
-                                # Overlap next window's log-mel computation on CPU with NPU audio encoder.
+                                # Overlap next window's log-mel computation on CPU with accelerator audio encoder.
                                 t_nm0 = time.perf_counter()
                                 try:
                                     nxt_mel = compute_log_mel(chunks[w_idx + 1])
-                                except BaseException as mel_exc:
+                                except Exception as mel_exc:
                                     nxt_mel_err = mel_exc
                                 dt_nm = (time.perf_counter() - t_nm0) * 1000.0
                                 preprocess_ms += dt_nm
@@ -2691,6 +3281,7 @@ class OpenVINONPUEmbedder:
                         dt_aud = (time.perf_counter() - t_aud0) * 1000.0
                     else:
                         t_aud0 = time.perf_counter()
+                        self._stage_input_views.pop("audio_10s", None)
                         aud_req.infer({"input_features": feats_in, "input_features_mask": mask_in})
                         dt_aud = (time.perf_counter() - t_aud0) * 1000.0
                     infer_ms += dt_aud
@@ -2711,6 +3302,9 @@ class OpenVINONPUEmbedder:
                         txt_req.infer()
                     else:
                         aud_feats = np.ascontiguousarray(aud_req.get_tensor(aud_out_port).data, dtype=np.float32)
+                        # Dict-form infer() binds new ov.Tensors in OpenVINO, detaching any previously cached input views.
+                        self._stage_input_views.pop("audio_text_250", None)
+                        txt_views = None
                         txt_req.infer({"input_ids": ids, "attention_mask": mask, "audio_features": aud_feats})
                     dt_txt = (time.perf_counter() - t_txt0) * 1000.0
                     infer_ms += dt_txt
@@ -2899,11 +3493,20 @@ def serve(embedder: Any) -> int:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="DigUp EmbeddingGemma 2 Intel NPU worker (OpenVINO)")
-    parser.add_argument("--probe", action="store_true", help="Check Intel NPU / OpenVINO availability and exit")
+    parser = argparse.ArgumentParser(description="DigUp EmbeddingGemma 2 OpenVINO worker (Intel NPU / Intel GPU)")
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Check Intel NPU / Intel GPU OpenVINO availability and exit",
+    )
     parser.add_argument("--model", help="Path to the OpenVINO ONNX model directory")
     parser.add_argument("--text-only", action="store_true", help="Load text-only pipeline (skip vision/audio)")
-    parser.add_argument("--cache-dir", default=None, help="Directory for OpenVINO compiled NPU blob caches")
+    parser.add_argument("--cache-dir", default=None, help="Directory for OpenVINO compiled model caches")
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="OpenVINO device target (e.g. NPU, GPU, GPU.0, AUTO; overrides DIGUP_OPENVINO_DEVICE)",
+    )
     # Kept for CLI compatibility with older launchers.
     parser.add_argument("--dispatch-lib-dir", default=None, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
@@ -2916,7 +3519,7 @@ def main(argv: list[str] | None = None) -> int:
     isolate_protocol_stdout()
     try:
         if args.probe:
-            result = probe_npu()
+            result = probe_npu(device=args.device)
             _safe_reply(result)
             return 0 if result["available"] else 1
 
@@ -2929,6 +3532,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_dir=args.model,
                 text_only=args.text_only,
                 cache_dir=args.cache_dir,
+                device=args.device,
             )
         except Exception as error:
             log(f"startup failed: {type(error).__name__}: {error}")

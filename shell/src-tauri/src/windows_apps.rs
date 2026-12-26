@@ -70,6 +70,8 @@ pub struct AppCatalog {
     entries: RwLock<Vec<AppEntry>>,
     icon_cache: PathBuf,
     generation: AtomicU64,
+    #[cfg(windows)]
+    commit_lock: Mutex<()>,
     /// In-memory cache of `cache_filename -> CachedIcon`.
     icon_memo: Arc<RwLock<HashMap<String, CachedIcon>>>,
     #[cfg(windows)]
@@ -84,6 +86,8 @@ impl AppCatalog {
             entries: RwLock::new(Vec::new()),
             icon_cache,
             generation: AtomicU64::new(0),
+            #[cfg(windows)]
+            commit_lock: Mutex::new(()),
             icon_memo: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(windows)]
             icon_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -188,28 +192,34 @@ impl AppCatalog {
                         to_preextract.push((entry.path.clone(), cache_file));
                     }
                 }
-                let pruned = if !discovered.is_empty() {
-                    prune_orphaned_icons(&catalog.icon_cache, &existing_pngs, &active_pngs)
-                } else {
-                    Vec::new()
-                };
                 {
-                    let mut guard = catalog.entries.write().unwrap_or_else(|e| e.into_inner());
+                    let _commit = catalog.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
                     if catalog.generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
-                    *guard = discovered;
+                    let pruned = if !discovered.is_empty() {
+                        prune_orphaned_icons(&catalog.icon_cache, &existing_pngs, &active_pngs)
+                    } else {
+                        Vec::new()
+                    };
+                    {
+                        let mut guard = catalog.entries.write().unwrap_or_else(|e| e.into_inner());
+                        *guard = discovered;
+                    }
+                    {
+                        let mut memo = catalog.icon_memo.write().unwrap_or_else(|e| e.into_inner());
+                        // Clear transient failure entries on catalog refresh so previously locked apps retry cleanly.
+                        memo.retain(|_, val| matches!(val, CachedIcon::Ready(_)));
+                        for removed in &pruned {
+                            memo.remove(removed);
+                        }
+                        for (key, path) in warm_memo {
+                            memo.insert(key, CachedIcon::Ready(path));
+                        }
+                    }
                 }
-                {
-                    let mut memo = catalog.icon_memo.write().unwrap_or_else(|e| e.into_inner());
-                    // Clear transient failure entries on catalog refresh so previously locked apps retry cleanly.
-                    memo.retain(|_, val| matches!(val, CachedIcon::Ready(_)));
-                    for removed in &pruned {
-                        memo.remove(removed);
-                    }
-                    for (key, path) in warm_memo {
-                        memo.insert(key, CachedIcon::Ready(path));
-                    }
+                if catalog.generation.load(Ordering::SeqCst) != generation {
+                    return;
                 }
                 for (exe_path, cache_file) in to_preextract {
                     catalog.enqueue_icon(exe_path, cache_file);

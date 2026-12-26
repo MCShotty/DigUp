@@ -235,6 +235,8 @@ final class PreviewPlayback {
     @ObservationIgnored private(set) var player: AVPlayer?
     @ObservationIgnored private var observer: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var seeking = false
     @ObservationIgnored private var ended = false
     @ObservationIgnored private var generation = 0
     /// Debug runs keep quiet.
@@ -269,6 +271,7 @@ final class PreviewPlayback {
         let moment = (row.moment.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }) ?? 0
         let start = CMTime(seconds: moment, preferredTimescale: 600)
         ended = false
+        seeking = true
         endObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self] _ in
@@ -278,12 +281,28 @@ final class PreviewPlayback {
                 self.ended = true
             }
         }
-        player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-            guard finished else { return }
+        statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, change in
+            let controlStatus = change.newValue
             DispatchQueue.main.async {
-                // Unless it was stopped (or another one started) meanwhile.
-                guard let self, let player, self.player === player, self.isPlaying else { return }
-                player.play()
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == current, !self.seeking else { return }
+                    let playing = controlStatus == .playing || controlStatus == .waitingToPlayAtSpecifiedRate
+                    if self.isPlaying != playing { self.isPlaying = playing }
+                    if playing { self.ended = false }
+                }
+            }
+        }
+        player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == current else { return }
+                    self.seeking = false
+                    guard finished else {
+                        self.isPlaying = false
+                        return
+                    }
+                    if self.isPlaying { self.player?.play() }
+                }
             }
         }
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
@@ -301,6 +320,9 @@ final class PreviewPlayback {
 
     func stop() {
         generation += 1
+        seeking = false
+        statusObservation?.invalidate()
+        statusObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         ended = false

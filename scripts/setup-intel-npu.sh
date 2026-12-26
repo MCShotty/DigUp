@@ -100,7 +100,7 @@ if [[ -n $STAGE ]]; then
     exit 1
   fi
 
-  uv pip install --python "$(native_path "$STAGE_PYTHON")" --break-system-packages --link-mode copy -r "$PYPROJECT_NATIVE"
+  uv pip install --python "$(native_path "$STAGE_PYTHON")" --break-system-packages --link-mode copy --only-binary :all: -r "$PYPROJECT_NATIVE"
 
   # Prune build headers, static archives, stdlib test/GUI modules, and bytecode caches to shrink the bundled runtime.
   rm -rf "$STAGE/python/include"
@@ -155,11 +155,11 @@ PY
       exit 1
     fi
   fi
-  "$STAGE_PYTHON" -I -B -c "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+  "$STAGE_PYTHON" -I -B -c "import openvino, tokenizers, numpy, PIL.Image; openvino.Core()"
 
   if [[ $PROBE -eq 1 ]]; then
     echo "Probing Intel NPU availability:"
-    "$STAGE_PYTHON" -I -B "$STAGE/digup_npu_worker.py" --probe || true
+    "$STAGE_PYTHON" -I -B "$(native_path "$STAGE/digup_npu_worker.py")" --probe || true
   fi
   echo "Done staging Intel NPU worker in $STAGE."
   exit 0
@@ -179,15 +179,22 @@ if command -v uv > /dev/null 2>&1; then
   export UV_PYTHON_DOWNLOADS=automatic
   export UV_MANAGED_PYTHON=1
   uv venv --no-project --python 3.12 --managed-python --clear "$(native_path "$VENV")"
-  uv pip install --python "$(native_path "$PYTHON")" -r "$PYPROJECT_NATIVE"
+  uv pip install --python "$(native_path "$PYTHON")" --only-binary :all: -r "$PYPROJECT_NATIVE"
 else
-  PY_SYS=$(command -v python3 || command -v python || true)
+  PY_SYS=""
+  for candidate in python3 python; do
+    if command -v "$candidate" > /dev/null 2>&1 \
+      && "$candidate" -c 'import sys; sys.exit(0 if (3,11) <= sys.version_info < (3,14) else 1)' > /dev/null 2>&1; then
+      PY_SYS=$(command -v "$candidate")
+      break
+    fi
+  done
   if [[ -z $PY_SYS ]]; then
-    echo "error: install uv (https://docs.astral.sh/uv/) or Python 3.11+ first" >&2
+    echo "error: install uv (https://docs.astral.sh/uv/) or Python 3.11-3.13 first" >&2
     exit 1
   fi
-  "$PY_SYS" -m venv --clear "$VENV"
-  "$PYTHON" -m pip install --upgrade pip
+  "$PY_SYS" -m venv --clear "$(native_path "$VENV")"
+  "$PYTHON" -m pip install --only-binary :all: --upgrade pip
   DEPS_RAW=$("$PYTHON" -c 'import sys, tomllib
 with open(sys.argv[1], "rb") as f:
     for dep in tomllib.load(f)["project"]["dependencies"]:
@@ -200,11 +207,13 @@ with open(sys.argv[1], "rb") as f:
     echo "error: no [project].dependencies found in $PYPROJECT" >&2
     exit 1
   fi
-  "$PYTHON" -m pip install "${PKGS[@]}"
+  "$PYTHON" -m pip install --only-binary :all: "${PKGS[@]}"
 fi
+
+"$PYTHON" -I -B -c "import openvino, tokenizers, numpy, PIL.Image; openvino.Core()"
 
 if [[ $PROBE -eq 1 ]]; then
   echo "Probing Intel NPU availability:"
-  "$PYTHON" -I "$WORKER_DIR/digup_npu_worker.py" --probe || true
+  "$PYTHON" -I -B "$(native_path "$WORKER_DIR/digup_npu_worker.py")" --probe || true
 fi
 echo "Done. Run 'digup download-model --npu' and 'digup speed --model' to enable Intel NPU."

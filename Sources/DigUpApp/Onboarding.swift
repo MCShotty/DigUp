@@ -5,8 +5,8 @@ import SwiftUI
 
 /// First launch, in four steps: what DigUp does, which folders to search (with how long the first pass takes), the
 /// hotkey (try it), and done; a fifth, code search, when there are folders with code on the Mac (it stays off unless
-/// you turn it on there). The model downloads from Get Started on, shown at the bottom of every later step, and
-/// the chosen folders start indexing as soon as you continue past them.
+/// you turn it on there). The model downloads from Choose Folders on, shown at the bottom of every later step while
+/// active or failed, and the chosen folders start indexing as soon as you continue past them.
 final class OnboardingController: NSObject, NSWindowDelegate {
     let state: OnboardingState
     private unowned let app: AppController
@@ -39,6 +39,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         state.close = { [weak self] in self?.close() }
+        state.hostWindow = { [weak self] in self?.window }
         window.contentView = NSHostingView(rootView: OnboardingView(state: state))
         window.center()
         self.window = window
@@ -47,6 +48,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         state.leaving()
+        state.hostWindow = { nil }
         window?.contentView = nil
         window = nil
         app.onboardingClosed()
@@ -64,23 +66,27 @@ final class OnboardingState {
     }
 
     private(set) var step = Step.welcome
-    /// The folders to search, with their estimates and subfolders; applied on Continue.
+    /// The folders to search, with their estimates and subfolders; applied on Start Indexing.
     let folders: FolderChoices
-    /// Code search's folders, offered when the Mac has folders with code (`CodeFolders`); applied on Continue when
-    /// `searchCode` is on.
-    let codeFolders: FolderChoices
+    /// Code search's folders, offered when the Mac has folders with code (`CodeFolders`); applied when `searchCode` is on.
+    private(set) var codeFolders: FolderChoices
+    private(set) var codeCandidatesLoaded = false
+    private(set) var advancing = false
     var searchCode = false {
         didSet { if searchCode { codeFolders.startEstimates() } }
     }
     /// You pressed the hotkey on the shortcut step.
     private(set) var hotkeyWorked = false
     var launchAtLogin: Bool
+    private(set) var loginProblem: String?
     var indexOnBattery: Bool
-    /// File types to skip as typed ("heic, txt"): applied on Return, and on Continue (a click there doesn't end the
-    /// field's editing).
+    /// File types to skip as typed ("heic, txt"): applied on Return, focus loss, and continuing.
     var skippedTypesText: String
     @ObservationIgnored let app: AppController
     @ObservationIgnored var close: () -> Void = {}
+    @ObservationIgnored var hostWindow: () -> NSWindow? = { nil }
+    @ObservationIgnored private var codeScanGeneration = 0
+    @ObservationIgnored private var userEditedCodeFolders = false
 
     init(app: AppController) {
         self.app = app
@@ -94,16 +100,31 @@ final class OnboardingState {
             !candidates.contains { $0.path == root.path || $0.path == FolderSelection.parent(root.path) }
         }
         folders = FolderChoices(rows: candidates + others, selection: selection, types: settings.excludedTypes)
-        let codeCandidates = CodeFolders.candidates(searched: [])
-        codeFolders = FolderChoices(rows: codeCandidates,
-                                    selection: FolderSelection(chosen: settings.codeRoots.isEmpty
-                                                                   ? codeCandidates.map(\.path)
-                                                                   : settings.codeRoots.map(\.path)),
-                                    types: [], code: true)
+        // Explicit -codeLocations override is an instant string parse (no disk crawl); real discovery runs off-MainActor.
+        if UserDefaults.standard.string(forKey: "codeLocations") != nil {
+            let codeCandidates = CodeFolders.candidates(searched: settings.roots)
+            codeFolders = FolderChoices(rows: codeCandidates,
+                                        selection: FolderSelection(chosen: settings.codeRoots.isEmpty
+                                                                       ? codeCandidates.map(\.path)
+                                                                       : settings.codeRoots.map(\.path)),
+                                        types: [], code: true)
+            codeCandidatesLoaded = true
+        } else {
+            codeFolders = FolderChoices(rows: settings.codeRoots,
+                                        selection: FolderSelection(chosen: settings.codeRoots.map(\.path)),
+                                        types: [], code: true)
+            codeCandidatesLoaded = false
+        }
         searchCode = !settings.codeRoots.isEmpty
         launchAtLogin = app.launchesAtLogin || app.suggestsLaunchAtLogin
         indexOnBattery = settings.indexOnBattery
         skippedTypesText = settings.excludedTypes.joined(separator: ", ")
+        if !codeCandidatesLoaded {
+            let initialRoots = settings.roots
+            Task { [weak self] in
+                await self?.refreshCodeCandidates(searched: initialRoots)
+            }
+        }
     }
 
     var model: AppModel { app.model }
@@ -112,6 +133,30 @@ final class OnboardingState {
     /// The steps this Mac gets: code search's only when there's code to offer.
     var steps: [Step] {
         Step.allCases.filter { $0 != .code || !codeFolders.rows.isEmpty }
+    }
+
+    /// Scans for code folders off the MainActor, including repos under newly chosen Documents/Desktop roots.
+    func refreshCodeCandidates(searched roots: [URL]) async {
+        codeScanGeneration += 1
+        let current = codeScanGeneration
+        let found = await Task.detached(priority: .userInitiated) {
+            CodeFolders.candidates(searched: roots)
+        }.value
+        guard current == codeScanGeneration else { return }
+        let existingCodeRoots = model.settings.codeRoots
+        if !userEditedCodeFolders {
+            let mergedRows = found + existingCodeRoots.filter { root in !found.contains { $0.path == root.path } }
+            if codeFolders.rows.map(\.path) != mergedRows.map(\.path) {
+                let chosen = existingCodeRoots.isEmpty ? mergedRows.map(\.path) : existingCodeRoots.map(\.path)
+                codeFolders = FolderChoices(rows: mergedRows, selection: FolderSelection(chosen: chosen),
+                                            types: [], code: true)
+                if searchCode { codeFolders.startEstimates() }
+            }
+        } else {
+            let novel = found.filter { folder in !codeFolders.rows.contains { $0.path == folder.path } }
+            if !novel.isEmpty { codeFolders.add(novel) }
+        }
+        codeCandidatesLoaded = true
     }
 
     /// The folders it offers: the usual home folders that exist, or `-onboardingLocations a:b:c` (tests point it at
@@ -139,10 +184,19 @@ final class OnboardingState {
             download.start()   // the go-ahead for the one download
             go(to: .folders)
         case .folders:
+            guard !advancing else { return }
             // Indexing starts now (file names first; meaning once the model is in), while you set up the rest.
             folders.setTypes(skippedTypesText)
             app.applyFolders(folders.roots, excluded: folders.skipped, types: folders.types)
-            go(to: steps.contains(.code) ? .code : .shortcut)
+            advancing = true
+            let chosenRoots = folders.roots
+            Task { [weak self] in
+                guard let self else { return }
+                await self.refreshCodeCandidates(searched: chosenRoots)
+                self.advancing = false
+                guard self.step == .folders else { return }
+                self.go(to: self.steps.contains(.code) ? .code : .shortcut)
+            }
         case .code:
             if searchCode, !codeFolders.roots.isEmpty {
                 app.applyCodeFolders(codeFolders.roots, excluded: codeFolders.skipped)
@@ -172,31 +226,39 @@ final class OnboardingState {
         self.step = step
         app.hotkeyTester = step == .shortcut ? { [weak self] in self?.hotkeyWorked = true } : nil
         if step == .folders { folders.startEstimates() }
+        if step == .code, searchCode { codeFolders.startEstimates() }
     }
 
     func finish() {
         if indexOnBattery != model.settings.indexOnBattery { app.setIndexOnBattery(indexOnBattery) }
-        if launchAtLogin != app.launchesAtLogin { _ = app.setLaunchAtLogin(launchAtLogin) }
+        if launchAtLogin != app.launchesAtLogin {
+            if let problem = app.setLaunchAtLogin(launchAtLogin) {
+                loginProblem = problem
+                launchAtLogin = app.launchesAtLogin
+                return
+            }
+            loginProblem = nil
+        }
         log("onboarding: done (\(model.settings.roots.count) folders, login item \(launchAtLogin ? "on" : "off"))")
         close()
     }
 
-    /// The window is closing (Done or its close button).
+    /// The window is closing (Start Searching or its close button).
     func leaving() {
         app.hotkeyTester = nil
     }
 
-    // MARK: Folders (applied on Continue, from the first pass on; Settings has the same for later)
+    // MARK: Folders (applied on Start Indexing, from the first pass on; Settings has the same for later)
 
     func addFolders(from window: NSWindow?) {
-        app.pickFolders(for: window) { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Add Folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.folders.add(picked)
         }
     }
 
     func skipFolders(from window: NSWindow?) {
-        app.pickFolders(for: window, prompt: "Skip") { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Skip Folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.folders.skip(picked)
         }
@@ -204,16 +266,18 @@ final class OnboardingState {
 
     /// The step has what it needs to be drawn (debug snapshots wait for this).
     var isLoaded: Bool {
+        if advancing { return false }
         switch step {
-        case .folders: folders.estimatesDone
-        case .code: !searchCode || codeFolders.estimatesDone
-        default: true
+        case .folders: return folders.estimatesDone
+        case .code: return codeCandidatesLoaded && (!searchCode || codeFolders.estimatesDone)
+        default: return true
         }
     }
 
     func addCodeFolders(from window: NSWindow?) {
-        app.pickFolders(for: window) { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Add Folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
+            self?.userEditedCodeFolders = true
             self?.codeFolders.add(picked)
         }
     }
@@ -243,25 +307,18 @@ struct OnboardingView: View {
             footer
         }
         .frame(width: Self.size.width, height: Self.size.height)
-        .background(alignment: .top) {
-            // A soft moss glow behind the top of each step, from the icon's colors.
-            Brand.wash
-                .frame(height: 260)
-                .mask(LinearGradient(colors: [.black.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom))
-                .ignoresSafeArea()
-        }
     }
 
     private var footer: some View {
         HStack(spacing: 14) {
             StepDots(current: state.steps.firstIndex(of: state.step) ?? 0, count: state.steps.count)
             if state.step != .welcome {
-                DownloadStatus(download: state.download)
+                DownloadStatus(download: state.download, hostWindow: state.hostWindow)
             }
             Spacer(minLength: 8)
-            if state.step == .folders || state.step == .code && state.searchCode {
+            if state.step == .folders || (state.step == .code && state.searchCode) {
                 Text(state.step == .code ? codeSummary : foldersSummary)
-                    .font(.system(size: 12))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -270,7 +327,7 @@ struct OnboardingView: View {
             }
             Button(continueTitle) { state.next() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(state.step == .folders && state.folders.roots.isEmpty)
+                .disabled((state.step == .folders && state.folders.roots.isEmpty) || state.advancing)
         }
         .controlSize(.large)
         .padding(.horizontal, 20)
@@ -279,17 +336,17 @@ struct OnboardingView: View {
 
     private var continueTitle: String {
         switch state.step {
-        case .welcome: "Get Started"
-        case .folders: state.folders.roots.isEmpty ? "Continue" : "Start Indexing"
-        case .code: "Continue"
-        case .shortcut: "Continue"
-        case .ready: "Done"
+        case .welcome: "Choose Folders"
+        case .folders: "Start Indexing"
+        case .code: state.searchCode && !state.codeFolders.roots.isEmpty ? "Index Code" : "Skip Code Search"
+        case .shortcut: "Review Settings"
+        case .ready: "Start Searching"
         }
     }
 
     private var codeSummary: String {
-        guard !state.codeFolders.roots.isEmpty else { return "Check the folders with your code" }
-        guard state.codeFolders.estimatesDone else { return "Looking at your code…" }
+        guard !state.codeFolders.roots.isEmpty else { return "Select folders with your code" }
+        guard state.codeFolders.estimatesDone else { return "Estimating code…" }
         let seconds = state.codeFolders.totalSeconds
         return (seconds < 1 ? "Under a second" : "About \(roughDuration(seconds))")
             + ", \(roughBytes(state.codeFolders.totalBytes))"
@@ -297,7 +354,7 @@ struct OnboardingView: View {
 
     private var foldersSummary: String {
         guard !state.folders.roots.isEmpty else { return "Choose at least one folder" }
-        guard state.folders.estimatesDone else { return "Looking at your folders…" }
+        guard state.folders.estimatesDone else { return "Estimating folders…" }
         return "First pass: about \(roughDuration(state.folders.totalSeconds))"
     }
 }
@@ -319,37 +376,39 @@ private struct StepDots: View {
     }
 }
 
-/// The model download, small: "Downloading the model · 42% · about 1 min left", then "Model ready".
+/// Model download status shown only while actively downloading, verifying, retrying, needed, or failed.
 struct DownloadStatus: View {
     let download: ModelDownload
+    var hostWindow: () -> NSWindow? = { nil }
 
     var body: some View {
-        HStack(spacing: 7) {
-            switch download.phase {
-            case .ready:
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("Model ready")
-            case .failed(let message):
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(message).lineLimit(1)
-                Button("Try Again") { download.start() }.controlSize(.small)
-                Button("Use Files…") { download.chooseFiles(for: NSApp.keyWindow) }
-                    .controlSize(.small)
-                    .help("Downloaded the model's two files somewhere else? Choose them here.")
-            case .needed:
-                Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
-                Text("Model not downloaded")
-                Button("Download") { download.start() }.controlSize(.small)
-            default:
-                ProgressView(value: download.fraction)
-                    .progressViewStyle(.circular)
-                    .controlSize(.small)
-                Text("Downloading the model · \(download.progressText)")
-                    .lineLimit(1)
+        if download.phase != .ready {
+            HStack(spacing: 7) {
+                switch download.phase {
+                case .ready:
+                    EmptyView()
+                case .failed(let message):
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(message).lineLimit(1)
+                    Button("Retry Download") { download.start() }.controlSize(.small)
+                    Button("Select Model Files…") { download.chooseFiles(for: hostWindow()) }
+                        .controlSize(.small)
+                        .help("Select the model files if you downloaded them elsewhere.")
+                case .needed:
+                    Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
+                    Text("Model not downloaded")
+                    Button("Download Model") { download.start() }.controlSize(.small)
+                default:
+                    ProgressView(value: download.fraction)
+                        .progressViewStyle(.circular)
+                        .controlSize(.small)
+                    Text("Downloading model (\(download.progressText))")
+                        .lineLimit(1)
+                }
             }
+            .font(Typography.caption)
+            .foregroundStyle(.secondary)
         }
-        .font(.system(size: 12))
-        .foregroundStyle(.secondary)
     }
 }
 
@@ -358,16 +417,15 @@ private struct WelcomeStep: View {
         VStack(spacing: 0) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
-                .frame(width: 96, height: 96)
-                .shadow(color: Brand.moss.opacity(0.35), radius: 14, y: 6)
+                .frame(width: 84, height: 84)
             Text("DigUp")
-                .font(.system(size: 30, weight: .bold))
-                .padding(.top, 10)
-            Text("Describe it. Dig it up.")
-                .font(.system(size: 16))
+                .font(Typography.title)
+                .padding(.top, 12)
+            Text("Search screenshots, documents, audio, and video on this Mac.")
+                .font(Typography.body)
                 .foregroundStyle(.secondary)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 16) {
+                .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 14) {
                 Feature(symbol: "camera.viewfinder", title: "Screenshots and photos",
                         example: "“that payment error”, “the zebra”, “whiteboard from Tuesday”")
                 Feature(symbol: "doc.text", title: "PDFs and documents",
@@ -375,24 +433,21 @@ private struct WelcomeStep: View {
                 Feature(symbol: "waveform", title: "Moments inside audio and video",
                         example: "“where they talk about sleep”, “the part with the drums”")
             }
-            .padding(.top, 30)
-            HStack(alignment: .top, spacing: 12) {
+            .padding(.top, 28)
+            HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "lock.shield")
-                    .font(.system(size: 18))
+                    .font(.system(size: Typography.iconMedium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 30)
-                Text("Everything is indexed and searched on this Mac. DigUp downloads its AI model (865 MB) once; "
-                     + "after that it works offline, and nothing you index ever leaves your Mac. Next, DigUp looks "
-                     + "through your usual folders to say how long each would take; nothing is indexed until you choose.")
-                    .font(.system(size: 12))
+                Text("Indexed and searched on this Mac. Downloads a \(bytes(ModelFiles.totalBytes)) model once.")
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.top, 26)
+            .padding(.top, 24)
             .frame(maxWidth: 470, alignment: .leading)
         }
         .frame(maxWidth: .infinity)
-        .padding(.bottom, 40)
+        .padding(.bottom, 32)
     }
 }
 
@@ -404,13 +459,13 @@ private struct Feature: View {
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(size: Typography.iconMedium, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Brand.tile))
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Brand.moss))
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 14, weight: .semibold))
-                Text(example).font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(title).font(Typography.bodySemibold)
+                Text(example).font(Typography.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: 470, alignment: .leading)
@@ -423,9 +478,9 @@ struct StepTitle: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.system(size: 24, weight: .bold))
+            Text(title).font(Typography.title)
             Text(subtitle)
-                .font(.system(size: 13))
+                .font(Typography.body)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -438,27 +493,18 @@ private struct FoldersStep: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            StepTitle(title: "What should DigUp search?",
-                      subtitle: "Pick folders, or open one to pick some of its subfolders. You can change this "
-                          + "anytime in Settings.")
+            StepTitle(title: "Folders to search",
+                      subtitle: "Open a folder to choose specific subfolders.")
             ScrollView {
                 VStack(spacing: 6) {
                     FolderList(choices: state.folders, addTitle: "Add Folder…") {
-                        state.addFolders(from: NSApp.keyWindow)
+                        state.addFolders(from: state.hostWindow())
                     }
                     SkipChoices(state: state)
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle").foregroundStyle(.secondary)
-                Text("macOS will ask before DigUp can read folders like Desktop, Documents and Downloads. "
-                     + "DigUp only reads files: it never changes, moves or uploads them.")
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .padding(.bottom, 14)
+            .padding(.bottom, 12)
         }
     }
 }
@@ -467,29 +513,18 @@ private struct FoldersStep: View {
 private struct SkipChoices: View {
     @Bindable var state: OnboardingState
     @State private var expanded = false
+    @FocusState private var typesFocused: Bool
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(state.folders.selection.effectiveSkips, id: \.self) { folder in
-                    HStack(spacing: 8) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: folder))
-                            .resizable()
-                            .frame(width: 16, height: 16)
-                        Text(tildePath(folder)).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Button {
-                            state.folders.unskip(folder)
-                        } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Search this folder again")
+                    SkippedFolderRow(path: folder, help: "Search this folder again", iconSide: 16) {
+                        state.folders.unskip(folder)
                     }
-                    .font(.system(size: 12))
                 }
                 Button {
-                    state.skipFolders(from: NSApp.keyWindow)
+                    state.skipFolders(from: state.hostWindow())
                 } label: {
                     Label("Skip a Folder…", systemImage: "plus")
                 }
@@ -499,11 +534,16 @@ private struct SkipChoices: View {
                     TextField("Extensions", text: $state.skippedTypesText, prompt: Text("e.g. heic, txt"))
                         .labelsHidden()
                         .controlSize(.small)
+                        .focused($typesFocused)
                         .onSubmit { state.folders.setTypes(state.skippedTypesText) }
+                        .onChange(of: typesFocused) { _, now in
+                            if !now { state.folders.setTypes(state.skippedTypesText) }
+                        }
+                        .onDisappear { state.folders.setTypes(state.skippedTypesText) }
                 }
-                .font(.system(size: 12))
-                Text("Code, keys, certificates, hidden folders, app bundles and caches are always skipped.")
-                    .font(.system(size: 11))
+                .font(Typography.caption)
+                Text("Code, keys, certificates, hidden folders, app bundles, and caches are always skipped.")
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -511,7 +551,7 @@ private struct SkipChoices: View {
             .padding(.leading, 4)
         } label: {
             Text("Skip some folders or file types")
-                .font(.system(size: 12, weight: .medium))
+                .font(Typography.captionMedium)
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 4)
@@ -523,57 +563,33 @@ private struct SkipChoices: View {
 }
 
 /// Code search, if you want it: a switch (off until you turn it on), then the folders with code, each opening to its
-/// repos with how long reading them takes and the room their index needs, and the editor results open in.
+/// repos with how long indexing them takes and the room their index needs, and the editor results open in.
 private struct CodeStep: View {
     @Bindable var state: OnboardingState
-    @State private var installedEditors: [CodeEditor] = []
-    @State private var chosenEditorID = CodeEditor.defaultApp.id
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            StepTitle(title: "Search your code too?",
-                      subtitle: "DigUp can find code by what it does: type code: in the search panel, as in "
-                          + "“code: retry with backoff”. It gets an index of its own and never shows up in other "
-                          + "searches. You can turn it on later in Settings → Code.")
-            SwitchRow(title: "Search my code", detail: "Off unless you turn it on.", isOn: $state.searchCode)
-                .padding(14)
+            StepTitle(title: "Code search",
+                      subtitle: "Search code separately by behavior or symbol name with code:. You can change this later in Code settings.")
+            SettingToggleRow(title: "Search my code", isOn: $state.searchCode)
+                .padding(8)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
             if state.searchCode {
                 ScrollView {
                     VStack(spacing: 6) {
                         FolderList(choices: state.codeFolders, addTitle: "Add Folder…") {
-                            state.addCodeFolders(from: NSApp.keyWindow)
+                            state.addCodeFolders(from: state.hostWindow())
                         }
                         CodeFolderNote().padding(.top, 4)
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)
-                HStack {
-                    Text("Open code in")
-                    Picker("Open code in", selection: Binding(get: { chosenEditorID },
-                                                              set: {
-                                                                  chosenEditorID = $0
-                                                                  state.app.setCodeEditor($0)
-                                                              })) {
-                        ForEach(installedEditors) { editor in Text(editor.name).tag(editor.id) }
-                        Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    Spacer()
+                CodeEditorPicker(selectedID: state.model.settings.codeEditor, inForm: false) {
+                    state.app.setCodeEditor($0)
                 }
-                .font(.system(size: 12))
                 .padding(.bottom, 12)
             }
             Spacer(minLength: 0)
-        }
-        .onAppear {
-            let editors = CodeEditor.installed
-            installedEditors = editors
-            chosenEditorID = CodeEditor.chosen(state.model.settings.codeEditor, from: editors).id
-        }
-        .onChange(of: state.model.settings.codeEditor) { _, newValue in
-            chosenEditorID = CodeEditor.chosen(newValue, from: installedEditors).id
         }
     }
 }
@@ -586,48 +602,20 @@ private struct ShortcutStep: View {
             StepTitle(title: "Open DigUp from anywhere",
                       subtitle: "Press the shortcut in any app, describe what you're looking for, and press Return.")
             ShortcutRecorder(combo: state.model.hotkey, apply: { state.setHotkey($0) },
-                             listening: { state.app.hotkeyRecording($0) }, capSize: 20)
-                .padding(.top, 34)
+                             listening: { state.app.hotkeyRecording($0) }, capSize: Typography.titleSize)
+                .padding(.top, 44)
             Group {
                 if state.hotkeyWorked {
-                    Label("That's it. It works from any app.", systemImage: "checkmark.circle.fill")
+                    Label("Shortcut verified", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 } else if let hotkey = state.model.hotkey {
                     Text("Try it now: press \(hotkey.display).")
                         .foregroundStyle(.secondary)
                 }
             }
-            .font(.system(size: 13, weight: .medium))
-            .padding(.top, 16)
+            .font(Typography.bodyMedium)
+            .padding(.top, 18)
             .animation(.default, value: state.hotkeyWorked)
-            VStack(alignment: .leading, spacing: 9) {
-                Text("IN THE SEARCH PANEL")
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.6)
-                    .foregroundStyle(.secondary)
-                KeyTip(caps: ["↩"], text: "Open the file")
-                KeyTip(caps: ["⌘", "↩"], text: "Show it in Finder")
-                KeyTip(caps: ["Space"], text: "Quick Look, after arrowing to a result")
-                KeyTip(caps: ["⌘", "C"], text: "Copy the file, to paste anywhere")
-                KeyTip(caps: ["esc"], text: "Close")
-            }
-            .padding(18)
-            .frame(maxWidth: 340, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
-            .padding(.top, 34)
-        }
-    }
-}
-
-private struct KeyTip: View {
-    let caps: [String]
-    let text: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Keycaps(caps: caps, size: 11)
-                .frame(width: 66, alignment: .leading)
-            Text(text).font(.system(size: 12))
         }
     }
 }
@@ -637,38 +625,34 @@ private struct ReadyStep: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 60))
-                .foregroundStyle(Brand.gradient)
-                .padding(.top, 8)
-            Text("You're all set")
-                .font(.system(size: 26, weight: .bold))
-                .padding(.top, 14)
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: Typography.iconLarge))
+                .foregroundStyle(Brand.moss)
+                .padding(.top, 16)
+            Text("Indexing started")
+                .font(Typography.title)
+                .padding(.top, 12)
             Text(progressNote)
-                .font(.system(size: 13))
+                .font(Typography.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 470)
                 .padding(.top, 8)
-            VStack(alignment: .leading, spacing: 16) {
-                SwitchRow(title: "Open DigUp when you log in", detail: "So the shortcut always works.",
-                          isOn: $state.launchAtLogin)
+            VStack(alignment: .leading, spacing: 8) {
+                SettingToggleRow(title: "Open DigUp when you log in",
+                                 detail: state.loginProblem,
+                                 detailIsError: state.loginProblem != nil,
+                                 isOn: $state.launchAtLogin)
                 Divider()
-                SwitchRow(title: AppSettings.batteryTitle, detail: AppSettings.batteryDetail,
-                          isOn: $state.indexOnBattery)
+                SettingToggleRow(title: AppSettings.batteryTitle,
+                                 detail: AppSettings.batteryDetail,
+                                 isOn: $state.indexOnBattery)
             }
-            .padding(20)
+            .padding(12)
             .frame(maxWidth: 470, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
-            .padding(.top, 28)
-            HStack(spacing: 8) {
-                Image(systemName: "sparkle.magnifyingglass")
-                Text("DigUp lives in the menu bar, which shows how indexing is going.")
-            }
-            .font(.system(size: 12))
-            .foregroundStyle(.secondary)
-            .padding(.top, 22)
+            .padding(.top, 26)
         }
         .frame(maxWidth: .infinity)
     }
@@ -676,34 +660,13 @@ private struct ReadyStep: View {
     private var progressNote: String {
         let seconds = state.folders.totalSeconds, later = state.folders.totalLaterSeconds
         let time = seconds > 0 ? " (about \(roughDuration(seconds)) on this Mac)" : ""
-        let rest = later >= 30 ? " Long PDFs and documents get their first pages in that time, and the rest "
+        let rest = later >= 30 ? " Long PDFs and documents index their first pages in that pass, and the rest "
             + "afterwards (about \(roughDuration(later)) more)." : ""
         if state.download.isReady {
-            return "DigUp is reading your folders\(time), newest files first. You can search right away; "
-                + "results fill in as it goes." + rest
+            return "DigUp is indexing your folders\(time), newest files first. You can search right away as "
+                + "results fill in." + rest
         }
-        return "DigUp starts reading your folders\(time) once the model has downloaded "
-            + "(\(state.download.progressText)). Until then, search finds files by name." + rest
-    }
-}
-
-/// A setting with a title, a line about it, and a switch on the right.
-struct SwitchRow: View {
-    let title: String
-    let detail: String
-    @Binding var isOn: Bool
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium))
-                Text(detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch)
-        }
+        return "DigUp will start indexing your folders\(time) once the model finishes downloading "
+            + "(\(state.download.progressText)). Until then, search matches file names." + rest
     }
 }

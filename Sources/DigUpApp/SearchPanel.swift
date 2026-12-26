@@ -186,6 +186,7 @@ final class SearchPanelController {
         navigated = false
         wordTask?.cancel()
         meaningTask?.cancel()
+        let wasCode = isCode
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let codeText = CodeQuery.text(of: typed)
         isCode = codeText != nil
@@ -212,6 +213,15 @@ final class SearchPanelController {
             phase = .meaning
             resizeWindow()
             return
+        }
+        // Enter loading state immediately when expanding from empty/prompt or switching index modes.
+        if phase == .empty || phase == .codeHint || phase == .codeOff || code != wasCode {
+            results = .empty
+            selection = nil
+            phase = .words
+            resizeWindow()
+        } else if results.isEmpty {
+            phase = .words
         }
         // Words now. The last word is probably half-typed, so it matches as a prefix.
         wordTask = Task {
@@ -337,9 +347,13 @@ final class SearchPanelController {
             return true
         case 125, 126:  // ↓ ↑
             guard modifiers.isEmpty else { return false }
+            guard !rowIDs.isEmpty else { return true }
             moveSelection(by: event.keyCode == 125 ? 1 : -1)
             navigated = true
             return true
+        case 123, 124:  // ← →
+            navigated = false
+            return false
         case 36, 76:  // ↩, enter
             if selection == Self.weakerToggle, modifiers.isEmpty {
                 toggleWeaker()
@@ -373,6 +387,7 @@ final class SearchPanelController {
                     && (activeTextView?.selectedRange().length ?? 0) > 0
                 let queryTextSelected = (field?.currentEditor()?.selectedRange.length ?? 0) > 0
                 if previewTextSelected || (queryTextSelected && !navigated) { return false }
+                guard selectedRow != nil else { return false }
                 copySelected()
                 return true
             default:

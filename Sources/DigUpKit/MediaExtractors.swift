@@ -40,6 +40,47 @@ enum AudioExtractor {
         return (sum / (Double(samples.count) * (32768.0 * 32768.0))).squareRoot()
     }
 
+    /// True when the audio slice has audible AC energy: DC-removed AC RMS > 0.003 across the whole window, OR any
+    /// 1-second sub-frame has DC-removed AC RMS > 0.008. Rejects silent DC-biased microphones while preserving brief
+    /// 1–2 second utterances inside otherwise quiet 30-second windows.
+    static func hasAudibleEnergy(_ samples: ArraySlice<Int16>) -> Bool {
+        guard !samples.isEmpty else { return false }
+        if acRMS(samples) > 0.003 { return true }
+        let frameSamples = Int(sampleRate)
+        guard samples.count > frameSamples else { return false }
+        let step = max(1, frameSamples / 2)
+        var offset = samples.startIndex
+        while offset < samples.endIndex {
+            let end = min(samples.endIndex, offset + frameSamples)
+            // Require at least 0.1 s for a trailing partial frame to avoid single-sample clicks.
+            if end - offset >= frameSamples / 10, acRMS(samples[offset..<end]) > 0.008 {
+                return true
+            }
+            if end == samples.endIndex { break }
+            offset += step
+        }
+        return false
+    }
+
+    private static func acRMS(_ samples: ArraySlice<Int16>) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        let count = Double(samples.count)
+        return samples.withUnsafeBufferPointer { buffer -> Double in
+            guard let base = buffer.baseAddress else { return 0 }
+            var sum = 0.0
+            for i in 0..<buffer.count {
+                sum += Double(base[i])
+            }
+            let mean = sum / count
+            var sqSum = 0.0
+            for i in 0..<buffer.count {
+                let delta = Double(base[i]) - mean
+                sqSum += delta * delta
+            }
+            return (sqSum / (count * (32768.0 * 32768.0))).squareRoot()
+        }
+    }
+
     static func writeWAV(_ samples: ArraySlice<Int16>, to url: URL) throws {
         var data = Data(capacity: 44 + samples.count * 2)
         func append(_ text: String) { data.append(contentsOf: Array(text.utf8)) }

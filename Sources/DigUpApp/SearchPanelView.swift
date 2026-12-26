@@ -27,15 +27,14 @@ struct SearchPanelView: View {
         HStack(spacing: 11) {
             // A search of code shows it: the field's magnifier becomes code's mark.
             Image(systemName: controller.isCode ? FileKind.code.symbol : "magnifyingglass")
-                .font(.system(size: controller.isCode ? 17 : 20, weight: .semibold))
-                .foregroundStyle(Brand.gradient)
+                .font(.system(size: controller.isCode ? Typography.iconMedium : Typography.titleSize, weight: .semibold))
+                .foregroundStyle(Brand.ember)
                 .frame(width: 24)
                 .help(controller.isCode ? "Searching your code" : "")
-            // With code search on, one example is code's: nothing else in the panel shows "code:".
-            SearchField(text: $controller.query, fontSize: 22,
+            SearchField(text: $controller.query, fontSize: Typography.titleSize,
                         placeholder: controller.model.hasCode
-                            ? "Describe it: “zebra in a video”, “code: retry with backoff”…"
-                            : "Describe it: “payment error screenshot”, “zebra in a video”…") {
+                            ? "Search files, or type code:…"
+                            : "Search files…") {
                 controller.field = $0
             }
             if controller.phase == .words, controller.encoder == .starting {
@@ -43,11 +42,11 @@ struct SearchPanelView: View {
             }
             if let activity = controller.model.activityBadge {
                 Text(activity)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(Typography.captionMedium.monospacedDigit())
+                    .foregroundStyle(.orange)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    .background(Capsule().fill(Color.orange.opacity(0.16)))
                     .help(controller.model.statusLine)
             }
         }
@@ -57,27 +56,46 @@ struct SearchPanelView: View {
 
     @ViewBuilder private var content: some View {
         if controller.phase == .codeHint || controller.phase == .codeOff {
-            CodeHint(controller: controller)
+            CodePromptView(isOff: controller.phase == .codeOff,
+                           examples: CodePromptView.panelExamples,
+                           chooseFolders: { controller.setUpCodeSearch() },
+                           tryExample: { controller.tryExample($0) })
         } else if controller.results.isEmpty {
-            VStack(spacing: 8) {
-                if controller.phase == .words {
-                    Text("Searching…").foregroundStyle(.secondary)
-                } else if !controller.model.hasFolders {
-                    Text("No folders chosen yet").font(.system(size: 15, weight: .semibold))
-                    Text("DigUp only searches the folders you pick.").foregroundStyle(.secondary)
-                    Button("Choose Folders…") { controller.chooseFolders() }
-                        .padding(.top, 4)
-                } else if controller.isCode {
-                    Text("No good matches in your code").font(.system(size: 15, weight: .semibold))
-                    Text("Try saying what the code does, or a name that's in it.").foregroundStyle(.secondary)
-                } else {
-                    Text("No good matches").font(.system(size: 15, weight: .semibold))
-                    Text("Try what you'd see or hear in it, or words you remember from it.")
-                        .foregroundStyle(.secondary)
+            if controller.phase == .words {
+                HStack(spacing: 0) {
+                    VStack(spacing: 2) {
+                        ResultRowSkeleton(titleWidth: 160, subtitleWidth: 110)
+                        ResultRowSkeleton(titleWidth: 135, subtitleWidth: 95)
+                        ResultRowSkeleton(titleWidth: 175, subtitleWidth: 120)
+                        ResultRowSkeleton(titleWidth: 145, subtitleWidth: 100)
+                        ResultRowSkeleton(titleWidth: 165, subtitleWidth: 115)
+                        ResultRowSkeleton(titleWidth: 130, subtitleWidth: 90)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(8)
+                    .frame(width: SearchPanelController.listWidth)
+                    Divider()
+                    PreviewSkeleton(imageSize: CGSize(width: 410, height: 214))
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
+            } else if !controller.isCode, !controller.model.hasFolders {
+                EmptyStateView(symbol: "folder",
+                               title: controller.model.hasCode ? "No file folders chosen" : "No folders chosen yet",
+                               message: controller.model.hasCode
+                                   ? "Type code: to search your code, or add folders for other files."
+                                   : "DigUp only searches the folders you pick.",
+                               actionTitle: "Choose Folders…",
+                               action: { controller.chooseFolders() })
+            } else if controller.isCode {
+                EmptyStateView(symbol: FileKind.code.symbol,
+                               title: "No results in your code",
+                               message: "Try describing what the code does or a symbol name.")
+            } else {
+                EmptyStateView(symbol: "magnifyingglass",
+                               title: "No results",
+                               message: "Try what you would see or hear, or words from the file.")
             }
-            .font(.system(size: 13))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             HStack(spacing: 0) {
                 ResultList(controller: controller)
@@ -111,21 +129,21 @@ struct SearchPanelView: View {
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
         }
-        .font(.system(size: 11))
+        .font(Typography.caption)
         .padding(.horizontal, 16)
         .frame(height: 30)
     }
 
-    /// The keys, saying where ↩ and Space go for a page or moment: "↩ Open at 0:06   ␣ Quick Look at 0:06", and for
-    /// code, at which line: "↩ Open in Zed at line 12".
+    /// The keys, saying where ↩ and Space go for a page or moment: "↩ Open at 0:06   Space Quick Look at 0:06",
+    /// and for code, at which line: "↩ Open in Zed at line 12".
     private var keysText: String {
         let row = controller.selectedRow
         if let row, row.kind == .code {
             let line = row.segment == .lines ? " at line \(row.codeLine)" : ""
-            return "↩ \(row.openTitle)\(line)   ⌘↩ Reveal   ␣ Quick Look   ⌘C Copy"
+            return "↩ \(row.openTitle)\(line)   ⌘↩ Reveal   Space Quick Look   ⌘C Copy File"
         }
         let place = row?.jump.map { " at \($0)" } ?? ""
-        return "↩ \(row?.openTitle ?? "Open")   ⌘↩ Reveal   ␣ Quick Look\(place)   ⌘C Copy"
+        return "↩ \(row?.openTitle ?? "Open")   ⌘↩ Reveal   Space Quick Look\(place)   ⌘C Copy File"
     }
 
     private var statusText: String {
@@ -134,18 +152,18 @@ struct SearchPanelView: View {
         case .words:
             return controller.encoder == .starting ? "Matching words; meaning search is warming up…" : "Matching words…"
         case .wordsOnly:
-            return controller.model.meaningUnavailable ?? "Words only: meaning search isn't available"
+            return controller.model.meaningUnavailable ?? "Words only: meaning search is unavailable"
         case .codeHint, .codeOff:
             return controller.phase == .codeOff ? "Code search is off" : "Searching your code"
         case .meaning, .empty:
             if controller.isCode, let indexing = controller.model.status.code.indexing, indexing.total > 0 {
-                return "Still reading code (\(Int(Double(indexing.done) / Double(indexing.total) * 100))%): some isn't in yet"
+                return "Still indexing code (\(Int(Double(indexing.done) / Double(indexing.total) * 100))%): some files are not in yet"
             }
             if !controller.isCode, let caveat = controller.model.resultsCaveat { return caveat }
-            let count = controller.results.strongRows.count
+            let count = controller.results.ranked.count
             let weaker = controller.results.weaker.count
             return (count == 1 ? "1 result" : "\(count) results") + (controller.isCode ? " in your code" : "")
-                + (weaker > 0 ? " · \(weaker) weaker" : "")
+                + (weaker > 0 ? ", \(weaker) weaker" : "")
         }
     }
 }
@@ -160,54 +178,37 @@ private struct ResultList: View {
                     ForEach(controller.results.groups) { group in
                         GroupHeader(title: group.kind.title)
                         ForEach(group.rows) { row in
-                            PanelRow(row: row, selected: row.id == controller.selection)
+                            PanelRowItem(row: row, selected: row.id == controller.selection, controller: controller)
                                 .id(row.id)
-                                .overlay(FileDragArea(url: row.url, openTitle: row.openTitle,
-                                                      onClick: { controller.select(row) },
-                                                      onOpen: {
-                                                          controller.select(row)
-                                                          controller.openSelected()
-                                                      },
-                                                      onReveal: {
-                                                          controller.select(row)
-                                                          controller.revealSelected()
-                                                      }))
                         }
                         if group.total > group.rows.count {
                             Button {
                                 controller.openInWindow(group.kind)
                             } label: {
                                 Text("Show all \(group.total) \(group.kind.title.lowercased())…")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(Typography.captionMedium)
                                     .foregroundStyle(Color.accentColor)
                                     .padding(.horizontal, 10)
-                                    .padding(.vertical, 3)
+                                    .padding(.vertical, 5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .rowHover()
                             }
                             .buttonStyle(.plain)
                             .help("Open them in the DigUp window (⌘O shows everything)")
                         }
                     }
                     if !controller.results.weaker.isEmpty {
-                        WeakerRow(count: controller.results.weaker.count, expanded: controller.showWeaker,
-                                  selected: controller.selection == SearchPanelController.weakerToggle)
-                            .id(SearchPanelController.weakerToggle)
-                            .onTapGesture { controller.toggleWeaker() }
-                            .padding(.top, 6)
+                        WeakerMatchesRow(count: controller.results.weaker.count, expanded: controller.showWeaker,
+                                         selected: controller.selection == SearchPanelController.weakerToggle) {
+                            controller.toggleWeaker()
+                        }
+                        .id(SearchPanelController.weakerToggle)
+                        .padding(.top, 6)
                         if controller.showWeaker {
                             ForEach(controller.results.weaker) { row in
-                                PanelRow(row: row, selected: row.id == controller.selection)
+                                PanelRowItem(row: row, selected: row.id == controller.selection, controller: controller)
                                     .id(row.id)
                                     .opacity(0.85)
-                                    .overlay(FileDragArea(url: row.url, openTitle: row.openTitle,
-                                                          onClick: { controller.select(row) },
-                                                          onOpen: {
-                                                              controller.select(row)
-                                                              controller.openSelected()
-                                                          },
-                                                          onReveal: {
-                                                              controller.select(row)
-                                                              controller.revealSelected()
-                                                          }))
                             }
                         }
                     }
@@ -226,9 +227,8 @@ struct GroupHeader: View {
     let title: String
 
     var body: some View {
-        Text(title.uppercased())
-            .font(.system(size: 10, weight: .semibold))
-            .tracking(0.6)
+        Text(title)
+            .font(Typography.captionSemibold)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
             .padding(.top, 10)
@@ -238,10 +238,33 @@ struct GroupHeader: View {
     }
 }
 
+private struct PanelRowItem: View {
+    let row: ResultRow
+    let selected: Bool
+    let controller: SearchPanelController
+    @State private var hovering = false
+
+    var body: some View {
+        PanelRow(row: row, selected: selected, hovering: hovering)
+            .overlay(FileDragArea(url: row.url, openTitle: row.openTitle,
+                                  onClick: { controller.select(row) },
+                                  onOpen: {
+                                      controller.select(row)
+                                      controller.openSelected()
+                                  },
+                                  onReveal: {
+                                      controller.select(row)
+                                      controller.revealSelected()
+                                  },
+                                  onHover: { hovering = $0 }))
+    }
+}
+
 /// A result in the panel's list: thumbnail, name with the page or moment, and the matched words (or the folder).
 private struct PanelRow: View {
     let row: ResultRow
     let selected: Bool
+    let hovering: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -250,19 +273,21 @@ private struct PanelRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(row.title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Typography.bodySemibold)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if let place = row.place { PlaceBadge(text: place) }
+                    if let place = row.place {
+                        PlaceBadge(text: place, icon: row.placeSymbol)
+                    }
                 }
                 if let excerpt = row.excerpt, row.matchedWords, row.kind != .code {
-                    Text(highlighted(excerpt, size: 11))
-                        .font(.system(size: 11))
+                    Text(highlighted(excerpt, size: Typography.captionSize))
+                        .font(Typography.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
                     Text(row.folder)
-                        .font(.system(size: 11))
+                        .font(Typography.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.head)
@@ -274,35 +299,11 @@ private struct PanelRow: View {
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(selected ? Color.accentColor.opacity(0.24) : Color.clear))
+            .fill(selected ? Color.accentColor.opacity(0.24)
+                  : hovering ? Color.primary.opacity(0.06) : Color.clear))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)")
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-/// "▸ 14 weaker matches", selectable with the arrows like a result; ↩ or a click unfolds them.
-private struct WeakerRow: View {
-    let count: Int
-    let expanded: Bool
-    let selected: Bool
-
-    var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9.5, weight: .bold))
-                .rotationEffect(.degrees(expanded ? 90 : 0))
-            Text(expanded ? "Weaker matches" : "\(count) weaker \(count == 1 ? "match" : "matches")")
-                .font(.system(size: 11.5, weight: .medium))
-            Spacer()
-        }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 10)
-        .frame(height: 26)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(selected ? Color.accentColor.opacity(0.24) : Color.clear))
-        .contentShape(Rectangle())
-        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -313,13 +314,12 @@ private struct WeakerExplainer: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "line.3.horizontal.decrease.circle")
-                .font(.system(size: 30, weight: .light))
+                .font(.system(size: Typography.iconLarge, weight: .light))
                 .foregroundStyle(.tertiary)
             Text(expanded ? "Weaker matches" : "\(count) weaker \(count == 1 ? "match" : "matches")")
-                .font(.system(size: 14, weight: .semibold))
-            Text("They match much less well than the results above. Press Return to "
-                 + (expanded ? "fold them away." : "show them."))
-                .font(.system(size: 12))
+                .font(Typography.heading)
+            Text("Lower-confidence matches. Press Return to \(expanded ? "hide" : "show") them.")
+                .font(Typography.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 260)
@@ -371,7 +371,7 @@ struct ThumbnailView: View {
 /// the arrows, ↩ and Esc never reach it, because their key monitors take those first.
 struct SearchField: NSViewRepresentable {
     @Binding var text: String
-    var fontSize: CGFloat = 22
+    var fontSize: CGFloat = Typography.titleSize
     let placeholder: String
     var onMake: (NSTextField) -> Void = { _ in }
     /// The field got the cursor (true) or lost it (false).
@@ -438,7 +438,7 @@ final class FocusReportingField: NSTextField {
 }
 
 /// Click to select, double-click to open, drag to copy the file into Finder, Mail, a chat… (an AppKit dragging
-/// source, `FileDragView`).
+/// source, `FileDragView`), with hover tracking for the row underneath.
 struct FileDragArea: NSViewRepresentable {
     let url: URL
     /// "Open at 0:06": what double-click and the menu's first item do.
@@ -446,6 +446,7 @@ struct FileDragArea: NSViewRepresentable {
     let onClick: () -> Void
     let onOpen: () -> Void
     var onReveal: (() -> Void)? = nil
+    var onHover: (@MainActor (Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> FileDragView { FileDragView() }
 
@@ -455,6 +456,7 @@ struct FileDragArea: NSViewRepresentable {
         view.onClick = onClick
         view.onOpen = onOpen
         view.onReveal = onReveal
+        view.onHover = onHover
     }
 }
 
@@ -464,9 +466,45 @@ final class FileDragView: NSView, NSDraggingSource {
     var onClick: () -> Void = {}
     var onOpen: () -> Void = {}
     var onReveal: (() -> Void)?
+    var onHover: (@MainActor (Bool) -> Void)?
     private var mouseDownEvent: NSEvent?
+    private var trackingArea: NSTrackingArea?
+    private var hovering = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil, hovering {
+            hovering = false
+            let callback = onHover
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { callback?(false) }
+            }
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !hovering else { return }
+        hovering = true
+        onHover?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard hovering else { return }
+        hovering = false
+        onHover?(false)
+    }
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
@@ -507,7 +545,7 @@ final class FileDragView: NSView, NSDraggingSource {
             if let onReveal { onReveal() } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         })
         menu.addItem(.separator())
-        menu.addItem(ActionMenuItem("Copy") {
+        menu.addItem(ActionMenuItem("Copy File") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.writeObjects([url as NSURL])
         })
@@ -522,49 +560,5 @@ final class FileDragView: NSView, NSDraggingSource {
                          sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         // Copy, never move: dropping a result into a Finder folder must not take it away from where it lives.
         context == .outsideApplication ? [.copy, .generic] : []
-    }
-}
-
-/// "code:" typed: what to type after it, or (without code folders) how to turn code search on.
-private struct CodeHint: View {
-    let controller: SearchPanelController
-
-    static let examples = ["code: retry a request with backoff", "code: where the settings are saved",
-                           "code: parse the command line options"]
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: FileKind.code.symbol)
-                .font(.system(size: 26, weight: .medium))
-                .foregroundStyle(Brand.gradient)
-            if controller.phase == .codeOff {
-                Text("Code search is off").font(.system(size: 15, weight: .semibold))
-                Text("DigUp can find code by what it does, in the folders you pick. Code gets an index of its own "
-                     + "and never shows up in other searches.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-                Button("Choose Code Folders…") { controller.setUpCodeSearch() }
-                    .padding(.top, 4)
-            } else {
-                Text("Search your code").font(.system(size: 15, weight: .semibold))
-                Text("Say what the code does, or type a name that's in it.").foregroundStyle(.secondary)
-                VStack(spacing: 6) {
-                    ForEach(Self.examples, id: \.self) { example in
-                        Button { controller.tryExample(example) } label: {
-                            Text(example)
-                                .font(.system(size: 12, design: .monospaced))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(Brand.leaf.opacity(0.12)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.top, 6)
-            }
-        }
-        .font(.system(size: 13))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -48,8 +48,8 @@ if [[ -d "$installed/helper/npu-worker/python" ]]; then
     echo "bundled NPU worker contains non-relocatable pyvenv.cfg"
     exit 1
   fi
-  "$installed/helper/npu-worker/python/python.exe" -I -c \
-    "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+  "$installed/helper/npu-worker/python/python.exe" -I -B -c \
+    "import openvino, tokenizers, numpy, PIL.Image; openvino.Core()"
   grep -q "OpenVINO" "$installed/THIRD-PARTY-NOTICES.txt" || { echo "missing OpenVINO notice"; exit 1; }
   grep -q "CPython" "$installed/THIRD-PARTY-NOTICES.txt" || { echo "missing CPython notice"; exit 1; }
 fi

@@ -78,9 +78,9 @@ public struct IndexOptions: Sendable {
     }
 
     var fingerprint: String {
-        // "code1": how code is read (stretches of lines, the path in its repo as the title). A change to it is a new
-        // number, and every code index is read again.
-        if code { return "code1 lines\(codeStretch)" }
+        // "code2": how code is read (structure-aware stretches of lines/cells with enclosing scope context, the path
+        // in its repo as the title). A change to it is a new number, and every code index is read again.
+        if code { return "code2 lines\(codeStretch)" }
         return "photo\(photoBudget) shot\(screenshotBudget) page\(pageBudget) frame\(frameBudget)/\(frameInterval)s audio\(audioWindow)/\(audioHop)s"
     }
 }

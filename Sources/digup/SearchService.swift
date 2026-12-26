@@ -44,6 +44,7 @@ final class SearchService: @unchecked Sendable {
     private struct RenderEntry: Sendable {
         let path: String
         let baseKey: String
+        let modified: Double
         var usedAt: UInt64
     }
 
@@ -87,6 +88,7 @@ final class SearchService: @unchecked Sendable {
     private var activeRequests = 0
     private var activeRenders = 0
     private var shuttingDown = false
+    private let idleExitDone = DispatchSemaphore(value: 0)
 
     /// Renders for previews: two at a time off the stdin loop, deduplicated in-flight, bounded LRU with disk eviction.
     private let previews: URL
@@ -145,7 +147,12 @@ final class SearchService: @unchecked Sendable {
                 continue
             }
             if op == "quit" {
-                stateLock.withLock { shuttingDown = true }
+                let claimed = stateLock.withLock { () -> Bool in
+                    if shuttingDown { return false }
+                    shuttingDown = true
+                    return true
+                }
+                guard claimed else { return waitForIdleExit() }
                 write(["id": id, "ok": true])
                 shutdown()
                 return 0
@@ -160,7 +167,7 @@ final class SearchService: @unchecked Sendable {
                     stateLock.withLock { activeRequests -= 1 }
                 }
             }
-            guard let token else { return 0 }
+            guard let token else { return waitForIdleExit() }
             let sendableID = UncheckedSendable(id)
 
             switch op {
@@ -334,8 +341,20 @@ final class SearchService: @unchecked Sendable {
                 write(["id": id, "ok": false, "error": "unknown op \(op)"])
             }
         }
-        stateLock.withLock { shuttingDown = true }
+        let claimed = stateLock.withLock { () -> Bool in
+            if shuttingDown { return false }
+            shuttingDown = true
+            return true
+        }
+        guard claimed else { return waitForIdleExit() }
         shutdown()
+        return 0
+    }
+
+    private func waitForIdleExit() -> Int32 {
+        // `idleWatch` already claimed shutdown and is running teardown + `_exit(0)`. Park here so we never
+        // return into `exit(0)` and run C/C++ destructors concurrently with active teardown.
+        idleExitDone.wait()
         return 0
     }
 
@@ -903,7 +922,7 @@ final class SearchService: @unchecked Sendable {
     }
 
     private func write(_ fields: [String: Any]) {
-        emit(fields)
+        ProtocolOutput.writeJSON(fields)
     }
 
     private static func sampleEvenly<T>(_ items: [T], maxCount: Int) -> [T] {
@@ -1101,14 +1120,14 @@ final class SearchService: @unchecked Sendable {
         case .start:
             renderDispatchQueue.async { [self] in
                 if stateLock.withLock({ shuttingDown }) {
-                    finishRender(key: key, baseKey: baseKey, result: .failure(CLIError("shutting down")))
+                    finishRender(key: key, baseKey: baseKey, modified: modified, result: .failure(CLIError("shutting down")))
                     return
                 }
                 renderSlots.wait()
                 renderWorkQueue.async { [self] in
                     defer { renderSlots.signal() }
                     if stateLock.withLock({ shuttingDown }) {
-                        finishRender(key: key, baseKey: baseKey, result: .failure(CLIError("shutting down")))
+                        finishRender(key: key, baseKey: baseKey, modified: modified, result: .failure(CLIError("shutting down")))
                         return
                     }
                     let result: Result<String, any Error>
@@ -1122,27 +1141,39 @@ final class SearchService: @unchecked Sendable {
                     } catch {
                         result = .failure(error)
                     }
-                    finishRender(key: key, baseKey: baseKey, result: result)
+                    finishRender(key: key, baseKey: baseKey, modified: modified, result: result)
                 }
             }
         }
     }
 
-    private func finishRender(key: String, baseKey: String, result: Result<String, any Error>) {
+    private func finishRender(key: String, baseKey: String, modified: Double, result: Result<String, any Error>) {
         var evicted: [String] = []
+        var deliveryResult = result
         let waiters: [@Sendable (Result<String, any Error>) -> Void] = renderLock.withLock {
             let callbacks = inFlightRenders.removeValue(forKey: key) ?? []
             if case .success(let image) = result {
-                for (oldKey, entry) in rendered where entry.baseKey == baseKey && oldKey != key {
-                    if entry.path != image { evicted.append(entry.path) }
-                    rendered.removeValue(forKey: oldKey)
-                }
-                renderTick += 1
-                rendered[key] = RenderEntry(path: image, baseKey: baseKey, usedAt: renderTick)
-                while rendered.count > Self.maxRenderedPreviews,
-                      let oldest = rendered.min(by: { $0.value.usedAt < $1.value.usedAt }) {
-                    rendered.removeValue(forKey: oldest.key)
-                    if oldest.value.path != image { evicted.append(oldest.value.path) }
+                // If a render for a newer modification time of the same file/loc/pixels already finished first,
+                // keep the newer cached preview instead of letting a stale render overwrite or delete it.
+                if let newerPair = rendered.first(where: { $0.value.baseKey == baseKey && $0.value.modified > modified }) {
+                    var newerEntry = newerPair.value
+                    renderTick += 1
+                    newerEntry.usedAt = renderTick
+                    rendered[newerPair.key] = newerEntry
+                    if image != newerEntry.path { evicted.append(image) }
+                    deliveryResult = .success(newerEntry.path)
+                } else {
+                    for (oldKey, entry) in rendered where entry.baseKey == baseKey && oldKey != key {
+                        if entry.path != image { evicted.append(entry.path) }
+                        rendered.removeValue(forKey: oldKey)
+                    }
+                    renderTick += 1
+                    rendered[key] = RenderEntry(path: image, baseKey: baseKey, modified: modified, usedAt: renderTick)
+                    while rendered.count > Self.maxRenderedPreviews,
+                          let oldest = rendered.min(by: { $0.value.usedAt < $1.value.usedAt }) {
+                        rendered.removeValue(forKey: oldest.key)
+                        if oldest.value.path != image { evicted.append(oldest.value.path) }
+                    }
                 }
             }
             return callbacks
@@ -1151,7 +1182,7 @@ final class SearchService: @unchecked Sendable {
             try? FileManager.default.removeItem(atPath: path)
         }
         for waiter in waiters {
-            waiter(result)
+            waiter(deliveryResult)
         }
     }
 
@@ -1195,7 +1226,7 @@ final class SearchService: @unchecked Sendable {
         write(["event": "encoder", "state": "starting"])
         do {
             let started = Self.now()
-            let worker = try makeEmbedder(textOnly: true, log: log, qos: .userInitiated)
+            let worker = try makeEmbedder(textOnly: true, log: log, cacheFolder: directory, qos: .userInitiated)
             encoder = worker
             let source = worker.info.vectorSource
             stateLock.withLock {
@@ -1254,6 +1285,8 @@ final class SearchService: @unchecked Sendable {
                 EmbeddingWorker.terminateActive()
                 encoderQueue.sync { stopEncoder(clearCache: false) }
                 searchQueue.sync {}
+                renderLookupQueue.sync {}
+                renderDispatchQueue.sync {}
                 try? FileManager.default.removeItem(at: previews)
                 write(["event": "exit", "reason": "idle"])
                 // Not exit(): on Linux/Windows it waits for stdin's lock, which the main thread holds in readLine, for ever.
@@ -1326,6 +1359,7 @@ func hitFields(_ hit: SearchHit) -> [String: Any] {
 }
 
 func searchService(_ args: Arguments) throws -> Int32 {
+    ProtocolOutput.isolate()
     let service = try SearchService(
         index: args.indexFolder,
         roots: args.positional.map { Arguments.folderURL($0).path },
@@ -1334,6 +1368,6 @@ func searchService(_ args: Arguments) throws -> Int32 {
         codeRoots: (args.lists["--code-root"] ?? []).map { Arguments.folderURL($0).path },
         codeSkipped: (args.lists["--code-exclude"] ?? []).map { Arguments.folderURL($0).path },
         idleSeconds: args.values["--encoder-idle"].flatMap(Double.init) ?? 300)
-    emit(["event": "ready", "index": args.indexFolder.path])
+    ProtocolOutput.writeJSON(["event": "ready", "index": args.indexFolder.path])
     return service.serve()
 }

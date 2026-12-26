@@ -69,16 +69,12 @@ enum FileLock {
         defer { _ = UnlockFileEx(handle, 0, 1, 0, &overlapped) }
         return try body()
         #else
-        guard let file = fopen(url.path, "a+") else {
+        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, mode_t(0o644))
+        guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
                           userInfo: [NSLocalizedDescriptionKey: "cannot open lock file \(url.path)"])
         }
-        defer { fclose(file) }
-        let fd = fileno(file)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
-                          userInfo: [NSLocalizedDescriptionKey: "invalid lock file descriptor for \(url.path)"])
-        }
+        defer { _ = close(fd) }
         while flock(fd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),

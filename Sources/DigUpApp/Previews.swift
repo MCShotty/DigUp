@@ -136,7 +136,7 @@ struct PreviewPane: View {
                 .frame(maxWidth: .infinity)
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(Typography.heading)
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
@@ -146,11 +146,11 @@ struct PreviewPane: View {
                     Text(row.folder).lineLimit(1).truncationMode(.head)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11))
+                .font(Typography.caption)
                 .foregroundStyle(.secondary)
                 .help("Show in Finder")
                 Text(row.details)
-                    .font(.system(size: 11))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -194,7 +194,7 @@ struct PreviewPicture: View {
         Group {
             if row.kind == .audio {
                 AudioMoment(row: row)
-                    .frame(height: min(size.height, 150))
+                    .frame(height: size.height)
             } else if row.kind == .code {
                 CodeLines(row: row)
                     .frame(maxWidth: size.width, maxHeight: size.height)
@@ -219,7 +219,9 @@ struct PreviewPicture: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                    .frame(maxWidth: size.width, maxHeight: size.height)
+            } else if !loaded {
+                SkeletonBar(height: size.height, cornerRadius: 8)
                     .frame(maxWidth: size.width, maxHeight: size.height)
             } else {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -227,8 +229,7 @@ struct PreviewPicture: View {
                     .overlay {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: row.url.path))
                             .resizable()
-                            .frame(width: 64, height: 64)
-                            .opacity(loaded ? 1 : 0.4)
+                            .frame(width: 56, height: 56)
                     }
                     .overlay(alignment: .bottomLeading) { marks }
                     .contentShape(Rectangle())
@@ -236,7 +237,7 @@ struct PreviewPicture: View {
                     .frame(maxWidth: size.width, maxHeight: size.height)
             }
         }
-        .frame(height: row.kind == .audio ? min(size.height, 150) : size.height)
+        .frame(height: size.height)
         .onChange(of: row.previewKey) { PreviewPlayback.shared.stop() }
         // The pane went away (the weaker-matches row selected, no results, the window's preview hidden): no sound
         // without its controls.
@@ -247,7 +248,9 @@ struct PreviewPicture: View {
             image = Previews.shared.cached(row, side: side)
             loaded = image != nil
             if image == nil {
-                image = await Previews.shared.load(row, side: side, scale: scale)
+                let fetched = await Previews.shared.load(row, side: side, scale: scale)
+                guard !Task.isCancelled else { return }
+                image = fetched
                 loaded = true
             }
         }
@@ -257,16 +260,16 @@ struct PreviewPicture: View {
     @ViewBuilder private var marks: some View {
         if let place = row.place {
             VStack(alignment: .leading, spacing: 7) {
-                PlaceBadge(text: place, onImage: true)
+                PlaceBadge(text: place, icon: row.placeSymbol, onImage: true)
                 if row.kind == .video, let loc = row.loc, let duration = row.duration, duration > 0 {
                     MomentBar(start: loc, end: row.locEnd ?? loc + 3, duration: duration, onImage: true)
                 }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(alignment: .bottom) {
+            .background {
                 if row.kind == .video {
-                    LinearGradient(colors: [.clear, .black.opacity(0.35)], startPoint: .top, endPoint: .bottom)
+                    Color.black.opacity(0.55)
                 }
             }
         }
@@ -282,12 +285,12 @@ struct AudioMoment: View {
         VStack(spacing: 14) {
             HStack(spacing: 16) {
                 Image(systemName: "waveform")
-                    .font(.system(size: 54, weight: .light))
-                    .foregroundStyle(Brand.gradient)
+                    .font(.system(size: Typography.iconLarge, weight: .light))
+                    .foregroundStyle(Brand.ember)
                 Button { playback.toggle(row) } label: {
                     Image(systemName: playback.isCurrent(row) && playback.isPlaying ? "pause.circle.fill"
                                                                                      : "play.circle.fill")
-                        .font(.system(size: 34))
+                        .font(.system(size: Typography.iconLarge))
                         .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
@@ -300,9 +303,9 @@ struct AudioMoment: View {
                                   playhead: playback.isCurrent(row) ? playback.time : nil)
                             .frame(maxWidth: 260)
                     }
-                    Text(playback.isCurrent(row) ? "\(ResultRow.clock(playback.time)) – playing from "
+                    Text(playback.isCurrent(row) ? "\(ResultRow.clock(playback.time)), playing from "
                          + ResultRow.clock(loc) : span(from: loc))
-                        .font(.system(size: 11).monospacedDigit())
+                        .font(Typography.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
@@ -311,11 +314,11 @@ struct AudioMoment: View {
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
     }
 
-    /// "0:25 – 0:55 of 3:12"
+    /// "0:25 to 0:55 of 3:12"
     private func span(from start: Double) -> String {
         let end = row.locEnd ?? start + 30
         let total = row.duration.map { " of " + ResultRow.clock($0) } ?? ""
-        return ResultRow.clock(start) + " – " + ResultRow.clock(end) + total
+        return "\(ResultRow.clock(start)) to \(ResultRow.clock(end))\(total)"
     }
 }
 
@@ -329,13 +332,13 @@ struct WhyItMatched: View {
                 Text(row.reason)
             } icon: {
                 Image(systemName: row.matchedMeaning ? "sparkle.magnifyingglass" : "textformat")
-                    .foregroundStyle(row.matchedMeaning ? AnyShapeStyle(Brand.gradient) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(row.matchedMeaning ? AnyShapeStyle(Brand.ember) : AnyShapeStyle(.secondary))
             }
-            .font(.system(size: 12, weight: .medium))
+            .font(Typography.bodyMedium)
             // Code shows its lines above, the words marked there.
             if let excerpt = row.excerpt, row.kind != .code {
-                Text(highlighted(excerpt, size: 12))
-                    .font(.system(size: 12))
+                Text(highlighted(excerpt, size: Typography.captionSize))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(4)
                     .padding(.leading, 22)
@@ -352,10 +355,10 @@ struct PlayButton: View {
     var body: some View {
         Button { PreviewPlayback.shared.play(row) } label: {
             Image(systemName: "play.fill")
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: Typography.titleSize, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 48, height: 48)
-                .background(Circle().fill(.black.opacity(0.45)))
+                .background(Circle().fill(.black.opacity(0.5)))
                 .overlay(Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1.5))
         }
         .buttonStyle(.plain)
@@ -364,36 +367,53 @@ struct PlayButton: View {
     }
 }
 
-/// The part of a document that matched, on a page-like card, with the query's words marked.
+/// The part of a document that matched, on an adaptive page card, with the query's words marked.
 struct Passage: View {
     let row: ResultRow
     @State private var text: String?
+    @State private var loaded = false
 
     var body: some View {
-        ScrollView {
-            Text(marked)
-                .font(.system(size: 12))
-                .lineSpacing(3)
-                .foregroundStyle(Color.black.opacity(0.85))
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if !loaded {
+                VStack(alignment: .leading, spacing: 8) {
+                    SkeletonBar(height: 11)
+                    SkeletonBar(width: 240, height: 11)
+                    SkeletonBar(height: 11)
+                    SkeletonBar(width: 190, height: 11)
+                    SkeletonBar(width: 220, height: 11)
+                    Spacer(minLength: 0)
+                }
                 .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    Text(marked)
+                        .font(Typography.body)
+                        .lineSpacing(3)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+                .scrollIndicators(.automatic)
+                .environment(\.layoutDirection, Self.isRightToLeft(text ?? row.excerpt ?? "") ? .rightToLeft : .leftToRight)
+            }
         }
-        .scrollIndicators(.never)
-        .environment(\.layoutDirection, Self.isRightToLeft(text ?? row.excerpt ?? "") ? .rightToLeft : .leftToRight)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(nsColor: .textBackgroundColor)))
         .overlay(alignment: .bottomTrailing) {
             if let part = partLabel { PlaceBadge(text: part, onImage: true).padding(8) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.12),
                                                                                     lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
         .task(id: row.segmentID) {
             text = nil
-            let loaded = await Previews.shared.passage(row.segmentID, false)
+            loaded = false
+            let fetched = await Previews.shared.passage(row.segmentID, false)
             guard !Task.isCancelled else { return }
-            text = loaded
+            text = fetched
+            loaded = true
         }
     }
 
@@ -439,39 +459,60 @@ struct Passage: View {
 }
 
 /// The lines of code that matched, numbered as in the file, in a monospaced card like an editor's: the query's words
-/// are marked, the line it opens at is lit, and the card opens scrolled to it. Long lines run past the edge.
+/// are marked, the line it opens at is lit, and the card opens scrolled to it. Long lines scroll horizontally.
 struct CodeLines: View {
     let row: ResultRow
     @State private var text: String?
+    @State private var loaded = false
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { offset, line in
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(number(offset))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: gutter, alignment: .trailing)
-                            Text(marked(line))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+        Group {
+            if !loaded {
+                VStack(alignment: .leading, spacing: 7) {
+                    SkeletonBar(width: 210, height: 10)
+                    SkeletonBar(width: 260, height: 10)
+                    SkeletonBar(width: 170, height: 10)
+                    SkeletonBar(width: 240, height: 10)
+                    SkeletonBar(width: 190, height: 10)
+                    SkeletonBar(width: 220, height: 10)
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView([.vertical, .horizontal]) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { offset, line in
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(number(offset))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: gutter, alignment: .trailing)
+                                    Text(marked(line))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.vertical, 0.5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(isFocus(offset) ? Brand.amber.opacity(0.16) : Color.clear)
+                                .id(offset)
+                            }
                         }
-                        .padding(.vertical, 0.5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isFocus(offset) ? Brand.amber.opacity(0.16) : Color.clear)
-                        .id(offset)
+                        .font(Typography.code)
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 8)
+                    }
+                    .scrollIndicators(.automatic)
+                    .onChange(of: text) {
+                        guard text != nil else { return }
+                        let target = focusOffset ?? firstMarked ?? 0
+                        proxy.scrollTo(target > 3 ? target - 2 : 0, anchor: .top)
+                    }
+                    .onAppear {
+                        guard text != nil else { return }
+                        let target = focusOffset ?? firstMarked ?? 0
+                        proxy.scrollTo(target > 3 ? target - 2 : 0, anchor: .top)
                     }
                 }
-                .font(.system(size: 11, design: .monospaced))
-                .padding(.vertical, 10)
-                .padding(.horizontal, 8)
-            }
-            .scrollIndicators(.never)
-            .onChange(of: text) {
-                guard text != nil else { return }
-                let target = focusOffset ?? firstMarked ?? 0
-                proxy.scrollTo(target > 3 ? target - 2 : 0, anchor: .top)
             }
         }
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045)))
@@ -483,9 +524,11 @@ struct CodeLines: View {
                                                                                     lineWidth: 0.5))
         .task(id: row.segmentID) {
             text = nil
-            let loaded = await Previews.shared.passage(row.segmentID, true)
+            loaded = false
+            let fetched = await Previews.shared.passage(row.segmentID, true)
             guard !Task.isCancelled else { return }
-            text = loaded
+            text = fetched
+            loaded = true
         }
     }
 

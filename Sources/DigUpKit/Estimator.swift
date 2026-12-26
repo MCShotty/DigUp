@@ -93,7 +93,7 @@ public enum Estimator {
                     estimate.laterSeconds += Double(all - first) * costs.pdfPage
                 }
             case .doc:
-                let all = max(1, min(options.maxChunks, Int(max(0, file.size) / 2000)))
+                let all = max(1, min(options.maxChunks, Int(max(0, file.size) / 1100)))
                 let first = min(all, options.docStep)
                 estimate.docChunks += first
                 estimate.seconds += Double(first) * costs.docChunk

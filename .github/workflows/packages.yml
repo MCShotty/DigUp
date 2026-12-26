@@ -234,11 +234,17 @@ jobs:
         # installed copies check updates with (tauri.conf.json), or no update could ever be installed.
         if: matrix.image == 'ubuntu:24.04'
         shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           shopt -s nullglob
           sigs=(packages/appimage/*.AppImage.sig)
           shopt -u nullglob
           if (( ${#sigs[@]} == 0 )); then
+            if [[ "$HAS_SIGNING_KEY" == "true" ]]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY is set, but no Linux .AppImage.sig was created" >&2
+              exit 1
+            fi
             echo "not signed: the update signing key isn't in the repository's secrets"
             exit 0
           fi

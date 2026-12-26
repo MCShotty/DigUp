@@ -598,7 +598,7 @@ test('window P0 #2: transitions out of Choose folders immediately when folders a
   await settle();
 
   assert.deepEqual(plain(ctx.$state.info.folders), ['/home/user/Documents']);
-  assert.match(dom.byId.get('content').textContent, /Describe it\. Dig it up\./);
+  assert.match(dom.byId.get('content').textContent, /Search files/);
 
   // Per-file searchable increments during indexing must NOT call synchronous window_info IPC.
   const beforeIndexing = windowInfoCalls;
@@ -608,7 +608,7 @@ test('window P0 #2: transitions out of Choose folders immediately when folders a
   assert.equal(windowInfoCalls, beforeIndexing, 'per-file searchable increments must not call window_info');
 });
 
-test('window P1 #5, #6, #10: error clears spinner with Retry, filter/code chips & parallel RPCs, no U+200E, single video playback', async () => {
+test('window P1 #5, #6, #10: error clears skeleton with Retry, filter/code chips & parallel RPCs, no U+200E, single video playback', async () => {
   let failSearch = true;
   const searchRequests = [];
   const dom = makeDOM(
@@ -653,15 +653,18 @@ test('window P1 #5, #6, #10: error clears spinner with Retry, filter/code chips 
   });
   await settle();
 
-  // P1 #5: Initial search failure replaces spinner with Retry state.
+  // P1 #5: Initial search renders skeleton grid while pending, and failure clears skeleton with Retry search CTA.
   const $query = dom.byId.get('query');
   $query.value = 'demo';
   $query.dispatch('input');
+  assert.ok(dom.byId.get('content').querySelector('.skeleton-grid'), 'grid skeleton must render while searching');
+  assert.equal(dom.byId.get('content').querySelector('.spinner'), null, 'no legacy spinner');
   dom.flushTimers();
   await settle();
-  assert.equal(dom.byId.get('content').querySelector('.spinner'), null, 'spinner must be cleared on search error');
+  assert.equal(dom.byId.get('content').querySelector('.skeleton-grid'), null, 'skeleton must be cleared on search error');
   const retry = dom.byId.get('content').querySelector('button.primary');
-  assert.ok(retry, 'Retry button must render on search failure');
+  assert.ok(retry, 'Retry search button must render on search failure');
+  assert.equal(retry.textContent, 'Retry search');
 
   // Recover via Retry -> no U+200E in titles, video plays in side, opening Big Preview pauses side video!
   failSearch = false;
@@ -1208,21 +1211,25 @@ test('window P1 #12/#13/#14: section-aware grid nav across strong/weaker split, 
   dom.flushTimers();
   await settle();
 
-  // ARIA: #results-list is listbox, aria-controls points to results-list, .weaker-toggle is OUTSIDE listbox!
+  // ARIA (Bug #7): single #results-list listbox with role="group" children, aria-controls stays "results-list".
   const resultsList = dom.byId.get('results-list');
   assert.ok(resultsList);
   assert.equal(resultsList.getAttribute('role'), 'listbox');
   assert.equal($query.getAttribute('aria-controls'), 'results-list');
+  assert.equal(dom.byId.get('content').querySelectorAll('[role="listbox"]').length, 1);
+  assert.equal(resultsList.querySelectorAll('[role="group"]').length, 1);
   const toggleBtn = dom.byId.get('content').querySelector('.weaker-toggle');
   assert.ok(toggleBtn);
-  assert.equal(resultsList.contains(toggleBtn), false, '.weaker-toggle must sit outside role="listbox"');
 
   // Non-chunk doc with excerpt renders .passage in side preview!
   assert.ok(dom.byId.get('side').querySelector('.passage'), 'doc with non-chunk excerpt must render passage');
 
-  // Unfold weaker matches
+  // Unfold weaker matches: still one role="listbox", now with two role="group" sections
   toggleBtn.click();
-  assert.equal($query.getAttribute('aria-controls'), 'results-list weaker-list');
+  assert.equal($query.getAttribute('aria-controls'), 'results-list');
+  assert.equal(dom.byId.get('content').querySelectorAll('[role="listbox"]').length, 1);
+  assert.equal(dom.byId.get('weaker-list').getAttribute('role'), 'group');
+  assert.equal(resultsList.querySelectorAll('[role="group"]').length, 2);
 
   // ArrowLeft at index 0 does NOT exit navigated mode!
   ctx.select('/home/user/s0.txt');
@@ -1316,13 +1323,15 @@ test('window F1/F2/F3/F4/F7: filter bar, autocomplete, Find Similar, resizable s
   // F3: Hydrated previewWidth from window_info
   assert.equal(ctx.$state.previewWidth, 360);
 
-  // F4: Home shows Pinned Files (with Missing badge for !exists) and Recent Searches!
+  // F4: Home shows sentence-case Pinned files (with Missing badge) and Recent searches, omitting decorative .mark when history exists
   const homeText = dom.byId.get('content').textContent;
-  assert.match(homeText, /Pinned Files/);
+  assert.match(homeText, /Pinned files/);
   assert.match(homeText, /spec\.pdf/);
   assert.match(homeText, /Missing/);
-  assert.match(homeText, /Recent Searches/);
+  assert.match(homeText, /Recent searches/);
+  assert.match(homeText, /Clear history/);
   assert.match(homeText, /quarterly report/);
+  assert.equal(dom.byId.get('content').querySelector('.mark'), null, 'decorative hero icon collapses when history exists');
 
   // F1: Filter-only browse via Date + Folder + Sort selects sends modified_after, folder, sort
   const $filterDate = dom.byId.get('filter-date');
@@ -1342,9 +1351,10 @@ test('window F1/F2/F3/F4/F7: filter bar, autocomplete, Find Similar, resizable s
   assert.ok(lastSearch.modified_after > 0);
   assert.equal(dom.byId.get('clear-filters').hidden, false);
 
-  // F1: Latency + Semantic pill in #count while #caveat renders separately!
+  // F1/R06/R13: Latency renders in #count with NO routine Semantic pill/dot, while #caveat exception renders separately!
   assert.match(dom.byId.get('count').textContent, /28 ms/);
-  assert.match(dom.byId.get('count').textContent, /Semantic/);
+  assert.doesNotMatch(dom.byId.get('count').textContent, /Semantic/);
+  assert.equal(dom.byId.get('count').querySelector('.badge-warn'), null);
   assert.equal(dom.byId.get('caveat').hidden, false);
   assert.match(dom.byId.get('caveat').textContent, /Indexing 12 left/);
 
@@ -1505,9 +1515,289 @@ test('QA regressions: panel warning banner mounts above #body, window applyPrevi
   });
   await settle();
   assert.equal(wCtx.$state.showsPreview, false, 'opening window < 760px must auto-collapse preview in start()');
-  assert.equal(wCtx.$state.previewWidth, 480);
-  assert.equal(wDom.doc.documentElement.style['--side-width'], '480px');
+  // Bug #11: dynamic MAX_PREVIEW_WIDTH clamps 480 -> 340 at 700px viewport (700 - 360 = 340)
+  assert.equal(wCtx.$state.previewWidth, 340);
+  assert.equal(wDom.doc.documentElement.style['--side-width'], '340px');
   assert.equal(wDom.byId.get('side').style.width, undefined, 'applyPreviewWidth must not set inline $side.style.width');
+});
+
+// MARK: Wave 2 Unslop & Bug-Fix Tests
+
+test('results & shortcut helpers: MOD_SHIFT, ENTER_KEY, openLabelOf, Audio placeOf without ♪, uniform 1.75 stroke ICONS, and splitHotkey + edge cases', () => {
+  const dom = makeDOM([
+    ['panel', 'main'], ['query', 'input'], ['loading-bar', 'div'], ['body', 'section'], ['list', 'div'],
+    ['preview', 'div'], ['footer', 'footer'], ['summary', 'span'], ['keys', 'span'], ['activity', 'span'],
+  ], { platform: 'Win32' });
+  const ctx = dom.boot('panel', async (cmd) => (cmd === 'debug_query' ? null : {}));
+
+  const [mod, modShift, enterKey] = plain(vm.runInContext('[MOD, MOD_SHIFT, ENTER_KEY]', ctx));
+  assert.equal(mod, 'Ctrl+');
+  assert.equal(modShift, 'Ctrl+Shift+');
+  assert.equal(enterKey, 'Enter');
+
+  // Audio segment on video uses plain "Audio 0:25" (never U+266A ♪)
+  assert.equal(ctx.placeOf({ kind: 'video', segment: 'audio', loc: 25 }), 'Audio 0:25');
+  assert.equal(ctx.placeOf({ kind: 'code', segment: 'lines', loc: 12, loc_end: 40 }), 'L12-40');
+
+  // Action-naming Open labels
+  assert.equal(ctx.openLabelOf({ kind: 'doc' }), 'Open file');
+  assert.equal(ctx.openLabelOf({ kind: 'app' }), 'Open app');
+  assert.equal(ctx.openLabelOf({ kind: 'setting' }), 'Open setting');
+  assert.equal(ctx.openLabelOf({ kind: 'pdf' }, 1), 'Open file');
+  assert.equal(ctx.openLabelOf({ kind: 'pdf' }, 4), 'Open p. 4');
+
+  // Uniform 1.75 stroke SVGs exist for all required icon keys
+  for (const key of ['close', 'help', 'audio', 'chevronDown', 'chevronRight', 'minus', 'warning', 'search']) {
+    const svg = ctx.iconSvg(key);
+    assert.ok(svg.includes('viewBox="0 0 24 24"'), `${key} icon must use 24x24 viewBox`);
+    assert.ok(svg.includes('stroke-width="1.75"'), `${key} icon must use stroke-width="1.75"`);
+  }
+
+  // splitHotkey handles literal "+" key without dropping it (both results.js and shortcut.js)
+  const shortcutCtx = vm.createContext({
+    navigator: { platform: 'Win32' },
+    document: { addEventListener() {}, removeEventListener() {} },
+    window: { __TAURI__: { core: { invoke: async () => null } }, addEventListener() {}, removeEventListener() {} },
+  });
+  vm.runInContext(readFileSync(join(__dirname, '../ui/shortcut.js'), 'utf8'), shortcutCtx);
+  for (const fn of [ctx.splitHotkey, shortcutCtx.splitHotkey]) {
+    assert.deepEqual(plain(fn('Ctrl+Shift+Space')), ['Ctrl', 'Shift', 'Space']);
+    assert.deepEqual(plain(fn('Ctrl++')), ['Ctrl', '+']);
+    assert.deepEqual(plain(fn('Ctrl+Shift++')), ['Ctrl', 'Shift', '+']);
+    assert.deepEqual(plain(fn('+')), ['+']);
+    assert.deepEqual(plain(fn('⇧⌘Space')), ['⇧', '⌘', 'Space']);
+    assert.deepEqual(plain(fn('⇧⌘+')), ['⇧', '⌘', '+']);
+  }
+});
+
+test('panel Unslop & Bugs #2/#5/#6: list/preview skeletons, exception-only badges & live-dot, button .moment, toggleBig closes $suggest & preserves $big focus', async () => {
+  let resolveMeaning;
+  let searchMode = 'pending-meaning';
+  const dom = makeDOM([
+    ['panel', 'main'], ['query', 'input'], ['loading-bar', 'div'], ['body', 'section'], ['list', 'div'],
+    ['preview', 'div'], ['footer', 'footer'], ['summary', 'span'], ['keys', 'span'], ['activity', 'span'],
+  ], { platform: 'Linux x86_64' });
+  const ctx = dom.boot('panel', async (cmd, args) => {
+    if (cmd === 'debug_query') return null;
+    if (cmd === 'get_history') return { recent: [], pinned: [] };
+    if (cmd === 'ask' && args.request.op === 'search') {
+      if (!args.request.meaning) {
+        return { meaning: false, strong: 0, hits: [] };
+      }
+      if (searchMode === 'pending-meaning') {
+        return new Promise((r) => { resolveMeaning = r; });
+      }
+      if (searchMode === 'words-only') {
+        return {
+          meaning: false,
+          strong: 1,
+          hits: [{ path: '/home/user/clip.mp4', kind: 'video', segment: 'frame', loc: 4, info: { duration: 20 } }],
+        };
+      }
+      return {
+        meaning: true,
+        strong: 2,
+        ms: { embed: 8, search: 4 },
+        hits: [
+          { path: '/home/user/clip.mp4', kind: 'video', segment: 'frame', loc: 4, info: { duration: 20 } },
+          { path: '/home/user/app.desktop', kind: 'app', title: 'Editor' },
+        ],
+      };
+    }
+    if (cmd === 'ask' && args.request.op === 'render') return { image: '/tmp/frame.jpg' };
+    return {};
+  });
+
+  const $query = dom.byId.get('query');
+  const $list = dom.byId.get('list');
+  const $preview = dom.byId.get('preview');
+  const $summary = dom.byId.get('summary');
+  const $keys = dom.byId.get('keys');
+
+  // Phase === "words" with 0 keyword hits: renders geometry-matched list & preview skeletons + live-dot in warming badge!
+  $query.value = 'sunset';
+  $query.dispatch('input');
+  await settle();
+  assert.equal($list.hidden, false, 'list stays visible with skeletons while meaning search runs');
+  assert.equal($list.querySelectorAll('.skeleton-row').length, 5);
+  assert.ok($preview.querySelector('.skeleton-preview'), 'preview renders skeleton instead of Searching text');
+  assert.ok($summary.querySelector('.badge-warn.warming .live-dot'), 'warming state renders pulsing .live-dot');
+  assert.match($summary.textContent, /Keywords only/);
+
+  // Flush timer -> resolve with meaning: false (wordsOnly): static Keywords only badge with NO live-dot!
+  dom.flushTimers();
+  resolveMeaning({
+    meaning: false,
+    strong: 1,
+    hits: [{ path: '/home/user/clip.mp4', kind: 'video', segment: 'frame', loc: 4, info: { duration: 20 } }],
+  });
+  await settle();
+  assert.ok($summary.querySelector('.badge-warn'), 'wordsOnly renders exception badge');
+  assert.equal($summary.querySelector('.live-dot'), null, 'static wordsOnly badge must not render pulsing live-dot');
+
+  // Bug #5: Video .moment is a keyboard-accessible <button type="button">
+  const moment = $preview.querySelector('.moment');
+  assert.ok(moment);
+  assert.equal(moment.tagName, 'BUTTON');
+  assert.ok(moment.getAttribute('aria-label')?.includes('Play from'));
+
+  // Action-naming buttons & Win/Linux shortcut hygiene (no Ctrl+⇧, no ␣, no ↩)
+  const openBtn = $preview.querySelector('.buttons button.primary');
+  assert.equal(openBtn.textContent, 'Open file');
+  const copyPathBtn = $preview.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === 'Copy path');
+  assert.ok(copyPathBtn);
+  assert.equal(copyPathBtn.title, 'Copy path (Ctrl+Shift+C)');
+  assert.equal($keys.textContent.includes('␣'), false);
+  assert.equal($keys.textContent.includes('↩'), false);
+  assert.ok($keys.textContent.includes('Enter Open'));
+  assert.ok($keys.textContent.includes('Space Preview'));
+
+  // Meaning results: NO routine Semantic pill or live-dot!
+  searchMode = 'meaning';
+  $query.value = 'sunset ext:m';
+  $query.selectionStart = 12;
+  $query.dispatch('input');
+  dom.flushTimers();
+  await settle();
+  assert.equal($summary.querySelector('.badge-warn'), null);
+  assert.equal($summary.querySelector('.live-dot'), null);
+  assert.doesNotMatch($summary.textContent, /Semantic/);
+
+  // Bug #2: toggleBig() closes open $suggest popover!
+  const suggestEl = dom.byId.get('panel').querySelector('.suggest');
+  assert.equal(suggestEl.hidden, false, 'operator suggest should be open for ext:m');
+  ctx.$state.navigated = true;
+  ctx.toggleBig();
+  assert.equal(suggestEl.hidden, true, 'toggleBig must close $suggest popover');
+
+  // Bug #6: ArrowDown inside $big preserves focus inside $big (never drops to body)
+  const bigCloseBtn = ctx.$bigEl.querySelector('button.close');
+  assert.ok(bigCloseBtn.innerHTML.includes('<svg'), 'Big Preview close button uses SVG instead of raw ×');
+  bigCloseBtn.focus();
+  assert.equal(dom.doc.activeElement, bigCloseBtn);
+  dom.fireDocKey('ArrowDown', { target: bigCloseBtn });
+  assert.equal(dom.doc.activeElement, ctx.$bigEl, 'renderBig must preserve focus inside $big after ArrowDown');
+  assert.equal(ctx.$bigEl.querySelector('button.primary').textContent, 'Open app');
+});
+
+test('window Unslop & Bugs #2/#6/#8/#9/#11: awaits history before Home render, code skeleton, Keywords-only badge, #count diffing, $helpPopover focus, $big overlay & focus, dynamic resize clamp', async () => {
+  let resolveHistory;
+  let searchMode = 'pending';
+  let resolveSearch;
+  const dom = makeDOM(FULL_WINDOW_IDS, { innerWidth: 870, innerHeight: 720, platform: 'Linux x86_64' });
+  const ctx = dom.boot('window', async (cmd, args) => {
+    if (cmd === 'window_info') {
+      return {
+        folders: ['/home/user/Docs'],
+        hotkey: 'Ctrl++',
+        copilotKey: false,
+        hasCode: true,
+        showsPreview: true,
+        previewWidth: 520,
+        state: { line: '10 files indexed', activity: 'idle', files: 10, searchable: 10 },
+      };
+    }
+    if (cmd === 'get_history') {
+      return new Promise((r) => { resolveHistory = r; });
+    }
+    if (cmd === 'ask' && args.request.op === 'search') {
+      if (searchMode === 'pending') {
+        return new Promise((r) => { resolveSearch = r; });
+      }
+      return {
+        meaning: false,
+        strong: 2,
+        counts_by_kind: { doc: 2 },
+        ms: { embed: 0, search: 6 },
+        hits: [
+          { path: '/home/user/Docs/a.txt', kind: 'doc', segment: 'chunk', excerpt: 'first' },
+          { path: '/home/user/Docs/b.txt', kind: 'doc', segment: 'chunk', excerpt: 'second' },
+        ],
+      };
+    }
+    return {};
+  });
+
+  // R07: Home does not render until BOTH window_info AND get_history resolve (no layout shift flash)
+  await settle();
+  assert.equal(dom.byId.get('content').childElementCount, 0, 'Home must wait for get_history before initial render');
+  resolveHistory({
+    pinned: [{ path: '/home/user/Docs/a.txt', kind: 'doc', title: 'a.txt', exists: true }],
+    recent: [],
+  });
+  await settle();
+  assert.match(dom.byId.get('content').textContent, /Pinned files/);
+  assert.equal(dom.byId.get('content').querySelector('.mark'), null);
+  // Keycaps preserve literal "+" from "Ctrl++"
+  const keycaps = dom.byId.get('content').querySelectorAll('.keycap').map((el) => el.textContent);
+  assert.deepEqual(keycaps, ['Ctrl', '+']);
+
+  // Bug #11: At 870px viewport, previewWidth 520 clamps dynamically to 510 (870 - 360)
+  assert.equal(ctx.$state.previewWidth, 510);
+  assert.equal(dom.doc.documentElement.style['--side-width'], '510px');
+
+  // R10: Code search renders .skeleton-code-list while search is pending
+  ctx.setFilter('code');
+  const $query = dom.byId.get('query');
+  $query.value = 'retry';
+  $query.dispatch('input');
+  assert.ok(dom.byId.get('content').querySelector('.skeleton-code-list'), 'code mode must render code skeleton rows');
+  dom.flushTimers();
+  resolveSearch({ meaning: true, strong: 0, hits: [] });
+  await settle();
+
+  // R06/R13: meaning: false renders exception badge "Keywords only" with NO dot
+  searchMode = 'keywords-only';
+  ctx.setFilter(null);
+  $query.value = 'first';
+  $query.dispatch('input');
+  dom.flushTimers();
+  await settle();
+  const $count = dom.byId.get('count');
+  assert.ok($count.querySelector('.badge-warn'), 'meaning: false must show Keywords only exception badge');
+  assert.equal($count.querySelector('.badge-warn').textContent, 'Keywords only');
+  assert.equal($count.querySelector('.dot'), null);
+
+  // Bug #8: Unchanged #count is NOT mutated on subsequent indexing state ticks (no SR live-region spam)
+  let countReplaceCalls = 0;
+  const origReplace = $count.replaceChildren.bind($count);
+  $count.replaceChildren = (...nodes) => {
+    countReplaceCalls += 1;
+    return origReplace(...nodes);
+  };
+  dom.emitTauri('state', { line: 'Indexing 10%', activity: 'indexing', files: 10, searchable: 10, busy: true });
+  dom.emitTauri('state', { line: 'Indexing 20%', activity: 'indexing', files: 10, searchable: 10, busy: true });
+  assert.equal(countReplaceCalls, 0, 'unrelated state ticks must not mutate #count live region');
+
+  // Bug #9: $helpPopover moves focus into close button, uses Ctrl+Shift+ / Ctrl+Enter, and restores focus on Escape
+  const $syntaxHelp = dom.byId.get('syntax-help');
+  $syntaxHelp.focus();
+  $syntaxHelp.click();
+  const helpEl = dom.doc.body.querySelector('.help-popover');
+  assert.equal(helpEl.hidden, false);
+  const helpClose = helpEl.querySelector('.help-popover-close');
+  assert.ok(helpClose);
+  assert.equal(dom.doc.activeElement, helpClose, 'opening help popover must move focus to close button');
+  assert.ok(helpEl.textContent.includes('Ctrl+Shift+S'));
+  assert.ok(helpEl.textContent.includes('Ctrl+Enter'));
+  assert.equal(helpEl.textContent.includes('Ctrl+⇧'), false);
+  assert.equal(helpEl.textContent.includes('Ctrl+↩'), false);
+  dom.fireDocKey('Escape', { target: helpClose });
+  assert.equal(helpEl.hidden, true);
+  assert.equal(dom.doc.activeElement, $syntaxHelp, 'closing help popover via Escape must restore focus to trigger');
+
+  // Bug #2 & #6: toggleBig() closes $helpPopover/$menu/$suggest and ArrowRight preserves focus inside $big
+  $syntaxHelp.click();
+  assert.equal(helpEl.hidden, false);
+  ctx.$state.navigated = true;
+  ctx.toggleBig();
+  assert.equal(helpEl.hidden, true, 'toggleBig must close $helpPopover');
+  const bigClose = ctx.$bigEl.querySelector('button.close');
+  assert.ok(bigClose.innerHTML.includes('<svg'));
+  bigClose.focus();
+  dom.fireDocKey('ArrowRight', { target: bigClose });
+  assert.equal(dom.doc.activeElement, ctx.$bigEl, 'renderBig must preserve focus inside $big across ArrowRight');
+  ctx.closeBig();
 });
 
 

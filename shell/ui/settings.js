@@ -1,8 +1,8 @@
-// DigUp's Settings window: General (4 card groups: behavior, compute hardware, shortcut, updates),
+// DigUp's Settings window: General (behavior, compute hardware, shortcut, updates),
 // Folders (indexing status with timed pause presets, watched/skipped folders, exclude-extension tag editor,
-// scheduled hours), Code (code folders, timed pause, editor, turn off), Storage (model progress/NPU track,
-// index breakdown, privacy), and Diagnostics (health check & bundle export, KPIs, index breakdown, benchmarks,
-// live throughput & latency sparklines, failed/skipped inspector with 1-click retry, and live-tailing log viewer).
+// scheduled hours), Code (code folders, timed pause, editor, turn off), Storage (model progress/OpenVINO track,
+// index breakdown, privacy), and Diagnostics (health check & report export, hardware benchmark,
+// live throughput & latency sparklines, health & environment, failed/skipped inspector, and live-tailing log viewer).
 "use strict";
 
 const tauri = window.__TAURI__;
@@ -12,24 +12,73 @@ const isMac = /Mac/.test(navigator.platform);
 const isWindows = /Win/.test(navigator.platform);
 const $ = (id) => document.getElementById(id);
 
-const notes = {
-  gnome: "DigUp added it to GNOME's keyboard shortcuts. To change it: Settings → Keyboard → View and Customize " +
-    "Shortcuts → Custom Shortcuts.",
-  kde: "DigUp added it to KDE's shortcuts. To change it: System Settings → Shortcuts → DigUp.",
-  by_hand: "This desktop doesn't let apps set their own shortcuts. To open the panel with one, add a shortcut in its " +
-    "keyboard settings that runs:",
+// Local stroke SVG icon helper (16px/18px, viewBox="0 0 24 24", stroke-width="1.75", DOM-constructed).
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICON_PATHS = {
+  close: "M6 6l12 12M18 6L6 18",
+  minus: "M5 12h14",
+  chevronDown: "M6 9l6 6 6-6",
+  chevronRight: "M9 6l6 6-6 6",
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  bolt: "M13 2L4 14h7l-1 8 9-12h-7l1-8z",
 };
 
-const NPU_STAGES = {
-  downloading_uv: { step: 1, text: "Setting up Intel NPU · Step 1/4 (downloading installer)" },
-  installing_python: { step: 2, text: "Setting up Intel NPU · Step 2/4 (installing Python)" },
-  installing_packages: { step: 3, text: "Setting up Intel NPU · Step 3/4 (installing OpenVINO)" },
-  probing: { step: 4, text: "Setting up Intel NPU · Step 4/4 (checking hardware)" },
+function iconSvg(name, size = 16, className = "") {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  if (className) svg.setAttribute("class", className);
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.75");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", ICON_PATHS[name] || "");
+  svg.append(path);
+  return svg;
+}
+
+const notes = {
+  gnome: "Added to GNOME keyboard shortcuts. To change it: Settings > Keyboard > View and Customize " +
+    "Shortcuts > Custom Shortcuts.",
+  kde: "Added to KDE shortcuts. To change it: System Settings > Shortcuts > DigUp.",
+  by_hand: "This desktop does not allow apps to register global shortcuts. Add a keyboard shortcut that runs:",
 };
+
+function openVinoTargetLabel(model) {
+  if (model && typeof model.hardware === "string" && model.hardware.trim()) {
+    return model.hardware.trim();
+  }
+  const hasNpu = Boolean(info.hasIntelNpu || diagLive.hasIntelNpu);
+  const hasGpu = Boolean(info.hasIntelGpu || diagLive.hasIntelGpu);
+  if (hasNpu && hasGpu) return "Intel NPU and GPU";
+  if (hasGpu) return "Intel GPU";
+  if (hasNpu) return "Intel NPU";
+  return "OpenVINO";
+}
+
+function getOpenVinoStage(stageKey, hwLabel) {
+  const target = hwLabel || "OpenVINO";
+  const stages = {
+    downloading_uv: { step: 1, text: `Setting up ${target}: step 1 of 4 (downloading installer)` },
+    installing_python: { step: 2, text: `Setting up ${target}: step 2 of 4 (installing Python)` },
+    installing_packages: { step: 3, text: `Setting up ${target}: step 3 of 4 (installing OpenVINO)` },
+    probing: { step: 4, text: `Setting up ${target}: step 4 of 4 (checking hardware)` },
+  };
+  return stages[stageKey] || null;
+}
+
+function isOpenVinoSetupState(state) {
+  return state === "npu_setup" || state === "openvino_setup";
+}
 
 const LOG_LABELS = {
   "index.log": "index.log (indexer)",
-  "worker.log": "worker.log (NPU / embedder)",
+  "worker.log": "worker.log (OpenVINO / embedder)",
   "search.log": "search.log (search service)",
   "worker-query.log": "worker-query.log (search encoder)",
   "speed.log": "speed.log (benchmark)",
@@ -52,22 +101,31 @@ const KIND_META = {
 };
 
 let initialized = false;
+let bufferedStateEvent = null; // Bug #13b: buffer early "state" events arriving before initialized
+let refreshSeq = 0;            // Bug #13a: monotonic sequence guard for refresh()
+let summariesSeq = 0;          // Bug #13d: monotonic sequence guard for loadSummaries()
+let codeSummariesSeq = 0;      // Bug #13d: monotonic sequence guard for loadCodeSummaries()
+
 let activeTab = "general";
 let info = {};
-let summaries = null;         // what's indexed under each folder (search-service's summaries)
-let removing = null;          // the folder whose removal is being confirmed
+let summaries = null;          // what's indexed under each folder (search-service's summaries)
+let removing = null;           // the folder whose removal is being confirmed
 let removingInFlight = false;
-let codeSummaries = null;     // what's indexed under each code folder
-let removingCode = null;      // the code folder whose removal is being confirmed
+let codeSummaries = null;      // what's indexed under each code folder
+let removingCode = null;       // the code folder whose removal is being confirmed
 let turningOffCode = false;
-const expandedWhy = new Set();// pathKey(folder) of folders whose "why" reasons list is expanded
-let lastEditorsKey = "";      // avoids rebuilding #code-editor options when unchanged
+const expandedWhy = new Set(); // pathKey(folder) of folders whose reasons drawer is expanded
+let lastEditorsKey = "";       // avoids rebuilding #code-editor options when unchanged
+let lastDevicesKey = "";       // avoids rebuilding #device-select options when unchanged
 
 // Updates / device / pause in-flight guards
 let checkingUpdates = false;
 let deviceSwitching = false;
+let deviceSwitchSawBusy = false; // Bug #13c: prevents premature deviceSwitching clear on unrelated state ticks
+let deviceSwitchTarget = null;
 let pauseInFlight = false;
 let indexNowInFlight = false;
+let trayClickInFlight = false;
 let pauseCountdownTimer = null;
 let copyCmdTimer = null;
 
@@ -86,23 +144,27 @@ let hoursReqSeq = 0;
 let recording = false;
 let cancelShortcut = null;
 
-// Index breakdown state (shared across Storage & Diagnostics)
+// Index breakdown state (Storage tab)
 let breakdownData = null;
 let breakdownMetric = "files"; // "files" | "vectors" | "source_bytes"
 let loadingBreakdown = false;
 let lastStorageBreakdownSig = "";
-let lastDiagBreakdownSig = "";
 
 // Diagnostics state (split between sub-ms live metrics_snapshot and cached/on-demand diagnostics_info)
-let diagDoctor = null;        // latest `doctor` section from diagnostics_info
-let diagChecks = null;        // latest structured health checks array
+let diagDoctor = null;         // latest `doctor` section from diagnostics_info
+let diagChecks = null;         // latest structured health checks array
 let diagDoctorLoaded = false;
 let diagLive = {
   metrics: null,
   status: null,
   activeDevice: null,
+  activeBackend: null,
   devicePreference: "auto",
   hasIntelNpu: false,
+  hasIntelGpu: false,
+  hasVulkanGpu: false,
+  usesOpenVino: false,
+  availableDevices: null,
   speedChecking: false,
   helpers: null,
   logs: null,
@@ -119,14 +181,13 @@ let lastUpdatedAt = null;
 let feedbackTimer = null;
 
 // Diagnostics anti-wipe render signatures
-let lastKpiSig = "";
 let lastLiveSig = "";
 let lastSearchSig = "";
 let lastErrorsSig = "";
 
-// Diagnostics Failed & Skipped Files Inspector state (F5)
-let issuesTab = "failed";     // "failed" | "skipped"
-let issuesRoot = null;        // optional folder path filter (e.g. from Settings -> Folders drill-down)
+// Diagnostics Failed & Skipped Files Inspector state
+let issuesTab = "failed";      // "failed" | "skipped"
+let issuesRoot = null;         // optional folder path filter (from Folders tab drill-down)
 let issuesQuery = "";
 let issuesReasonFilter = null;
 let issuesData = {
@@ -139,7 +200,7 @@ let retryingAllFailed = false;
 const retryingFilePaths = new Set();
 
 // Log Viewer state
-let logLevelFilter = "all";   // "all" | "warn" | "error"
+let logLevelFilter = "all";    // "all" | "warn" | "error"
 let logSearchQuery = "";
 let lastLogKey = "";
 let lastLogRenderSig = "";
@@ -149,6 +210,49 @@ let logPollSeq = 0;
 
 // Folder summary timer
 let summariesTimer = null;
+
+// MARK: Shared Badges, Live Indicators, and Skeletons
+
+// Rule 06: Badges are ONLY for genuine exceptions (warn / error); zero OK/muted pills, zero static dots.
+function makeBadge(text, level = "warn") {
+  const cls = level === "error" ? "badge-error" : "badge-warn";
+  return element("span", cls, text);
+}
+
+// Rule 13: Live dot ONLY when actively running right now.
+function makeLiveIndicator(text) {
+  const wrap = element("span", "live-status");
+  const dot = element("span", "live-dot");
+  dot.setAttribute("aria-hidden", "true");
+  wrap.append(dot, document.createTextNode(text));
+  return wrap;
+}
+
+function makeSkeletonRows(count = 3, withSide = true) {
+  const wrap = element("div", "skel-stack");
+  const nameWidths = ["w-40", "w-30", "w-45"];
+  const subWidths = ["w-75", "w-60", "w-85"];
+  for (let i = 0; i < count; i += 1) {
+    const row = element("div", "skeleton-row");
+    const col = element("div", "skel-col");
+    col.append(
+      element("span", `skeleton skel-line ${nameWidths[i % nameWidths.length]}`),
+      element("span", `skeleton skel-line ${subWidths[i % subWidths.length]}`),
+    );
+    row.append(col);
+    if (withSide) row.append(element("span", "skeleton skel-side"));
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function makeLogSkeleton() {
+  const wrap = element("div", "skel-log");
+  for (const w of ["w-75", "w-60", "w-85", "w-45"]) {
+    wrap.append(element("span", `skeleton skel-line ${w}`));
+  }
+  return wrap;
+}
 
 // MARK: Errors & Clipboard
 
@@ -197,6 +301,11 @@ function redactPathsLocal(text) {
   return out;
 }
 
+function hasTextSelection() {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed);
+}
+
 // MARK: Tabs (full ARIA tablist + Left/Right/Home/End keyboard navigation)
 
 const tabButtons = [...document.querySelectorAll('#tabs button[role="tab"]')];
@@ -215,17 +324,9 @@ function clearFeedbackTimer() {
   }
 }
 
-function showTab(name, focusTab = false) {
+function applyVisibleTab(name, focusTab = false) {
   const valid = tabButtons.some((btn) => btn.dataset.tab === name) ? name : "general";
-  if (valid !== "general") stopShortcutRecording(false);
-  if (valid !== activeTab) {
-    clearSummariesTimer();
-    clearFeedbackTimer();
-    closePauseMenus();
-  }
-  clearProblem();
   activeTab = valid;
-
   for (const button of tabButtons) {
     const selected = button.dataset.tab === valid;
     button.setAttribute("aria-selected", String(selected));
@@ -233,6 +334,20 @@ function showTab(name, focusTab = false) {
     if (selected && focusTab) button.focus();
   }
   for (const tab of document.querySelectorAll(".tab")) tab.hidden = tab.id !== valid;
+  return valid;
+}
+
+function showTab(name, focusTab = false) {
+  const prevTab = activeTab;
+  const valid = tabButtons.some((btn) => btn.dataset.tab === name) ? name : "general";
+  if (valid !== "general") stopShortcutRecording(false);
+  if (valid !== prevTab) {
+    clearSummariesTimer();
+    clearFeedbackTimer();
+    closePauseMenus();
+  }
+  clearProblem();
+  applyVisibleTab(valid, focusTab);
 
   if (valid === "folders") loadSummaries();
   if (valid === "code") loadCodeSummaries();
@@ -244,7 +359,6 @@ function showTab(name, focusTab = false) {
     } else {
       renderDiagnosticsFull(true);
     }
-    loadBreakdown();
     loadIssues();
     startMetricsPolling(true);
   } else {
@@ -270,36 +384,133 @@ $("tabs").addEventListener("keydown", (event) => {
   }
 });
 
-// MARK: General
+// MARK: General & Unified Compute Device Selector
 
-function renderDeviceInfo(switching = false) {
-  const labels = { npu: "Intel NPU (OpenVINO)", gpu: "graphics card", cpu: "processor" };
-  const shortLabels = { npu: "Intel NPU", gpu: "GPU", cpu: "CPU" };
-  const base = "DigUp times the Intel NPU, graphics card and processor and uses whichever is "
-    + "fastest. Switching between the Intel NPU and GPU/CPU reindexes once.";
-  const isBusy = switching || deviceSwitching || Boolean(info.speed_checking || info.state?.measuring);
-  const pillSlot = $("general-device-pill");
-  if (pillSlot) {
-    if (isBusy) {
-      pillSlot.replaceChildren(makePill("Switching…", "warn", true));
-    } else {
-      const dev = info.activeDevice || (info.processorOnly ? "cpu" : null);
-      const label = dev ? (shortLabels[dev] || dev) : "Automatic";
-      pillSlot.replaceChildren(makePill(label, dev ? "ok" : "muted", true));
-    }
-  }
-  if (isBusy) {
-    $("device-info").textContent = `${base} Switching compute device…`;
-    return;
-  }
-  const current = info.activeDevice ? ` Currently using: ${labels[info.activeDevice] || info.activeDevice}.` : "";
-  $("device-info").textContent = base + current;
+function deviceDisplayLabel(deviceId) {
+  const list = info.availableDevices || diagLive.availableDevices || [];
+  const match = list.find((item) => item && item.id === deviceId);
+  if (match && match.label) return match.label;
+  const fallback = {
+    auto: "Auto",
+    npu: "Intel NPU (OpenVINO)",
+    "intel-gpu": "Intel GPU (OpenVINO)",
+    intel_gpu: "Intel GPU (OpenVINO)",
+    gpu: isMac ? "GPU (Metal)" : "GPU (Vulkan)",
+    cpu: "CPU",
+  };
+  return fallback[deviceId] || deviceId || "Auto";
 }
 
-function splitHotkey(hotkey) {
-  const raw = hotkey || "";
-  if (isMac) return [...raw.replace(/[^⌃⌥⇧⌘]/g, "")].concat(raw.replace(/[⌃⌥⇧⌘]/g, "")).filter(Boolean);
-  return raw.split("+").filter(Boolean);
+function resolvedAvailableDevices() {
+  const raw = info.availableDevices || diagLive.availableDevices;
+  if (Array.isArray(raw) && raw.length > 0) {
+    return raw.map((d) => ({
+      id: String(d.id || ""),
+      label: String(d.label || deviceDisplayLabel(d.id)),
+      backend: String(d.backend || ""),
+    })).filter((d) => d.id);
+  }
+  // Fallback synthesis if backend omits availableDevices
+  const devices = [];
+  const hasNpu = Boolean(info.hasIntelNpu);
+  const hasIntelGpu = Boolean(info.hasIntelGpu);
+  const hasVulkan = info.hasVulkanGpu !== undefined ? Boolean(info.hasVulkanGpu) : (!hasNpu && !hasIntelGpu);
+  if (hasNpu || hasIntelGpu || hasVulkan) {
+    devices.push({ id: "auto", label: "Auto (fastest measured)", backend: "auto" });
+  }
+  if (hasNpu) devices.push({ id: "npu", label: "Intel NPU (OpenVINO)", backend: "openvino" });
+  if (hasIntelGpu) devices.push({ id: "intel-gpu", label: "Intel GPU (OpenVINO)", backend: "openvino" });
+  if (hasVulkan) devices.push({ id: "gpu", label: isMac ? "GPU (Metal)" : "GPU (Vulkan)", backend: isMac ? "metal" : "vulkan" });
+  devices.push({ id: "cpu", label: "CPU", backend: "cpu" });
+  return devices;
+}
+
+function renderDeviceInfo(switching = false) {
+  const isBusy = switching || deviceSwitching || Boolean(info.speed_checking || info.state?.measuring);
+  const hasOv = Boolean(
+    info.usesOpenVino || info.hasIntelNpu || info.hasIntelGpu
+    || (info.availableDevices || []).some((d) => d.backend === "openvino")
+  );
+  const devices = resolvedAvailableDevices();
+  const hasAccelerators = devices.some((d) => d.id !== "cpu" && d.id !== "auto");
+
+  const selectEl = $("device-select");
+  if (selectEl) {
+    selectEl.hidden = !hasAccelerators;
+    if (hasAccelerators) {
+      const pref = info.devicePreference || (info.processorOnly ? "cpu" : "auto");
+      const opts = [...devices];
+      if (pref && !opts.some((d) => d.id === pref)) {
+        opts.push({ id: pref, label: deviceDisplayLabel(pref), backend: "" });
+      }
+      const sig = JSON.stringify(opts);
+      if (sig !== lastDevicesKey) {
+        lastDevicesKey = sig;
+        selectEl.replaceChildren(...opts.map((opt) => {
+          const el = element("option", "", opt.label);
+          el.value = opt.id;
+          return el;
+        }));
+      }
+      if (document.activeElement !== selectEl) {
+        selectEl.value = pref;
+      }
+    }
+  }
+
+  const liveSlot = $("general-device-status");
+  if (liveSlot) {
+    if (isBusy) {
+      liveSlot.replaceChildren(makeLiveIndicator(deviceSwitching ? "Switching device" : "Measuring speed"));
+    } else {
+      liveSlot.replaceChildren();
+    }
+  }
+
+  const infoEl = $("device-info");
+  if (!infoEl) return;
+  if (!hasAccelerators) {
+    infoEl.textContent = "Using CPU. No supported GPU or NPU accelerator was detected.";
+    return;
+  }
+  const base = hasOv
+    ? "Benchmarks available devices and picks the fastest. Switching between OpenVINO and Vulkan or CPU reindexes once."
+    : "Benchmarks available devices and picks the fastest.";
+  if (isBusy) {
+    infoEl.textContent = `${base} Updating compute device.`;
+    return;
+  }
+  const active = info.activeDevice || (info.processorOnly ? "cpu" : null);
+  infoEl.textContent = active ? `${base} Active: ${deviceDisplayLabel(active)}.` : base;
+}
+
+// Bug #15: delegate to shortcut.js splitHotkey() without shadowing it
+function hotkeyParts(hotkey) {
+  if (typeof splitHotkey === "function") return splitHotkey(hotkey);
+  const raw = String(hotkey || "").trim();
+  if (!raw) return [];
+  if (/^[⌃⌥⇧⌘]/.test(raw)) {
+    const signs = [...raw.replace(/[^⌃⌥⇧⌘]/g, "")];
+    const key = raw.replace(/[⌃⌥⇧⌘]/g, "");
+    return [...signs, ...(key ? [key] : [])];
+  }
+  if (!raw.includes("+")) return [raw];
+  if (raw === "+") return ["+"];
+  const trailingPlus = /\+\s*\+$/.test(raw);
+  const body = trailingPlus ? raw.replace(/\+\s*\+$/, "") : raw;
+  const parts = body.split("+").map((part) => part.trim()).filter(Boolean);
+  if (trailingPlus) parts.push("+");
+  return parts;
+}
+
+function syncTrayClickControl() {
+  const val = info.trayClick === "panel" ? "panel" : "window";
+  for (const btn of document.querySelectorAll("#tray-click-control button[data-tray-click]")) {
+    const active = btn.dataset.trayClick === val;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.disabled = trayClickInFlight;
+  }
 }
 
 function renderGeneral() {
@@ -309,29 +520,18 @@ function renderGeneral() {
   $("login-option").hidden = !showLogin;
   $("login").checked = Boolean(info.openAtLogin);
   $("tray-click-option").hidden = !showTray;
-  for (const choice of document.querySelectorAll('input[name="tray-click"]')) {
-    choice.checked = choice.value === info.trayClick;
-  }
+  syncTrayClickControl();
   $("center-option").hidden = !showCenter;
   $("center").checked = Boolean(info.centered);
   const behaviorSec = $("general-behavior-section");
   if (behaviorSec) behaviorSec.hidden = !(showLogin || showTray || showCenter);
 
-  const hasNpu = Boolean(info.hasIntelNpu);
-  $("device-option").hidden = !hasNpu;
-  $("processor-option").hidden = hasNpu;
-  $("processor").checked = Boolean(info.processorOnly);
-  if (hasNpu) {
-    if (document.activeElement !== $("device-select")) {
-      $("device-select").value = info.devicePreference || "auto";
-    }
-  }
   renderDeviceInfo(deviceSwitching);
 
   const shortcut = info.shortcut || {};
   const byHand = shortcut.method === "by_hand";
   $("keys").hidden = byHand;
-  $("keys").replaceChildren(...splitHotkey(info.hotkey).map((k) => element("span", "key", k)));
+  $("keys").replaceChildren(...hotkeyParts(info.hotkey).map((k) => element("span", "key", k)));
   const note = notes[shortcut.method];
   $("shortcut-note").hidden = !note;
   $("shortcut-note").textContent = note || "";
@@ -360,50 +560,59 @@ $("copy-shortcut-command")?.addEventListener("click", async () => {
   try {
     await copyTextNative(cmd);
     if (copyCmdTimer) clearTimeout(copyCmdTimer);
-    btn.textContent = "Copied!";
+    btn.textContent = "Copied";
     copyCmdTimer = setTimeout(() => {
       copyCmdTimer = null;
-      btn.textContent = "Copy Command";
+      btn.textContent = "Copy command";
     }, 1800);
   } catch (error) {
     fail(error);
   }
 });
 
-/// Updates: the daily check, and this version or the one waiting (updates.rs).
+/// Updates: daily check and version display (plain text when no update available; button only when actionable).
 function renderUpdates() {
   if (!initialized) return;
   $("update-checks").checked = Boolean(info.updateChecks);
-  $("update-info").textContent = "Once a day DigUp asks GitHub for its newest version; nothing about your files is sent. "
-    + (info.installsUpdates ? "Updates install with one click."
-      : "A new version is downloaded from its release page and installed as this one was.");
+  $("update-info").textContent = "Checks GitHub daily for new releases. Nothing about your files is sent."
+    + (info.installsUpdates ? " Updates install automatically." : " Downloads from the release page.");
   const update = info.state && info.state.update;
-  const version = $("update-version");
+  const textEl = $("update-version-text");
+  const actionBtn = $("update-version-action");
   const isAvailable = Boolean(update && (!update.state || update.state === "available"));
   const isBusyUpdate = Boolean(update && (update.state === "downloading" || update.state === "installing"));
-  version.classList.toggle("available", isAvailable);
-  version.disabled = !isAvailable;
-  version.textContent = !update ? `DigUp ${info.version || ""}`
-    : update.state === "downloading" ? `Downloading DigUp ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
-    : update.state === "installing" ? `Installing DigUp ${update.version}…` : `DigUp ${update.version} is available`;
+
+  if (isAvailable) {
+    textEl.hidden = true;
+    actionBtn.hidden = false;
+    actionBtn.textContent = `Install DigUp ${update.version}`;
+  } else {
+    actionBtn.hidden = true;
+    textEl.hidden = false;
+    textEl.textContent = !update ? `DigUp ${info.version || ""}`
+      : update.state === "downloading"
+        ? `Downloading DigUp ${update.version}` + (update.percent != null ? ` (${update.percent}%)` : "")
+        : `Installing DigUp ${update.version}`;
+  }
 
   const checkBtn = $("check-now");
   checkBtn.disabled = checkingUpdates || isBusyUpdate;
-  checkBtn.textContent = checkingUpdates ? "Checking…"
-    : update?.state === "downloading" ? "Downloading…"
-    : update?.state === "installing" ? "Installing…"
-    : "Check Now";
+  checkBtn.textContent = checkingUpdates ? "Checking"
+    : update?.state === "downloading" ? "Downloading"
+    : update?.state === "installing" ? "Installing"
+    : "Check for updates";
 }
 
 $("licenses").onclick = () => { clearProblem(); invoke("open_licenses").catch(fail); };
 
-$("update-version").onclick = () => {
+$("update-version-action").onclick = () => {
   const update = info.state && info.state.update;
   if (update && (!update.state || update.state === "available")) {
     clearProblem();
     invoke("offer_update").catch(fail);
   }
 };
+
 $("check-now").onclick = async () => {
   if (checkingUpdates) return;
   clearProblem();
@@ -421,6 +630,7 @@ $("check-now").onclick = async () => {
 
 /// A switch: syncs `info[infoKey]`, disables while in flight, or reverts and explains why.
 function wire(box, command, infoKey, onDone) {
+  if (!box) return;
   box.addEventListener("change", async () => {
     clearProblem();
     const next = box.checked;
@@ -440,19 +650,6 @@ function wire(box, command, infoKey, onDone) {
 
 wire($("login"), "set_open_at_login", "openAtLogin");
 wire($("center"), "set_center_panel", "centered");
-wire($("processor"), "set_processor_only", "processorOnly", (on) => {
-  const pref = on ? "cpu" : "auto";
-  info.devicePreference = pref;
-  diagLive.devicePreference = pref;
-  deviceSwitching = true;
-  diagLive.speedChecking = true;
-  info.speed_checking = true;
-  if (info.state) info.state.measuring = true;
-  syncBenchmarkButton();
-  renderDeviceInfo(true);
-  renderStorage();
-  refresh().catch(() => {});
-});
 wire($("copilot-key"), "set_copilot_key", "copilotKey");
 wire($("update-checks"), "set_update_checks", "updateChecks");
 
@@ -462,15 +659,16 @@ $("device-select").addEventListener("change", async () => {
   const chosen = $("device-select").value;
   $("device-select").disabled = true;
   deviceSwitching = true;
+  deviceSwitchSawBusy = false;
+  deviceSwitchTarget = chosen;
   renderDeviceInfo(true);
   try {
     await invoke("set_device_preference", { device: chosen });
     info.devicePreference = chosen;
     info.processorOnly = chosen === "cpu";
     diagLive.devicePreference = chosen;
-    // Do NOT optimistically claim activeDevice or race `digup doctor` against `speed`/`download-model`;
-    // wait for "speed" / "state" events to settle and reload diagnostics.
-    const needsDownload = chosen === "npu" || info.state?.model?.state !== "ready";
+    // OpenVINO model + runtime download can trigger for BOTH "npu" and "intel-gpu".
+    const needsDownload = chosen === "npu" || chosen === "intel-gpu" || info.state?.model?.state !== "ready";
     if (!needsDownload) {
       diagLive.speedChecking = true;
       info.speed_checking = true;
@@ -482,6 +680,8 @@ $("device-select").addEventListener("change", async () => {
     refresh().catch(() => {});
   } catch (error) {
     deviceSwitching = false;
+    deviceSwitchSawBusy = false;
+    deviceSwitchTarget = null;
     info.devicePreference = previousPref;
     $("device-select").value = previousPref;
     renderDeviceInfo(false);
@@ -491,24 +691,26 @@ $("device-select").addEventListener("change", async () => {
   }
 });
 
-for (const choice of document.querySelectorAll('input[name="tray-click"]')) {
-  choice.addEventListener("change", async () => {
-    clearProblem();
-    const previous = info.trayClick || "window";
-    const next = choice.value;
-    const radios = [...document.querySelectorAll('input[name="tray-click"]')];
-    for (const r of radios) r.disabled = true;
-    try {
-      await invoke("set_tray_click", { click: next });
-      info.trayClick = next;
-    } catch (error) {
-      for (const radio of radios) radio.checked = radio.value === previous;
-      fail(error);
-    } finally {
-      for (const r of radios) r.disabled = false;
-    }
-  });
-}
+$("tray-click-control")?.addEventListener("click", async (event) => {
+  const btn = event.target.closest("button[data-tray-click]");
+  if (!btn || trayClickInFlight) return;
+  const next = btn.dataset.trayClick;
+  const previous = info.trayClick || "window";
+  if (next === previous) return;
+  clearProblem();
+  trayClickInFlight = true;
+  info.trayClick = next;
+  syncTrayClickControl();
+  try {
+    await invoke("set_tray_click", { click: next });
+  } catch (error) {
+    info.trayClick = previous;
+    fail(error);
+  } finally {
+    trayClickInFlight = false;
+    syncTrayClickControl();
+  }
+});
 
 // MARK: The shortcut (where DigUp grabs it itself: Windows, X11; shortcut.js)
 
@@ -569,10 +771,10 @@ function formatPausedUntil(epochSec) {
   const targetMs = Number(epochSec) * 1000;
   if (!Number.isFinite(targetMs) || targetMs <= 0) return "";
   const diffMin = Math.ceil((targetMs - Date.now()) / 60000);
-  if (diffMin <= 0) return "Resumes soon";
-  if (diffMin < 60) return `Resumes in ${diffMin}m`;
+  if (diffMin <= 0) return "resumes soon";
+  if (diffMin < 60) return `resumes in ${diffMin}m`;
   const d = new Date(targetMs);
-  return `Resumes at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+  return `resumes at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
 }
 
 function syncPauseCountdownTimer() {
@@ -610,6 +812,20 @@ function closePauseMenus(restoreFocus = false) {
 
 function anyPauseMenuOpen() {
   return (!$("pause-menu")?.hidden) || (!$("code-pause-menu")?.hidden);
+}
+
+function setPauseButtonContent(btn, paused, busy) {
+  if (!btn) return;
+  if (paused) {
+    btn.replaceChildren(document.createTextNode(busy ? "Resuming" : "Resume indexing"));
+    btn.removeAttribute("aria-haspopup");
+  } else if (busy) {
+    btn.replaceChildren(document.createTextNode("Pausing"));
+    btn.setAttribute("aria-haspopup", "menu");
+  } else {
+    btn.replaceChildren(document.createTextNode("Pause indexing"), iconSvg("chevronDown", 14));
+    btn.setAttribute("aria-haspopup", "menu");
+  }
 }
 
 async function setPaused(paused, minutes = null) {
@@ -720,17 +936,16 @@ $("index-now")?.addEventListener("click", async () => {
   }
 });
 
+// Rule 06 & 13: Only badge when indexing is actually held outside scheduled hours (no routine "All day" / "Active window" pills).
 function renderScheduleStatusPill() {
   const slot = $("hours-status-pills");
   if (!slot) return;
   const hours = info.indexHours || { on: false, start: 60, end: 420 };
   const state = info.state || {};
-  if (!hours.on) {
-    slot.replaceChildren(makePill("All day", "muted"));
-  } else if (state.heldUntil) {
-    slot.replaceChildren(makePill(`Held until ${state.heldUntil}`, "warn", true));
+  if (hours.on && state.heldUntil) {
+    slot.replaceChildren(makeBadge(`Held until ${state.heldUntil}`, "warn"));
   } else {
-    slot.replaceChildren(makePill("Active window", "ok", true));
+    slot.replaceChildren();
   }
 }
 
@@ -738,10 +953,10 @@ function renderHoursHint(startMin, endMin) {
   const hint = $("hours-hint");
   if (!hint) return;
   if (startMin === endMin) {
-    hint.textContent = "Same start and end time — indexes all day.";
+    hint.textContent = "Same start and end time; indexes all day.";
     hint.classList.add("warn");
   } else if (endMin < startMin) {
-    hint.textContent = `Overnight window: ${clock(startMin)} → ${clock(endMin)} next day (crosses midnight).`;
+    hint.textContent = `Overnight window: ${clock(startMin)} to ${clock(endMin)} next day (crosses midnight).`;
     hint.classList.remove("warn");
   } else {
     hint.textContent = `Indexes daily from ${clock(startMin)} to ${clock(endMin)}.`;
@@ -749,7 +964,7 @@ function renderHoursHint(startMin, endMin) {
   }
 }
 
-/// How indexing goes: status line, status pill, progress bar with ARIA, counts, Index Now, and Timed Pause/Resume.
+/// How indexing goes: status line, exception badge or live indicator, progress bar with ARIA, counts, Index now, and Pause/Resume.
 function renderStatus() {
   const state = info.state || {};
   const model = state.model || {};
@@ -759,19 +974,23 @@ function renderStatus() {
 
   $("status-line").textContent = state.line || (hasAnyFolders ? "" : "No folders chosen yet");
 
-  // Status pill
+  // Exception badges or real live indicator only (no "Synced" pill, no static dots)
   const pillSlot = $("status-pill-slot");
   if (pillSlot) {
-    const pills = [];
-    if (state.activity === "failed") pills.push(makePill("Error", "err", true));
-    else if (state.paused) {
+    const nodes = [];
+    if (state.activity === "failed") {
+      nodes.push(makeBadge("Error", "error"));
+    } else if (state.paused) {
       const countdown = state.pausedUntil ? formatPausedUntil(state.pausedUntil) : "";
-      pills.push(makePill(countdown ? `Paused · ${countdown}` : "Paused", "warn", true));
-    } else if (state.heldUntil) pills.push(makePill(`Held until ${state.heldUntil}`, "warn", true));
-    else if (model.state === "downloading" || model.state === "npu_setup") pills.push(makePill("Setting up", "warn", true));
-    else if (state.activity === "indexing" || state.activity === "finishing") pills.push(makePill("Indexing", "ok", true));
-    else if (hasMainFolders && (state.pending || 0) === 0 && state.activity === "idle") pills.push(makePill("Synced", "ok", true));
-    pillSlot.replaceChildren(...pills);
+      nodes.push(makeBadge(countdown ? `Paused (${countdown})` : "Paused", "warn"));
+    } else if (state.heldUntil) {
+      nodes.push(makeBadge(`Held until ${state.heldUntil}`, "warn"));
+    } else if (model.state === "downloading" || isOpenVinoSetupState(model.state)) {
+      nodes.push(makeLiveIndicator("Setting up"));
+    } else if (state.activity === "indexing" || state.activity === "finishing") {
+      nodes.push(makeLiveIndicator("Indexing"));
+    }
+    pillSlot.replaceChildren(...nodes);
   }
 
   // Progress bar with ARIA semantics
@@ -787,7 +1006,7 @@ function renderStatus() {
     bar.removeAttribute("aria-valuenow");
   }
 
-  // Detail line — suppress misleading "0 of 0 files searchable" when no folders or while model is downloading
+  // Detail line
   const modelReady = !model.state || model.state === "ready";
   const parts = [];
   if (hasMainFolders && (modelReady || (state.files || 0) > 0)) {
@@ -796,9 +1015,9 @@ function renderStatus() {
     parts.push("Code search active");
   }
   if (state.pending) parts.push(`${state.pending.toLocaleString()} waiting`);
-  if (state.unfinished) parts.push(`${state.unfinished.toLocaleString()} long ${state.unfinished === 1 ? "file" : "files"} to finish`);
+  if (state.unfinished) parts.push(`${state.unfinished.toLocaleString()} long ${state.unfinished === 1 ? "file" : "files"} finishing`);
   if (state.currentFile) parts.push(`Reading ${state.currentFile}`);
-  $("status-detail").textContent = parts.join(" · ");
+  $("status-detail").textContent = parts.join(", ");
 
   const errEl = $("status-error");
   if (state.lastError) {
@@ -808,13 +1027,13 @@ function renderStatus() {
     errEl.hidden = true;
   }
 
-  // Index Now button (when not busy and folders exist)
+  // Index now button (when not busy and folders exist)
   const indexNowBtn = $("index-now");
   if (indexNowBtn) {
     const canIndexNow = hasMainFolders && !state.busy && !state.paused && modelReady;
     indexNowBtn.hidden = !canIndexNow;
     indexNowBtn.disabled = indexNowInFlight;
-    indexNowBtn.textContent = indexNowInFlight ? "Starting…" : "Index Now";
+    indexNowBtn.textContent = indexNowInFlight ? "Starting" : "Index now";
   }
 
   // Pause control visible whenever main OR code folders exist
@@ -823,14 +1042,8 @@ function renderStatus() {
   if (pauseWrap) pauseWrap.hidden = !hasAnyFolders;
   if (pauseBtn) {
     pauseBtn.disabled = pauseInFlight;
-    if (state.paused) {
-      pauseBtn.textContent = pauseInFlight ? "Resuming…" : "Resume";
-      pauseBtn.removeAttribute("aria-haspopup");
-      $("pause-menu").hidden = true;
-    } else {
-      pauseBtn.textContent = pauseInFlight ? "Pausing…" : "Pause ▾";
-      pauseBtn.setAttribute("aria-haspopup", "menu");
-    }
+    if (state.paused) $("pause-menu").hidden = true;
+    setPauseButtonContent(pauseBtn, Boolean(state.paused), pauseInFlight);
   }
 
   renderScheduleStatusPill();
@@ -838,9 +1051,13 @@ function renderStatus() {
 }
 
 async function loadSummaries() {
+  const seq = ++summariesSeq;
   try {
-    summaries = (await ask({ op: "summaries" })).roots || [];
+    const res = await ask({ op: "summaries" });
+    if (seq !== summariesSeq) return;
+    summaries = res.roots || [];
   } catch {
+    if (seq !== summariesSeq) return;
     summaries = summaries || [];
   }
   renderFolders();
@@ -851,11 +1068,11 @@ function emptyListCard(message, buttonLabel, onClick) {
   const left = element("div", "empty-rich-text");
   const icon = element("span", "empty-icon");
   icon.setAttribute("aria-hidden", "true");
-  icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  icon.append(iconSvg("folder", 16));
   left.append(icon, element("span", "", message));
   wrap.append(left);
   if (buttonLabel && onClick) {
-    const btn = element("button", "primary btn-compact", buttonLabel);
+    const btn = element("button", "btn btn-primary btn-sm", buttonLabel);
     btn.type = "button";
     btn.onclick = onClick;
     wrap.append(btn);
@@ -870,7 +1087,7 @@ function renderFolders(focusTargetId = null) {
   const hasFolders = Boolean(info.folders?.length);
   $("add-folders").hidden = !hasFolders;
   if (!hasFolders) {
-    rows.append(emptyListCard("No folders yet. Add the ones DigUp should search.", "Add Folders…", () => {
+    rows.append(emptyListCard("No folders yet. Add the folders DigUp should search.", "Add folders", () => {
       clearProblem();
       invoke("choose_folders").catch(fail);
     }));
@@ -885,7 +1102,7 @@ function renderFolders(focusTargetId = null) {
   const savedSkipFocus = captureFocusId(skipped);
   skipped.replaceChildren();
   if (!info.skipped?.length) {
-    skipped.append(element("div", "empty", "None. Code projects, app bundles and caches are skipped anyway."));
+    skipped.append(element("div", "empty", "None. Code projects, app bundles, and caches are skipped automatically."));
   }
   for (const folder of info.skipped || []) {
     const row = element("div", "row");
@@ -923,7 +1140,7 @@ function renderFields() {
 /// One line per reason: what the crawl never queued from the folder, then what was skipped once read.
 function reasonLines(leftOut, skippedReasons) {
   const crawl = {
-    "other type": "of types DigUp doesn't read",
+    "other type": "of types DigUp does not read",
     "app or bundle": "inside apps or bundles",
     "Photos library": "in a Photos library",
     "link or special file": "links or special files",
@@ -935,7 +1152,7 @@ function reasonLines(leftOut, skippedReasons) {
   };
   const byCount = (a, b) => b[1] - a[1];
   const left = Object.entries(leftOut).sort(byCount).map(([reason, count]) =>
-    reason.startsWith("folders ") ? `${count.toLocaleString()} folders weren't opened (${reason.slice(8)})` : `${count.toLocaleString()} ${crawl[reason] || reason}`);
+    reason.startsWith("folders ") ? `${count.toLocaleString()} folders were not opened (${reason.slice(8)})` : `${count.toLocaleString()} ${crawl[reason] || reason}`);
   const skipped = Object.entries(skippedReasons).sort(byCount).map(([reason, count]) => `${count.toLocaleString()} skipped: ${reason}`);
   return left.concat(skipped);
 }
@@ -948,14 +1165,17 @@ function folderItem(folder, summary, code = false) {
   const row = element("div", "row");
   const text = element("div", "text");
   const name = element("div", "name", nameOf(folder));
-  if (summary?.missing || summary?.unreadable) name.append(element("span", "flag", summary.missing ? "Not connected" : "No access"));
+  if (summary?.missing || summary?.unreadable) {
+    name.append(makeBadge(summary.missing ? "Not connected" : "No access", "warn"));
+  }
   text.append(name, element("div", "path", shown(folder)));
   if (summary && Object.keys(summary.kinds || {}).length) text.append(element("div", "counts", countsText(summary.kinds)));
   const side = element("div", "side");
   let drawer = null;
+  let hasDisclosure = false;
 
   if (summary) {
-    side.append(element("div", "indexed", summary.missing || summary.unreadable ? "Kept for when it's back"
+    side.append(element("div", "indexed", summary.missing || summary.unreadable ? "Offline (index kept)"
       : `${summary.indexed.toLocaleString()} of ${summary.files.toLocaleString()} indexed`));
     // What the last sync never queued from this folder, by reason (the helper's left_out, through the status).
     const leftOutKey = Object.keys((info.state || {}).leftOut || {}).find((path) => samePath(path, folder));
@@ -964,18 +1184,21 @@ function folderItem(folder, summary, code = false) {
 
     const stateNodes = [];
     if (summary.pending) stateNodes.push(document.createTextNode(`${summary.pending.toLocaleString()} waiting`));
-    if (summary.unfinished) stateNodes.push(document.createTextNode(`${summary.unfinished.toLocaleString()} long ${summary.unfinished === 1 ? "file" : "files"} to finish`));
+    if (summary.unfinished) stateNodes.push(document.createTextNode(`${summary.unfinished.toLocaleString()} long ${summary.unfinished === 1 ? "file" : "files"} finishing`));
     if (summary.skipped) stateNodes.push(document.createTextNode(`${summary.skipped.toLocaleString()} skipped`));
     if (summary.failed) {
       if (!code) {
-        const failLink = element("button", "issue-link", `${summary.failed.toLocaleString()} couldn't be read`);
+        const failLink = element("button", "issue-link", `${summary.failed.toLocaleString()} failed to index`);
         failLink.type = "button";
         failLink.title = "Inspect failed files in Diagnostics";
         failLink.dataset.focusId = `failed-link:${fKey}`;
-        failLink.onclick = () => openFailedFilesForFolder(folder);
+        failLink.onclick = (event) => {
+          event.stopPropagation();
+          openFailedFilesForFolder(folder);
+        };
         stateNodes.push(failLink);
       } else {
-        stateNodes.push(document.createTextNode(`${summary.failed.toLocaleString()} couldn't be read`));
+        stateNodes.push(document.createTextNode(`${summary.failed.toLocaleString()} failed to index`));
       }
     }
     if (notRead) stateNodes.push(document.createTextNode(`${notRead.toLocaleString()} not read`));
@@ -983,40 +1206,56 @@ function folderItem(folder, summary, code = false) {
     if (stateNodes.length) {
       const line = element("div", "states");
       stateNodes.forEach((node, idx) => {
-        if (idx > 0) line.append(document.createTextNode(" · "));
+        if (idx > 0) line.append(document.createTextNode(", "));
         line.append(node);
       });
+      side.append(line);
+
+      // Rule 08: Full-row click/disclosure replaces the tiny 11px "why" button.
       const reasons = reasonLines(leftOut, summary.skipped_reasons || {});
       if (reasons.length) {
+        hasDisclosure = true;
         const whyKey = `${code ? "code" : "main"}:${fKey}`;
         const isOpen = expandedWhy.has(whyKey);
         const drawerId = `reasons-${++whyDrawerCounter}`;
-        const why = element("button", "why", "why");
-        why.type = "button";
-        why.title = "Why some files aren't searchable";
-        why.setAttribute("aria-expanded", String(isOpen));
-        why.setAttribute("aria-controls", drawerId);
-        why.dataset.focusId = `why:${whyKey}`;
 
-        // Placed in DOM AFTER `.row` so reading/tab order follows the button naturally (#23).
         drawer = element("div", "reasons-drawer");
         drawer.id = drawerId;
         drawer.hidden = !isOpen;
         for (const reason of reasons) drawer.append(element("div", null, reason));
 
-        why.onclick = () => {
+        const toggleDrawer = () => {
           const next = !expandedWhy.has(whyKey);
           if (next) expandedWhy.add(whyKey); else expandedWhy.delete(whyKey);
           drawer.hidden = !next;
-          why.setAttribute("aria-expanded", String(next));
+          row.setAttribute("aria-expanded", String(next));
         };
-        line.append(document.createTextNode(" "), why);
+
+        row.classList.add("row-item", "clickable");
+        row.tabIndex = 0;
+        row.setAttribute("role", "button");
+        row.setAttribute("aria-expanded", String(isOpen));
+        row.setAttribute("aria-controls", drawerId);
+        row.title = "Show why some files were not indexed";
+        row.dataset.focusId = `why:${whyKey}`;
+        row.onclick = (event) => {
+          if (event.target.closest("button") || hasTextSelection()) return;
+          toggleDrawer();
+        };
+        row.onkeydown = (event) => {
+          if (event.target !== row) return;
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggleDrawer();
+          }
+        };
       }
-      side.append(line);
     }
   }
+
   const rmFocusId = `${code ? "code" : "main"}-rm:${fKey}`;
-  row.append(text, side, removeButton(code ? "Stop searching the code in this folder" : "Stop searching this folder", () => {
+  const rmBtn = removeButton(code ? "Stop searching code in this folder" : "Stop searching this folder", (event) => {
+    event.stopPropagation();
     clearProblem();
     if (code) {
       removingCode = folder;
@@ -1025,7 +1264,13 @@ function folderItem(folder, summary, code = false) {
       removing = folder;
       renderFolders(`confirm-cancel:${fKey}`);
     }
-  }, rmFocusId));
+  }, rmFocusId);
+
+  if (hasDisclosure) {
+    row.append(text, side, iconSvg("chevronRight", 16, "folder-chevron"), rmBtn);
+  } else {
+    row.append(text, side, rmBtn);
+  }
   item.append(row);
   if (drawer) item.append(drawer);
   if (!code && removing && samePath(removing, folder)) item.append(confirmRemoval(folder, summary, false));
@@ -1033,17 +1278,17 @@ function folderItem(folder, summary, code = false) {
   return item;
 }
 
-/// "Stop searching “Pictures”?", in place, as the Mac app asks.
+/// "Stop searching "Pictures"?", in place.
 function confirmRemoval(folder, summary, code = false) {
   const fKey = pathKey(folder);
   const box = element("div", "confirm");
   const files = summary ? `Its ${summary.files.toLocaleString()} ${summary.files === 1 ? "file leaves" : "files leave"}` : "Its files leave";
   const last = code && (info.code?.folders || []).length === 1;
   box.append(element("p", "", code
-    ? `Stop searching the code in “${nameOf(folder)}”? ${files} the code index.${last ? " That turns code search off." : ""}`
-    : `Stop searching “${nameOf(folder)}”? ${files} the index. Adding it back later indexes them again.`));
+    ? `Stop searching code in "${nameOf(folder)}"? ${files} the code index.${last ? " This turns code search off." : ""}`
+    : `Stop searching "${nameOf(folder)}"? ${files} the index. Adding it back later indexes them again.`));
   const actions = element("div", "actions");
-  const cancel = element("button", "", "Cancel");
+  const cancel = element("button", "btn btn-sm", "Cancel");
   cancel.type = "button";
   cancel.disabled = removingInFlight;
   cancel.dataset.focusId = `confirm-cancel:${fKey}`;
@@ -1053,7 +1298,7 @@ function confirmRemoval(folder, summary, code = false) {
     if (code) renderCode(`code-rm:${fKey}`);
     else renderFolders(`main-rm:${fKey}`);
   };
-  const remove = element("button", "danger", removingInFlight ? "Removing…" : "Remove");
+  const remove = element("button", "btn btn-sm btn-danger", removingInFlight ? "Removing" : "Remove folder");
   remove.type = "button";
   remove.disabled = removingInFlight;
   remove.dataset.focusId = `confirm-rm:${fKey}`;
@@ -1063,7 +1308,7 @@ function confirmRemoval(folder, summary, code = false) {
     removingInFlight = true;
     cancel.disabled = true;
     remove.disabled = true;
-    remove.textContent = "Removing…";
+    remove.textContent = "Removing";
     try {
       await invoke(code ? "remove_code_folder" : "remove_folder", { folder });
       removing = removingCode = null;
@@ -1080,10 +1325,11 @@ function confirmRemoval(folder, summary, code = false) {
 }
 
 function removeButton(title, action, focusId) {
-  const button = element("button", "remove", "−");
+  const button = element("button", "remove");
   button.type = "button";
   button.title = title;
   button.setAttribute("aria-label", title);
+  button.append(iconSvg("minus", 14));
   if (focusId) button.dataset.focusId = focusId;
   button.onclick = action;
   return button;
@@ -1112,7 +1358,7 @@ $("skip-folder").onclick = async () => {
   }
 };
 
-// MARK: F7 Exclude-Extension Tag Editor (serialized saves, chips, quick-add suggestions)
+// MARK: Exclude-Extension Tag Editor (serialized saves, chips, quick-add suggestions)
 
 function normalizeExtensions(raw) {
   return String(raw || "")
@@ -1147,9 +1393,10 @@ function renderSkipTypesEditor() {
     const chip = element("span", "ext-chip");
     chip.dataset.ext = ext;
     chip.append(element("span", "", `.${ext}`));
-    const rm = element("button", "ext-chip-rm", "×");
+    const rm = element("button", "ext-chip-rm");
     rm.type = "button";
     rm.setAttribute("aria-label", `Stop skipping .${ext} files`);
+    rm.append(iconSvg("close", 12));
     rm.onclick = (event) => {
       event.stopPropagation();
       skipTypesList = skipTypesList.filter((item) => item !== ext);
@@ -1212,7 +1459,7 @@ function queueSaveSkipTypes() {
 async function flushSkipTypes() {
   if (typesSaving) return;
   typesSaving = true;
-  showTypesSaveStatus("Saving…", true);
+  showTypesSaveStatus("Saving", true);
   try {
     while (typesDirty) {
       typesDirty = false;
@@ -1349,12 +1596,16 @@ for (const btn of document.querySelectorAll("button[data-hours-preset]")) {
 // MARK: Code
 
 async function loadCodeSummaries() {
+  const seq = ++codeSummariesSeq;
   if (!(info.code?.folders || []).length) {
     codeSummaries = [];
   } else {
     try {
-      codeSummaries = (await ask({ op: "summaries", code: true })).roots || [];
+      const res = await ask({ op: "summaries", code: true });
+      if (seq !== codeSummariesSeq) return;
+      codeSummaries = res.roots || [];
     } catch {
+      if (seq !== codeSummariesSeq) return;
       codeSummaries = codeSummaries || [];
     }
   }
@@ -1365,29 +1616,37 @@ function renderCode(focusTargetId = null) {
   const code = info.code || { folders: [], editors: [], editor: "default" };
   const state = info.state || {};
   const on = code.folders.length > 0;
-  // How far the code index is, over all code folders.
-  const total = { files: 0, indexed: 0, pending: 0 };
-  for (const summary of codeSummaries || []) {
-    for (const name of Object.keys(total)) total[name] += summary[name] || 0;
-  }
-  $("code-status").hidden = !on || codeSummaries == null;
-  $("code-status-line").textContent = total.pending
-    ? `Reading code: ${total.indexed.toLocaleString()} of ${total.files.toLocaleString()} files`
-    : `${total.indexed.toLocaleString()} ${total.indexed === 1 ? "file" : "files"} of code searchable`;
-  const size = info.storage?.codeBytes;
-  $("code-status-detail").textContent = size ? `The code index takes ${bytes(size)}` : "";
+  const waitingForSummaries = on && codeSummaries == null;
 
-  const codePillSlot = $("code-status-pill-slot");
-  if (codePillSlot) {
-    if (state.paused) {
-      const cd = state.pausedUntil ? formatPausedUntil(state.pausedUntil) : "";
-      codePillSlot.replaceChildren(makePill(cd ? `Paused · ${cd}` : "Paused", "warn", true));
-    } else if (total.pending > 0) {
-      codePillSlot.replaceChildren(makePill("Indexing", "ok", true));
-    } else if (on) {
-      codePillSlot.replaceChildren(makePill("Synced", "ok", true));
-    } else {
-      codePillSlot.replaceChildren();
+  // Rule 07 & 10: Keep #code-status visible with skeleton when folders exist and summaries haven't loaded yet.
+  $("code-status").hidden = !on;
+  const contentEl = $("code-status-content");
+  const skelEl = $("code-status-skeleton");
+  if (contentEl) contentEl.hidden = waitingForSummaries;
+  if (skelEl) skelEl.hidden = !waitingForSummaries;
+
+  if (!waitingForSummaries) {
+    const total = { files: 0, indexed: 0, pending: 0 };
+    for (const summary of codeSummaries || []) {
+      for (const name of Object.keys(total)) total[name] += summary[name] || 0;
+    }
+    $("code-status-line").textContent = total.pending
+      ? `Reading code: ${total.indexed.toLocaleString()} of ${total.files.toLocaleString()} files`
+      : `${total.indexed.toLocaleString()} ${total.indexed === 1 ? "code file" : "code files"} searchable`;
+    const size = info.storage?.codeBytes;
+    $("code-status-detail").textContent = size ? `Code index size: ${bytes(size)}` : "";
+
+    // Rule 06 & 13: No routine "Synced" pill; badge only when paused, live dot only while indexing.
+    const codePillSlot = $("code-status-pill-slot");
+    if (codePillSlot) {
+      if (state.paused) {
+        const cd = state.pausedUntil ? formatPausedUntil(state.pausedUntil) : "";
+        codePillSlot.replaceChildren(makeBadge(cd ? `Paused (${cd})` : "Paused", "warn"));
+      } else if (total.pending > 0) {
+        codePillSlot.replaceChildren(makeLiveIndicator("Indexing"));
+      } else {
+        codePillSlot.replaceChildren();
+      }
     }
   }
 
@@ -1396,14 +1655,8 @@ function renderCode(focusTargetId = null) {
   if (codePauseWrap) codePauseWrap.hidden = !on;
   if (codePauseBtn) {
     codePauseBtn.disabled = pauseInFlight;
-    if (state.paused) {
-      codePauseBtn.textContent = pauseInFlight ? "Resuming…" : "Resume";
-      codePauseBtn.removeAttribute("aria-haspopup");
-      $("code-pause-menu").hidden = true;
-    } else {
-      codePauseBtn.textContent = pauseInFlight ? "Pausing…" : "Pause ▾";
-      codePauseBtn.setAttribute("aria-haspopup", "menu");
-    }
+    if (state.paused) $("code-pause-menu").hidden = true;
+    setPauseButtonContent(codePauseBtn, Boolean(state.paused), pauseInFlight);
   }
 
   const rows = $("code-rows");
@@ -1412,8 +1665,8 @@ function renderCode(focusTargetId = null) {
   $("add-code").hidden = !on;
   if (!on) {
     rows.append(emptyListCard(
-      "Code search is off. Choose the folders that hold your code to turn it on.",
-      "Choose Code Folders…",
+      "Code search is off. Choose the folders that hold your repositories to turn it on.",
+      "Choose code folders",
       () => { clearProblem(); invoke("choose_code_folders").catch(fail); },
     ));
   }
@@ -1422,10 +1675,10 @@ function renderCode(focusTargetId = null) {
     rows.append(folderItem(folder, summary, true));
   }
   if (savedFocus) restoreFocusId(rows, savedFocus);
-  $("add-code").textContent = on ? "Add Folders…" : "Choose Code Folders…";
+  $("add-code").textContent = on ? "Add code folders" : "Choose code folders";
 
   const select = $("code-editor");
-  const options = [...(code.editors || []), { id: "default", name: "The file's default app" }];
+  const options = [...(code.editors || []), { id: "default", name: "System default" }];
   const sig = JSON.stringify(options);
   if (sig !== lastEditorsKey) {
     lastEditorsKey = sig;
@@ -1462,7 +1715,7 @@ $("code-off").onclick = () => {
   clearProblem();
   const size = info.storage?.codeBytes;
   $("code-off-text").textContent = "Turn off code search? Its index" + (size ? ` (${bytes(size)})` : "")
-    + " is deleted, and turning it on again reads the code again.";
+    + " is deleted, and turning it on again indexes the repositories again.";
   $("code-off-confirm").hidden = false;
   $("code-off").hidden = true;
   $("code-off-cancel").focus();
@@ -1479,7 +1732,7 @@ $("code-off-go").onclick = async () => {
   turningOffCode = true;
   $("code-off-go").disabled = true;
   $("code-off-cancel").disabled = true;
-  $("code-off-go").textContent = "Turning Off…";
+  $("code-off-go").textContent = "Turning off";
   try {
     await invoke("turn_off_code");
     $("code-off-confirm").hidden = true;
@@ -1489,7 +1742,7 @@ $("code-off-go").onclick = async () => {
     turningOffCode = false;
     $("code-off-go").disabled = false;
     $("code-off-cancel").disabled = false;
-    $("code-off-go").textContent = "Turn Off";
+    $("code-off-go").textContent = "Turn off code search";
   }
   await refresh().catch(fail);
 };
@@ -1498,50 +1751,69 @@ $("code-off-go").onclick = async () => {
 
 let retryingStorageModel = false;
 
+function wireLocationRow(rowEl, textEl, path) {
+  if (!rowEl || !textEl) return;
+  textEl.replaceChildren();
+  if (!path) {
+    rowEl.disabled = true;
+    rowEl.onclick = null;
+    rowEl.title = "";
+    return;
+  }
+  const inner = document.createElement("bdi");
+  inner.textContent = shown(path);
+  textEl.append(inner);
+  rowEl.disabled = false;
+  rowEl.title = isWindows ? "Show in Explorer" : "Show in Files";
+  rowEl.onclick = () => { clearProblem(); invoke("reveal", { path }).catch(fail); };
+}
+
 function renderStorage() {
   if (!initialized) return;
   const storage = info.storage || {}, model = (info.state || {}).model || {};
-  const npuStageInfo = NPU_STAGES[model.stage];
-  const npuStageText = npuStageInfo ? npuStageInfo.text : "Setting up Intel NPU…";
+  const hwLabel = openVinoTargetLabel(model);
+  const ovStageInfo = getOpenVinoStage(model.stage, hwLabel);
+  const ovStageText = ovStageInfo ? ovStageInfo.text : `Setting up ${hwLabel}`;
   const states = {
     ready: "Downloaded",
-    checking: Number(model.total) > 0 ? "Verifying download…" : "Checking…",
-    waiting: "Waiting for the network",
-    failed: model.message ? `Stopped: ${model.message}` : "The download stopped",
-    npu_setup: npuStageText,
+    checking: Number(model.total) > 0 ? "Verifying download" : "Checking",
+    waiting: "Waiting for network",
+    failed: model.message ? `Stopped: ${model.message}` : "Download stopped",
+    npu_setup: ovStageText,
+    openvino_setup: ovStageText,
   };
-  const modelSize = storage.modelsBytes ? ` · ${bytes(storage.modelsBytes)}` : "";
-  $("model-summary").textContent = `Google · Apache 2.0${modelSize}`;
+  const modelSize = storage.modelsBytes ? `, ${bytes(storage.modelsBytes)}` : "";
+  $("model-summary").textContent = `Google (Apache 2.0)${modelSize}`;
   let dlPct = null;
   if (model.state === "downloading") {
     dlPct = model.total ? Math.max(0, Math.min(100, Math.floor((100 * model.bytes) / model.total))) : 0;
-    $("model-status").textContent = `Downloading · ${dlPct}%`;
+    $("model-status").textContent = `Downloading (${dlPct}%)`;
   } else {
     $("model-status").textContent = states[model.state] || "";
   }
 
-  // Storage determinate download bar + 4-segment NPU setup track
+  // Storage determinate download bar + 4-segment OpenVINO setup track
   const progRow = $("storage-model-progress");
   const dlBar = $("storage-model-bar");
   const dlFill = $("storage-model-fill");
-  const npuTrack = $("storage-npu-track");
-  if (progRow && dlBar && dlFill && npuTrack) {
+  const ovTrack = $("storage-npu-track");
+  if (progRow && dlBar && dlFill && ovTrack) {
     const showDl = model.state === "downloading";
-    const showNpu = model.state === "npu_setup" && Boolean(npuStageInfo);
-    progRow.hidden = !(showDl || showNpu);
+    const showOv = isOpenVinoSetupState(model.state) && Boolean(ovStageInfo);
+    progRow.hidden = !(showDl || showOv);
     dlBar.hidden = !showDl;
-    npuTrack.hidden = !showNpu;
+    ovTrack.hidden = !showOv;
     if (showDl) {
       dlFill.style.width = `${dlPct}%`;
       dlBar.setAttribute("aria-valuenow", String(dlPct));
       dlBar.setAttribute("aria-valuetext", `Downloading model ${dlPct}%`);
     }
-    if (showNpu) {
-      npuTrack.setAttribute("aria-valuenow", String(npuStageInfo.step));
-      npuTrack.setAttribute("aria-valuetext", npuStageInfo.text);
-      npuTrack.querySelectorAll(".npu-stage-seg").forEach((seg, idx) => {
+    if (showOv) {
+      ovTrack.setAttribute("aria-valuenow", String(ovStageInfo.step));
+      ovTrack.setAttribute("aria-valuetext", ovStageInfo.text);
+      ovTrack.querySelectorAll(".npu-stage-seg").forEach((seg, idx) => {
         const s = idx + 1;
-        seg.className = "npu-stage-seg" + (s < npuStageInfo.step ? " done" : s === npuStageInfo.step ? " active" : "");
+        seg.className = "npu-stage-seg" + (s < ovStageInfo.step ? " done" : s === ovStageInfo.step ? " active" : "");
       });
     }
   }
@@ -1549,13 +1821,16 @@ function renderStorage() {
   const retryBtn = $("storage-retry-model");
   retryBtn.hidden = model.state !== "failed";
   retryBtn.disabled = retryingStorageModel;
-  retryBtn.textContent = retryingStorageModel ? "Retrying…" : "Retry";
+  retryBtn.textContent = retryingStorageModel ? "Retrying" : "Retry download";
 
-  pathButton($("model-path"), storage.models);
+  wireLocationRow($("model-path-row"), $("model-path"), storage.models);
   $("index-size").textContent = bytes(storage.indexBytes || 0) + (storage.codeBytes ? ` (code ${bytes(storage.codeBytes)})` : "");
-  pathButton($("index-path"), storage.index);
-  const runtime = info.activeDevice === "npu" ? "OpenVINO (Apache 2.0) & llama.cpp (MIT)" : "llama.cpp (MIT)";
-  $("version").textContent = `DigUp ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by ${runtime}.`;
+  wireLocationRow($("index-path-row"), $("index-path"), storage.index);
+
+  const usesOpenVino = info.activeBackend === "openvino"
+    || (!info.activeBackend && (info.activeDevice === "npu" || info.activeDevice === "intel-gpu"));
+  const runtime = usesOpenVino ? "OpenVINO (Apache 2.0) and llama.cpp (MIT)" : "llama.cpp (MIT)";
+  $("version").textContent = `DigUp ${info.version || ""}, EmbeddingGemma 2 by Google (Apache 2.0), ${runtime}.`;
   $("licenses").hidden = !info.licenses;
   renderBreakdownCards();
 }
@@ -1575,22 +1850,12 @@ $("storage-retry-model").onclick = async () => {
   }
 };
 
-/// A folder's path; a click shows it in the file manager.
-function pathButton(button, path) {
-  button.replaceChildren();
-  if (!path) return;
-  const inner = document.createElement("bdi");
-  inner.textContent = shown(path);
-  button.append(inner);
-  button.title = isWindows ? "Show in Explorer" : "Show in Files";
-  button.onclick = () => { clearProblem(); invoke("reveal", { path }).catch(fail); };
-}
-
-// MARK: F6 Visual Index Breakdown (Storage & Diagnostics)
+// MARK: Visual Index Breakdown (Storage tab)
 
 async function loadBreakdown() {
   if (loadingBreakdown) return;
   loadingBreakdown = true;
+  renderBreakdownCards();
   try {
     let data = null;
     try {
@@ -1636,7 +1901,6 @@ for (const group of document.querySelectorAll("[data-breakdown-toggle]")) {
     breakdownMetric = btn.dataset.metric;
     syncBreakdownToggles();
     lastStorageBreakdownSig = "";
-    lastDiagBreakdownSig = "";
     renderBreakdownCards();
   });
 }
@@ -1650,6 +1914,19 @@ function breakdownValue(item, metric) {
 function formatBreakdownValue(val, metric) {
   if (metric === "source_bytes") return bytes(val);
   return val.toLocaleString();
+}
+
+function makeBreakdownSkeleton() {
+  const frag = document.createDocumentFragment();
+  const head = element("div", "breakdown-head");
+  head.append(element("span", "skeleton skel-line w-30"), element("span", "skeleton skel-line w-25"));
+  const bar = element("div", "skeleton skel-bar");
+  const leg = element("div", "breakdown-legend");
+  for (const w of ["w-25", "w-30", "w-25"]) {
+    leg.append(element("span", `skeleton skel-line ${w}`));
+  }
+  frag.append(head, bar, leg);
+  return frag;
 }
 
 function renderSingleBreakdown(container, cacheSetter, prevSig) {
@@ -1668,7 +1945,11 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
   cacheSetter(sig);
 
   if (!data) {
-    container.replaceChildren(element("div", "diag-empty", loadingBreakdown ? "Loading index breakdown…" : "Index breakdown will appear once files are indexed."));
+    if (loadingBreakdown) {
+      container.replaceChildren(makeBreakdownSkeleton());
+    } else {
+      container.replaceChildren(element("div", "diag-empty", "Index breakdown appears once files are indexed."));
+    }
     return;
   }
 
@@ -1687,7 +1968,7 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
   const head = element("div", "breakdown-head");
   head.append(
     element("span", "breakdown-total", `${formatBreakdownValue(total, breakdownMetric)} ${unitLabel}`),
-    element("span", "breakdown-sub", `${(data.total_files || 0).toLocaleString()} files · ${fmtCompact(data.total_vectors || 0)} vectors`),
+    element("span", "breakdown-sub", `${(data.total_files || 0).toLocaleString()} files, ${fmtCompact(data.total_vectors || 0)} vectors`),
   );
 
   const bar = element("div", "breakdown-bar");
@@ -1717,13 +1998,15 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
     }
   };
 
+  // Bug #14: Use native <button type="button"> for focusable interactive legend items.
   const legend = element("div", "breakdown-legend");
   for (const item of kinds) {
     const meta = KIND_META[item.kind] || { label: item.kind, cls: "kind-other" };
     const pct = (100 * item.val) / total;
     const pctText = pct >= 1 ? `${Math.round(pct)}%` : "<1%";
-    const row = element("div", "breakdown-item");
-    row.tabIndex = 0;
+    const row = element("button", "breakdown-item");
+    row.type = "button";
+    row.setAttribute("aria-label", `${meta.label}: ${formatBreakdownValue(item.val, breakdownMetric)} (${pctText})`);
     row.append(
       element("span", `breakdown-swatch ${meta.cls}`),
       element("span", "breakdown-name", meta.label),
@@ -1741,7 +2024,7 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
   if (data.index_bytes) footParts.push(`Index DB: ${bytes(data.index_bytes)}`);
   if (data.code_bytes) footParts.push(`Code index: ${bytes(data.code_bytes)}`);
   if (data.storage?.reclaimable_bytes > 1024 * 1024) footParts.push(`Reclaimable: ${bytes(data.storage.reclaimable_bytes)}`);
-  if (footParts.length) children.push(element("div", "breakdown-foot", footParts.join(" · ")));
+  if (footParts.length) children.push(element("div", "breakdown-foot", footParts.join(", ")));
 
   container.replaceChildren(...children);
 }
@@ -1749,17 +2032,9 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
 function renderBreakdownCards() {
   syncBreakdownToggles();
   renderSingleBreakdown($("storage-breakdown"), (s) => { lastStorageBreakdownSig = s; }, lastStorageBreakdownSig);
-  renderSingleBreakdown($("diag-breakdown"), (s) => { lastDiagBreakdownSig = s; }, lastDiagBreakdownSig);
 }
 
 // MARK: Diagnostics & Performance Metrics
-
-function makePill(text, tone = "muted", withDot = false) {
-  const pill = element("span", `pill ${tone}`);
-  if (withDot) pill.append(element("span", `dot ${tone}`));
-  pill.append(document.createTextNode(text));
-  return pill;
-}
 
 function factRow(label, valueNode) {
   const row = element("div", "fact");
@@ -1775,7 +2050,7 @@ function factRow(label, valueNode) {
 }
 
 function fmtMs(value) {
-  if (value == null || Number.isNaN(Number(value))) return "—";
+  if (value == null || Number.isNaN(Number(value))) return "-";
   const ms = Number(value);
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
 }
@@ -1810,6 +2085,13 @@ function fmtClockNow(ts) {
   return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function fmtCompact(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+  return v.toLocaleString();
+}
+
 function updateLiveMetaDisplay() {
   const feedback = $("diag-feedback");
   const reconnect = $("diag-reconnect-pill");
@@ -1819,7 +2101,7 @@ function updateLiveMetaDisplay() {
   if (reconnect) reconnect.hidden = !reconnecting || hasFeedback;
   if (updated) {
     updated.hidden = hasFeedback || reconnecting || !lastUpdatedAt;
-    if (lastUpdatedAt) updated.textContent = `Live · ${fmtClockNow(lastUpdatedAt)}`;
+    if (lastUpdatedAt) updated.textContent = `Updated ${fmtClockNow(lastUpdatedAt)}`;
   }
 }
 
@@ -1833,7 +2115,7 @@ function showDiagFeedback(message, tone = "ok", persist = false) {
     feedbackTimer = setTimeout(() => {
       feedbackTimer = null;
       if (diagLive.speedChecking) {
-        el.textContent = "Benchmark running…";
+        el.textContent = "Benchmark running";
         el.classList.remove("error");
       } else {
         el.textContent = "";
@@ -1847,11 +2129,13 @@ function showDiagFeedback(message, tone = "ok", persist = false) {
 function syncBenchmarkButton() {
   const checking = Boolean(diagLive.speedChecking || info.speed_checking || info.state?.measuring);
   const btn = $("diag-rerun-speed");
-  btn.disabled = checking;
-  btn.textContent = checking ? "Benchmarking…" : "Re-run Benchmark";
+  if (btn) {
+    btn.disabled = checking;
+    btn.textContent = checking ? "Benchmarking" : "Re-run benchmark";
+  }
   if (checking && !$("diag-feedback").textContent) {
-    showDiagFeedback("Benchmark running…", "ok", true);
-  } else if (!checking && $("diag-feedback").textContent === "Benchmark running…" && !feedbackTimer) {
+    showDiagFeedback("Benchmark running", "ok", true);
+  } else if (!checking && $("diag-feedback").textContent === "Benchmark running" && !feedbackTimer) {
     $("diag-feedback").textContent = "";
     updateLiveMetaDisplay();
   }
@@ -1863,10 +2147,20 @@ function mergeLivePayload(payload) {
   if (payload.status !== undefined) diagLive.status = payload.status;
   const activeDev = payload.activeDevice ?? payload.active_device ?? payload.doctor?.active_device;
   if (activeDev !== undefined) diagLive.activeDevice = activeDev;
+  const activeBackend = payload.activeBackend ?? payload.active_backend;
+  if (activeBackend !== undefined) diagLive.activeBackend = activeBackend;
   const devPref = payload.device_preference ?? payload.devicePreference;
   if (devPref !== undefined) diagLive.devicePreference = devPref;
   const hasNpu = payload.has_npu ?? payload.hasIntelNpu;
   if (hasNpu !== undefined) diagLive.hasIntelNpu = Boolean(hasNpu);
+  const hasIntelGpu = payload.has_intel_gpu ?? payload.hasIntelGpu;
+  if (hasIntelGpu !== undefined) diagLive.hasIntelGpu = Boolean(hasIntelGpu);
+  const hasVulkan = payload.has_vulkan_gpu ?? payload.hasVulkanGpu;
+  if (hasVulkan !== undefined) diagLive.hasVulkanGpu = Boolean(hasVulkan);
+  const usesOv = payload.uses_openvino ?? payload.usesOpenVino;
+  if (usesOv !== undefined) diagLive.usesOpenVino = Boolean(usesOv);
+  const avail = payload.available_devices ?? payload.availableDevices;
+  if (Array.isArray(avail)) diagLive.availableDevices = avail;
   const checking = payload.speed_checking ?? payload.speedChecking ?? payload.status?.measuring;
   if (checking !== undefined) {
     const isChecking = Boolean(checking);
@@ -1885,7 +2179,7 @@ function mergeLivePayload(payload) {
   }
 }
 
-// Poll whenever Diagnostics tab is open and window is visible (3s focused, 6s blurred) — never freeze on blur!
+// Poll whenever Diagnostics tab is open and window is visible (3s focused, 6s blurred)
 function baseMetricsIntervalMs() {
   return document.hasFocus() ? 3000 : 6000;
 }
@@ -1956,12 +2250,11 @@ async function loadDiagnostics(forceRefresh = false, opts = {}) {
   loadingDoctor = true;
   const seq = ++diagDoctorSeq;
   const isHealthCheck = Boolean(opts.fromHealthCheck);
-  $("diag-refresh").disabled = true;
   $("diag-retry-doctor").disabled = true;
   const hcBtn = $("diag-health-check");
   if (hcBtn) {
     hcBtn.disabled = true;
-    if (isHealthCheck) hcBtn.textContent = "Checking…";
+    if (isHealthCheck) hcBtn.textContent = "Checking";
   }
   try {
     const res = await invoke("diagnostics_info", { refresh: Boolean(forceRefresh) });
@@ -1974,7 +2267,6 @@ async function loadDiagnostics(forceRefresh = false, opts = {}) {
     if (activeTab === "diagnostics") {
       renderDiagnosticsFull();
       loadIssues();
-      loadBreakdown();
       pollActiveLogTail();
       if (isHealthCheck) {
         const checks = resolvedHealthChecks();
@@ -1995,11 +2287,10 @@ async function loadDiagnostics(forceRefresh = false, opts = {}) {
     }
   } finally {
     loadingDoctor = false;
-    $("diag-refresh").disabled = false;
     $("diag-retry-doctor").disabled = false;
     if (hcBtn) {
       hcBtn.disabled = false;
-      hcBtn.textContent = "Run Health Check";
+      hcBtn.textContent = "Run health check";
     }
     if (pendingDoctorRefresh) {
       pendingDoctorRefresh = false;
@@ -2008,41 +2299,35 @@ async function loadDiagnostics(forceRefresh = false, opts = {}) {
   }
 }
 
-function skeletonCard(lines = 3) {
-  const wrap = element("div", "skeleton-block");
-  const widths = ["w-40", "w-85", "w-65"];
-  for (let i = 0; i < lines; i += 1) {
-    wrap.append(element("div", `skeleton-line ${widths[i % widths.length]}`));
-  }
-  return wrap;
-}
-
 function renderDiagnosticsSkeleton() {
-  lastKpiSig = "";
   lastLiveSig = "";
   lastSearchSig = "";
   lastErrorsSig = "";
-  const kpis = $("diag-kpis");
-  kpis.replaceChildren(...Array.from({ length: 4 }, () => {
-    const card = element("div", "kpi-card");
-    card.append(element("div", "skeleton-line w-40"), element("div", "skeleton-line w-65"), element("div", "skeleton-line w-85"));
-    return card;
-  }));
-  $("diag-benchmark").replaceChildren(skeletonCard(3));
-  $("diag-live").replaceChildren(skeletonCard(3));
-  $("diag-search").replaceChildren(skeletonCard(3));
-  $("diag-indexing-speed").replaceChildren(skeletonCard(2));
+  const checksSec = $("diag-checks-section");
+  if (checksSec) checksSec.hidden = false;
+  $("diag-checks").replaceChildren(makeSkeletonRows(3, false));
+  $("diag-benchmark").replaceChildren(makeSkeletonRows(3, true));
+  $("diag-live").replaceChildren(makeSkeletonRows(3, true));
+  $("diag-search").replaceChildren(makeSkeletonRows(3, true));
+  $("diag-indexing-speed").replaceChildren(makeSkeletonRows(2, true));
   $("diag-health").replaceChildren(...Array.from({ length: 4 }, () => {
-    const card = element("div", "health-card");
-    card.append(element("div", "skeleton-line w-40"), element("div", "skeleton-line w-85"));
+    const card = element("div", "health-card skeleton-card");
+    card.append(
+      element("span", "skeleton skel-line w-40"),
+      element("span", "skeleton skel-line w-75"),
+      element("span", "skeleton skel-line w-60"),
+    );
     return card;
   }));
+  const logTail = $("diag-log-tail");
+  if (logTail && !lastLogKey) {
+    logTail.replaceChildren(makeLogSkeleton());
+  }
 }
 
 function renderDiagnosticsFull(forceLogScroll = false) {
   renderDiagnosticsLive();
   renderHealthChecks();
-  renderBreakdownCards();
   renderBenchmark();
   renderRealWorldSpeeds();
   renderHealthCards();
@@ -2060,9 +2345,8 @@ function renderDiagnosticsLive() {
   const status = diagLive.status || info.state || {};
   const metrics = diagLive.metrics || {};
   const idx = !doctorFailed ? (doctor.index || {}) : {};
-  const npu = !doctorFailed ? (doctor.npu || {}) : {};
 
-  // Dedicated doctor error banner (never shadowed by older recentErrors)
+  // Dedicated doctor error banner
   const docBanner = $("diag-doctor-error");
   if (doctorFailed) {
     $("diag-doctor-error-text").textContent = `Diagnostic check failed: ${doctor.error}`;
@@ -2083,7 +2367,6 @@ function renderDiagnosticsLive() {
     errBanner.hidden = true;
   }
 
-  renderKpiStrip({ doctorFailed, doctor, status, metrics, idx, npu });
   renderLiveActivity({ status, metrics });
   renderSearchLatency({ metrics });
   renderRecentErrors({ metrics });
@@ -2106,20 +2389,25 @@ function resolvedHealthChecks() {
   const status = diagLive.status || info.state || {};
   const gguf = doctor.models?.gguf || {};
   const npu = doctor.npu || {};
-  const probe = npu.probe || {};
-  const npuModels = doctor.models?.intel_npu || {};
+  const intelGpu = doctor.intel_gpu || {};
+  const npuProbe = npu.probe || {};
+  const gpuProbe = intelGpu.probe || {};
+  const ovModels = doctor.models?.intel_npu || {};
   const idx = doctor.index || {};
   const perf = doctor.performance || {};
+  const activeDev = diagLive.activeDevice || doctor.active_device || perf.device || "auto";
   const checks = [];
 
   const ggufOk = Boolean(gguf.complete || (gguf.total > 0 && gguf.present >= gguf.total));
-  const npuModelsOk = !(npu.detected && probe.available)
-    || Boolean(npuModels.complete || (npuModels.total > 0 && npuModels.present >= npuModels.total));
+  const npuAvail = Boolean(npu.detected && (npuProbe.npu_available ?? npuProbe.available));
+  const igpuAvail = Boolean(intelGpu.detected && (gpuProbe.gpu_available ?? gpuProbe.available ?? npuProbe.gpu_available));
+  const ovModelsNeeded = npuAvail || igpuAvail || activeDev === "npu" || activeDev === "intel-gpu";
+  const ovModelsOk = !ovModelsNeeded || Boolean(ovModels.complete || (ovModels.total > 0 && ovModels.present >= ovModels.total));
   const modelState = status.model?.state;
-  const modelsOk = ggufOk && npuModelsOk && modelState !== "failed";
+  const modelsOk = ggufOk && ovModelsOk && modelState !== "failed";
   checks.push({
     id: "models",
-    label: "AI Models",
+    label: "AI models",
     status: modelState === "failed" ? "err" : modelsOk ? "ok" : "warn",
     summary: modelState === "failed"
       ? (status.model?.message || "Model download stopped.")
@@ -2127,20 +2415,21 @@ function resolvedHealthChecks() {
     action: modelsOk ? null : "retry_model",
   });
 
-  if (perf.doubtful || !perf.benchmark) {
+  const hasBench = Boolean(perf.benchmark && (perf.benchmark.npu || perf.benchmark.intel_gpu || perf.benchmark.intelGpu || perf.benchmark.gpu || perf.benchmark.cpu));
+  if (perf.doubtful || !hasBench) {
     checks.push({
       id: "benchmark",
-      label: "Hardware Benchmark",
+      label: "Hardware benchmark",
       status: "warn",
-      summary: perf.doubtful ? "Saved benchmark looks outdated or inconsistent — re-running is suggested." : "No per-device benchmark saved yet.",
+      summary: perf.doubtful ? "Saved benchmark looks outdated. Re-running is suggested." : "No per-device benchmark saved yet.",
       action: "rerun_speed",
     });
   } else {
     checks.push({
       id: "benchmark",
-      label: "Hardware Benchmark",
+      label: "Hardware benchmark",
       status: "ok",
-      summary: `Active device: ${diagLive.activeDevice || doctor.active_device || perf.device || "auto"}.`,
+      summary: `Active device: ${deviceDisplayLabel(activeDev)}.`,
       action: null,
     });
   }
@@ -2148,18 +2437,18 @@ function resolvedHealthChecks() {
   const failedCount = Math.max(Number(idx.failed) || 0, issuesData.failed.total || 0);
   checks.push({
     id: "index",
-    label: "Index Integrity",
+    label: "Index integrity",
     status: idx.error ? "err" : failedCount > 0 ? "warn" : "ok",
     summary: idx.error
       ? String(idx.error)
-      : failedCount > 0 ? `${failedCount.toLocaleString()} ${failedCount === 1 ? "file" : "files"} couldn't be read.` : "Index database is healthy.",
+      : failedCount > 0 ? `${failedCount.toLocaleString()} ${failedCount === 1 ? "file" : "files"} failed to index.` : "Index database is healthy.",
     action: idx.error ? "open_logs" : failedCount > 0 ? "retry_failed" : null,
   });
 
   if (status.lastError || status.hotkeyError) {
     checks.push({
       id: "runtime",
-      label: "Runtime & Services",
+      label: "Runtime and services",
       status: "err",
       summary: status.lastError || status.hotkeyError,
       action: "open_logs",
@@ -2171,10 +2460,10 @@ function resolvedHealthChecks() {
 function checkActionMeta(action) {
   const map = {
     retry_model: {
-      label: "Retry Model Download",
+      label: "Retry download",
       run: async (btn) => {
         btn.disabled = true;
-        btn.textContent = "Retrying…";
+        btn.textContent = "Retrying";
         try {
           await invoke("retry_model_download");
           showDiagFeedback("Model download restarted", "ok");
@@ -2182,15 +2471,15 @@ function checkActionMeta(action) {
           fail(error);
         } finally {
           btn.disabled = false;
-          btn.textContent = "Retry Model Download";
+          btn.textContent = "Retry download";
         }
       },
     },
     restart_encoder: {
-      label: "Restart Encoder",
+      label: "Restart encoder",
       run: async (btn) => {
         btn.disabled = true;
-        btn.textContent = "Restarting…";
+        btn.textContent = "Restarting";
         try {
           await invoke("restart_search_encoder");
           showDiagFeedback("Search encoder restarted", "ok");
@@ -2199,26 +2488,27 @@ function checkActionMeta(action) {
           fail(error);
         } finally {
           btn.disabled = false;
-          btn.textContent = "Restart Encoder";
+          btn.textContent = "Restart encoder";
         }
       },
     },
     rerun_speed: {
-      label: "Re-run Benchmark",
+      label: "Re-run benchmark",
       run: () => triggerRerunBenchmark(),
     },
     retry_failed: {
-      label: "Retry Failed Files",
+      label: "Retry failed files",
       run: () => retryAllFailedFiles({ all: true }),
     },
     open_logs: {
-      label: "Open Logs",
+      label: "Open logs",
       run: () => { clearProblem(); invoke("open_logs_folder").catch(fail); },
     },
   };
   return map[action] || null;
 }
 
+// Rule 06 & 13: Only badge warnings and errors (no routine "All N checks passed" or "OK" green pills, no static dots).
 function renderHealthChecks() {
   const section = $("diag-checks-section");
   const list = $("diag-checks");
@@ -2231,23 +2521,23 @@ function renderHealthChecks() {
 
   const errs = checks.filter((c) => c.status === "err").length;
   const warns = checks.filter((c) => c.status === "warn").length;
-  if (errs > 0) pills.replaceChildren(makePill(`${errs} ${errs === 1 ? "issue" : "issues"}`, "err", true));
-  else if (warns > 0) pills.replaceChildren(makePill(`${warns} ${warns === 1 ? "warning" : "warnings"}`, "warn", true));
-  else pills.replaceChildren(makePill(`All ${checks.length} checks passed`, "ok", true));
+  if (errs > 0) pills.replaceChildren(makeBadge(`${errs} ${errs === 1 ? "issue" : "issues"}`, "error"));
+  else if (warns > 0) pills.replaceChildren(makeBadge(`${warns} ${warns === 1 ? "warning" : "warnings"}`, "warn"));
+  else pills.replaceChildren(element("span", "section-meta-text", `All ${checks.length} checks passed`));
 
   list.replaceChildren(...checks.map((c) => {
     const row = element("div", "check-row");
     const main = element("div", "check-main");
     const head = element("div", "check-head");
-    const tone = c.status === "err" ? "err" : c.status === "warn" ? "warn" : "ok";
-    const statusLabel = tone === "err" ? "Error" : tone === "warn" ? "Warning" : "OK";
-    head.append(makePill(statusLabel, tone, true), element("span", "", c.label));
+    if (c.status === "err") head.append(makeBadge("Error", "error"));
+    else if (c.status === "warn") head.append(makeBadge("Warning", "warn"));
+    head.append(element("span", "", c.label));
     main.append(head);
     if (c.summary) main.append(element("div", "check-summary", c.summary));
     row.append(main);
     const act = checkActionMeta(c.action);
     if (act) {
-      const btn = element("button", "btn-compact", act.label);
+      const btn = element("button", "btn btn-sm", act.label);
       btn.type = "button";
       btn.onclick = () => act.run(btn);
       row.append(btn);
@@ -2256,165 +2546,10 @@ function renderHealthChecks() {
   }));
 }
 
-function fmtCompact(n) {
-  const v = Number(n) || 0;
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
-  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
-  return v.toLocaleString();
-}
-
-function renderKpiStrip({ doctorFailed, doctor, status, metrics, idx, npu }) {
-  const container = $("diag-kpis");
-  const shortDev = { npu: "Intel NPU", gpu: "GPU", cpu: "CPU" };
-  const activeDev = diagLive.activeDevice || (!doctorFailed && doctor.active_device) || info.activeDevice || "cpu";
-  const pref = diagLive.devicePreference || info.devicePreference || "auto";
-  const checking = Boolean(diagLive.speedChecking || status.measuring);
-  const probe = npu.probe || {};
-
-  // Card 1: Active Device
-  let devPillText = pref === "auto" ? "Auto" : "Forced";
-  let devPillTone = "ok";
-  if (checking) { devPillText = "Timing"; devPillTone = "warn"; }
-  else if (activeDev === "npu" && !doctorFailed && npu.detected && probe.available === false) { devPillText = "Fallback"; devPillTone = "warn"; }
-  else if (doctorFailed && !diagLive.activeDevice) { devPillText = "Unknown"; devPillTone = "muted"; }
-
-  let devSub = `Preference: ${pref}`;
-  if (activeDev === "npu" && probe.openvino_version) devSub = `OpenVINO ${probe.openvino_version}`;
-  else if (!doctorFailed && doctor.llama_runtime) devSub = doctor.llama_runtime;
-
-  // Card 2: Index Health
-  const hasLiveCounts = status.files != null || status.searchable != null;
-  const searchable = hasLiveCounts ? (status.searchable || 0) : (idx.searchable || 0);
-  const totalFiles = hasLiveCounts ? (status.files || 0) : (idx.files || 0);
-  const pending = hasLiveCounts ? (status.pending || 0) : (idx.pending || 0);
-  const vectors = idx.vectors;
-
-  let idxVal = "—", idxSuffix = "", idxPillText = "Checking", idxPillTone = "muted", idxPillDot = false;
-  let idxPct = null, idxSub = "No index database yet";
-  if (doctorFailed && !hasLiveCounts) {
-    idxVal = "Unavailable";
-    idxPillText = "Error"; idxPillTone = "err"; idxPillDot = true;
-    idxSub = "Doctor check failed";
-  } else if (totalFiles > 0 || idx.exists) {
-    idxVal = searchable.toLocaleString();
-    idxSuffix = ` / ${totalFiles.toLocaleString()}`;
-    idxPct = totalFiles > 0 ? Math.max(0, Math.min(100, Math.round((100 * searchable) / totalFiles))) : 100;
-    if (status.paused) { idxPillText = "Paused"; idxPillTone = "warn"; idxPillDot = true; }
-    else if (status.heldUntil) { idxPillText = `Held`; idxPillTone = "warn"; idxPillDot = true; }
-    else if (status.activity === "indexing" || status.activity === "finishing") { idxPillText = "Indexing"; idxPillTone = "ok"; idxPillDot = true; }
-    else if (status.activity === "failed") { idxPillText = "Stopped"; idxPillTone = "err"; idxPillDot = true; }
-    else if (pending > 0) { idxPillText = `${fmtCompact(pending)} left`; idxPillTone = "warn"; }
-    else { idxPillText = "Synced"; idxPillTone = "ok"; idxPillDot = true; }
-    const subParts = [];
-    if (pending > 0) subParts.push(`${pending.toLocaleString()} left`);
-    if (vectors != null) subParts.push(`${fmtCompact(vectors)} vectors`);
-    if (!subParts.length && idx.bytes) subParts.push(bytes(idx.bytes));
-    idxSub = subParts.join(" · ") || "Up to date";
-  } else {
-    idxVal = "0 files";
-    idxPillText = "Empty"; idxPillTone = "muted";
-  }
-
-  // Card 3: Live Throughput
-  const indexing = metrics.indexing || {};
-  const fpm = indexing.filesPerMinute || 0;
-  const sessionFiles = indexing.sessionFiles || 0;
-  const cur = indexing.current;
-  const kindAvgs = Object.values(indexing.kindAverages || {});
-  let tpVal = "Idle", tpPillText = "Idle", tpPillTone = "muted", tpPillDot = false;
-  let tpSub = `${sessionFiles.toLocaleString()} ${sessionFiles === 1 ? "file" : "files"} this session`;
-  if (fpm > 0) {
-    tpVal = `${fpm.toFixed(1)} /min`;
-    tpPillText = "Live"; tpPillTone = "ok"; tpPillDot = true;
-    tpSub = cur ? `${cur.name} (${fmtElapsed(cur.elapsedSeconds)})` : `${sessionFiles.toLocaleString()} ${sessionFiles === 1 ? "file" : "files"} this session`;
-  } else if (cur) {
-    tpVal = fmtElapsed(cur.elapsedSeconds);
-    tpPillText = "Reading"; tpPillTone = "ok"; tpPillDot = true;
-    tpSub = `${cur.name} (${cur.kind})`;
-  } else if (kindAvgs.length) {
-    const totalSamples = kindAvgs.reduce((s, item) => s + (item.samples || 0), 0);
-    const weightedMs = kindAvgs.reduce((s, item) => s + (item.avgMs || 0) * (item.samples || 0), 0);
-    if (totalSamples > 0) {
-      tpVal = `${fmtMs(weightedMs / totalSamples)} /file`;
-      tpPillText = "Avg"; tpPillTone = "muted";
-    }
-  }
-
-  // Card 4: Search Latency whenever sampleCount > 0, else Runtime/Encoder readiness (fixes dead-code bug #2!)
-  const search = metrics.search || {};
-  const enc = search.encoder || {};
-  let c4Label, c4Val, c4PillText, c4PillTone, c4PillDot, c4Sub;
-  if ((search.sampleCount || 0) > 0) {
-    c4Label = "Search";
-    c4Val = fmtMs(search.avgTotalMs);
-    c4PillText = search.last?.meaning ? "Semantic" : "Keyword";
-    c4PillTone = search.last?.meaning ? "ok" : "muted";
-    c4PillDot = Boolean(search.last?.meaning);
-    const totalQ = search.total || search.sampleCount;
-    c4Sub = `p95 ${fmtMs(search.p95TotalMs)} · ${totalQ.toLocaleString()} ${totalQ === 1 ? "query" : "queries"}`;
-  } else {
-    const encTone = enc.state === "ready" ? "ok" : enc.error ? "err" : "muted";
-    const encLabel = enc.state === "ready" ? "Ready" : enc.error ? "Error" : (enc.state || "Standby");
-    const memText = !doctorFailed && doctor.memory_bytes ? `${bytes(doctor.memory_bytes)} RAM` : `Up ${fmtElapsed(metrics.uptimeSeconds || 0)}`;
-    c4Label = "Runtime";
-    c4Val = memText;
-    c4PillText = encLabel;
-    c4PillTone = encTone;
-    c4PillDot = true;
-    c4Sub = !doctorFailed && doctor.memory_bytes
-      ? `Up ${fmtElapsed(metrics.uptimeSeconds || 0)} · Encoder ${encLabel.toLowerCase()}`
-      : "No searches yet this session";
-  }
-
-  const sig = JSON.stringify([
-    activeDev, devPillText, devPillTone, devSub,
-    idxVal, idxSuffix, idxPillText, idxPillTone, idxPct, idxSub,
-    tpVal, tpPillText, tpPillTone, tpSub,
-    c4Label, c4Val, c4PillText, c4PillTone, c4Sub,
-  ]);
-  if (sig === lastKpiSig || hasSelectionInside(container)) return;
-  lastKpiSig = sig;
-
-  container.replaceChildren(
-    kpiCard("Device", shortDev[activeDev] || activeDev, makePill(devPillText, devPillTone, true), devSub),
-    kpiCard("Index", idxVal, makePill(idxPillText, idxPillTone, idxPillDot), idxSub, idxPct, idxSuffix),
-    kpiCard("Throughput", tpVal, makePill(tpPillText, tpPillTone, tpPillDot), tpSub),
-    kpiCard(c4Label, c4Val, makePill(c4PillText, c4PillTone, c4PillDot), c4Sub),
-  );
-}
-
-function kpiCard(label, value, pillNode, sub, pct = null, valueSuffix = "") {
-  const card = element("div", "kpi-card");
-  const top = element("div", "kpi-top");
-  top.append(element("span", "kpi-label", label));
-  if (pillNode) top.append(pillNode);
-  const valEl = element("div", "kpi-value");
-  valEl.append(document.createTextNode(value));
-  if (valueSuffix) valEl.append(element("span", "kpi-value-muted", valueSuffix));
-  valEl.title = value + valueSuffix;
-  card.append(top, valEl);
-  if (pct != null) {
-    const track = element("div", "kpi-bar");
-    track.setAttribute("role", "progressbar");
-    track.setAttribute("aria-valuemin", "0");
-    track.setAttribute("aria-valuemax", "100");
-    track.setAttribute("aria-valuenow", String(pct));
-    track.setAttribute("aria-label", `${label} completion`);
-    const fill = element("div", "kpi-bar-fill");
-    fill.style.width = `${pct}%`;
-    track.append(fill);
-    card.append(track);
-  }
-  const subEl = element("div", "kpi-sub", sub);
-  subEl.title = sub;
-  card.append(subEl);
-  return card;
-}
-
-// MARK: F6 Inline SVG Sparklines (Throughput & Search Latency)
+// MARK: Inline SVG Sparklines (Throughput & Search Latency)
 
 function svgEl(tag, attrs = {}) {
-  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   return el;
 }
@@ -2441,10 +2576,9 @@ function renderThroughputSparkline(container, history) {
       : "Indexing throughput flat at 0 files per minute",
   });
 
-  // Baseline
   svg.append(svgEl("line", {
     x1: padX, y1: H - padY, x2: W - padX, y2: H - padY,
-    stroke: "var(--ui-line-strong)", "stroke-width": 1,
+    stroke: "var(--line-strong)", "stroke-width": 1,
   }));
 
   if (pts.length >= 2 && peak > 0) {
@@ -2457,17 +2591,17 @@ function renderThroughputSparkline(container, history) {
     });
     const linePoints = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
     const areaPoints = `${padX},${H - padY} ${linePoints} ${(W - padX).toFixed(1)},${H - padY}`;
-    svg.append(svgEl("polygon", { points: areaPoints, fill: "var(--ui-ok-bg)" }));
+    svg.append(svgEl("polygon", { points: areaPoints, fill: "var(--ok-bg)" }));
     svg.append(svgEl("polyline", {
       points: linePoints,
       fill: "none",
-      stroke: "var(--ui-moss)",
+      stroke: "var(--moss)",
       "stroke-width": 1.75,
       "stroke-linejoin": "round",
       "stroke-linecap": "round",
     }));
     const [lx, ly] = coords[coords.length - 1];
-    svg.append(svgEl("circle", { cx: lx.toFixed(1), cy: ly.toFixed(1), r: 3, fill: "var(--ui-moss)" }));
+    svg.append(svgEl("circle", { cx: lx.toFixed(1), cy: ly.toFixed(1), r: 3, fill: "var(--moss)" }));
   }
 
   const foot = element("div", "spark-foot");
@@ -2499,19 +2633,18 @@ function renderLatencySparkline(container, history, p95Ms) {
 
   svg.append(svgEl("line", {
     x1: padX, y1: H - padY, x2: W - padX, y2: H - padY,
-    stroke: "var(--ui-line-strong)", "stroke-width": 1,
+    stroke: "var(--line-strong)", "stroke-width": 1,
   }));
 
   if (pts.length > 0) {
     const scaleMax = maxVal * 1.18;
     const toY = (v) => H - padY - ((v / scaleMax) * (H - padY * 2));
 
-    // Dashed p95 reference line
     if (p95Ms != null && Number(p95Ms) > 0) {
       const py = toY(Number(p95Ms));
       svg.append(svgEl("line", {
         x1: padX, y1: py.toFixed(1), x2: W - padX, y2: py.toFixed(1),
-        stroke: "var(--ui-ember)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.75,
+        stroke: "var(--ember)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.75,
       }));
     }
 
@@ -2526,7 +2659,7 @@ function renderLatencySparkline(container, history, p95Ms) {
       svg.append(svgEl("polyline", {
         points: coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" "),
         fill: "none",
-        stroke: "var(--ui-line-strong)",
+        stroke: "var(--line-strong)",
         "stroke-width": 1.2,
       }));
     }
@@ -2536,10 +2669,10 @@ function renderLatencySparkline(container, history, p95Ms) {
         cx: c.x.toFixed(1),
         cy: c.y.toFixed(1),
         r: 3.1,
-        fill: c.meaning ? "var(--ui-ember)" : "var(--ui-tertiary)",
+        fill: c.meaning ? "var(--ember)" : "var(--subtle)",
       });
       const title = svgEl("title");
-      title.textContent = `${fmtMs(c.val)}${c.embedMs != null ? ` (embed ${fmtMs(c.embedMs)})` : ""} · ${c.meaning ? "Semantic" : "Keyword"}`;
+      title.textContent = `${fmtMs(c.val)}${c.embedMs != null ? ` (embed ${fmtMs(c.embedMs)})` : ""}, ${c.meaning ? "Semantic" : "Keyword"}`;
       dot.append(title);
       svg.append(dot);
     }
@@ -2548,9 +2681,9 @@ function renderLatencySparkline(container, history, p95Ms) {
   const foot = element("div", "spark-foot");
   const legend = element("span", "spark-legend");
   const sem = element("span", "spark-legend-item");
-  sem.append(element("span", "spark-dot semantic"), document.createTextNode("Semantic"));
+  sem.append(element("span", "spark-swatch semantic"), document.createTextNode("Semantic"));
   const kw = element("span", "spark-legend-item");
-  kw.append(element("span", "spark-dot keyword"), document.createTextNode("Keyword"));
+  kw.append(element("span", "spark-swatch keyword"), document.createTextNode("Keyword"));
   legend.append(sem, kw);
   foot.append(legend, element("span", "", "-- p95"));
   container.replaceChildren(head, svg, foot);
@@ -2560,17 +2693,18 @@ function renderLiveActivity({ status, metrics }) {
   const pills = $("diag-live-pills");
   const container = $("diag-live");
   const sparkBox = $("diag-throughput-spark");
-  const uptimeText = metrics.uptimeSeconds != null ? `Live · ${fmtElapsed(metrics.uptimeSeconds)}` : "Live · session";
 
   const indexing = metrics.indexing || {};
   const cur = indexing.current;
   const fpm = indexing.filesPerMinute || 0;
   const sessionFiles = indexing.sessionFiles || 0;
   const sessionFailed = indexing.sessionFailed || 0;
+  const isActivelyRunning = fpm > 0 || Boolean(cur) || status.activity === "indexing" || status.activity === "finishing";
+  const uptimeText = metrics.uptimeSeconds != null ? `Up ${fmtElapsed(metrics.uptimeSeconds)}` : "";
   const curText = cur ? `${cur.name} (${cur.kind}, ${fmtElapsed(cur.elapsedSeconds)})` : (status.line || "Idle");
 
   const sig = JSON.stringify({
-    uptimeText, curText, fpm, sessionFiles, sessionFailed,
+    uptimeText, isActivelyRunning, curText, fpm, sessionFiles, sessionFailed,
     kindAverages: indexing.kindAverages || null,
     helpers: diagLive.helpers || null,
     history: indexing.throughputHistory || null,
@@ -2578,12 +2712,19 @@ function renderLiveActivity({ status, metrics }) {
   if (sig === lastLiveSig || hasSelectionInside(container)) return;
   lastLiveSig = sig;
 
-  pills.replaceChildren(makePill(uptimeText, "ok", true));
+  // Rule 13: Show .live-dot ONLY while actively running; otherwise plain muted uptime text.
+  if (isActivelyRunning) {
+    pills.replaceChildren(makeLiveIndicator(uptimeText || "Active"));
+  } else if (uptimeText) {
+    pills.replaceChildren(element("span", "section-meta-text", uptimeText));
+  } else {
+    pills.replaceChildren();
+  }
 
   const rows = [
     factRow("Current activity", curText),
     factRow("Throughput (5 min)", fpm > 0
-      ? `${fpm.toFixed(1)} files/min · ${sessionFiles.toLocaleString()} ${sessionFiles === 1 ? "file" : "files"}`
+      ? `${fpm.toFixed(1)} files/min (${sessionFiles.toLocaleString()} ${sessionFiles === 1 ? "file" : "files"})`
       : `${sessionFiles.toLocaleString()} ${sessionFiles === 1 ? "file" : "files"} this session`),
   ];
 
@@ -2595,7 +2736,7 @@ function renderLiveActivity({ status, metrics }) {
   if (kindEntries.length) {
     const text = kindEntries
       .map(([k, v]) => `${k}: ${fmtMs(v.avgMs)} (${v.samples})`)
-      .join(" · ");
+      .join(", ");
     rows.push(factRow("Session per-kind avg", text));
   }
 
@@ -2603,7 +2744,7 @@ function renderLiveActivity({ status, metrics }) {
     const parts = Object.entries(diagLive.helpers)
       .filter(([, pid]) => pid != null && pid !== false)
       .map(([name, pid]) => (typeof pid === "number" ? `${name} #${pid}` : name));
-    rows.push(factRow("Active helpers", parts.length ? parts.join(" · ") : "None running"));
+    rows.push(factRow("Active helpers", parts.length ? parts.join(", ") : "None running"));
   }
 
   container.replaceChildren(...rows);
@@ -2631,32 +2772,31 @@ function renderSearchLatency({ metrics }) {
   if (sig === lastSearchSig || hasSelectionInside(container)) return;
   lastSearchSig = sig;
 
-  const encTone = enc.state === "ready" ? "ok" : enc.error ? "err" : "muted";
-  const encLabel = enc.state === "ready" ? "Encoder ready" : enc.error ? "Encoder error" : `Encoder ${enc.state || "stopped"}`;
-  $("diag-search-pills").replaceChildren(makePill(encLabel, encTone, true));
-
-  let lastNode;
-  if (last) {
-    const frag = document.createDocumentFragment();
-    frag.append(
-      makePill(last.meaning ? "Semantic" : "Keyword", last.meaning ? "ok" : "muted"),
-      document.createTextNode(`${fmtMs(last.totalMs)} (${fmtMs(last.embedMs)}+${fmtMs(last.searchMs)} · ${last.hits.toLocaleString()} ${last.hits === 1 ? "hit" : "hits"})`),
-    );
-    lastNode = frag;
+  // Rule 06 & 13: Only badge encoder error, live dot only while starting/warming; zero "Encoder ready" pill.
+  const searchPills = $("diag-search-pills");
+  if (enc.error) {
+    searchPills.replaceChildren(makeBadge("Encoder error", "error"));
+  } else if (enc.state === "starting" || enc.state === "warming") {
+    searchPills.replaceChildren(makeLiveIndicator("Starting encoder"));
   } else {
-    lastNode = "No searches yet this session";
+    searchPills.replaceChildren();
   }
 
+  // Plain text for last search (no "Semantic"/"Keyword" pill)
+  const lastText = last
+    ? `${last.meaning ? "Semantic" : "Keyword"}, ${fmtMs(last.totalMs)} (${fmtMs(last.embedMs)} + ${fmtMs(last.searchMs)}, ${last.hits.toLocaleString()} ${last.hits === 1 ? "hit" : "hits"})`
+    : "No searches yet this session";
+
   const encText = enc.state === "ready" && enc.loadSeconds != null
-    ? `Ready · loaded in ${Number(enc.loadSeconds).toFixed(2)} s${enc.source ? ` (${enc.source})` : ""}`
+    ? `Ready, loaded in ${Number(enc.loadSeconds).toFixed(2)} s${enc.source ? ` (${enc.source})` : ""}`
     : (enc.error ? `${enc.state}: ${enc.error}` : (enc.state || "Stopped"));
 
   const rows = [
-    factRow("Last search", lastNode),
+    factRow("Last search", lastText),
     factRow("Avg / p95 total", search.sampleCount
       ? `${fmtMs(search.avgTotalMs)} / ${fmtMs(search.p95TotalMs)} (${(search.total || search.sampleCount).toLocaleString()} ${(search.total || search.sampleCount) === 1 ? "query" : "queries"})`
-      : "—"),
-    factRow("Avg / p95 embed", search.avgEmbedMs != null ? `${fmtMs(search.avgEmbedMs)} / ${fmtMs(search.p95EmbedMs)}` : "—"),
+      : "-"),
+    factRow("Avg / p95 embed", search.avgEmbedMs != null ? `${fmtMs(search.avgEmbedMs)} / ${fmtMs(search.p95EmbedMs)}` : "-"),
   ];
   if (search.avgWallMs != null && search.sampleCount) {
     rows.push(factRow("Avg wall time", fmtMs(search.avgWallMs)));
@@ -2671,26 +2811,38 @@ function renderBenchmark() {
   const doctor = diagDoctor || {};
   const benchBox = $("diag-benchmark");
   const pillsEl = $("diag-bench-pills");
-  pillsEl.replaceChildren(makePill("Lower is faster", "muted"), makePill("Saved · on disk", "muted"));
+  pillsEl.replaceChildren();
 
   if (doctor.error) {
-    benchBox.replaceChildren(element("div", "diag-empty", "Unavailable — the diagnostic check failed. Click Retry above to reload saved benchmarks."));
+    benchBox.replaceChildren(element("div", "diag-empty", "Unavailable because the diagnostic check failed. Run Retry diagnostics above to reload saved benchmarks."));
     return;
   }
 
   const perf = doctor.performance || {};
   const bench = perf.benchmark;
-  if (perf.doubtful) pillsEl.append(makePill("Re-check suggested", "warn", true));
-  if (bench?.measured_at) pillsEl.append(makePill(fmtShortDate(bench.measured_at), "muted"));
+  // Rule 06: Only badge genuine warning (no "Lower is faster", "Saved", or date pills)
+  if (perf.doubtful) pillsEl.append(makeBadge("Re-check suggested", "warn"));
 
-  const deviceOrder = [["npu", "Intel NPU"], ["gpu", "GPU"], ["cpu", "CPU"]];
-  const present = bench ? deviceOrder.filter(([k]) => bench[k]) : [];
+  const gpuLabel = isMac ? "GPU (Metal)" : "GPU (Vulkan)";
+  const deviceOrder = [
+    ["npu", "Intel NPU (OpenVINO)"],
+    ["intel_gpu", "Intel GPU (OpenVINO)"],
+    ["gpu", gpuLabel],
+    ["cpu", "CPU"],
+  ];
+  const rowForKey = (k) => {
+    if (!bench) return null;
+    if (k === "intel_gpu") return bench.intel_gpu || bench.intelGpu || null;
+    return bench[k] || null;
+  };
+  const present = bench ? deviceOrder.filter(([k]) => Boolean(rowForKey(k))) : [];
   if (!present.length) {
-    benchBox.replaceChildren(element("div", "diag-empty", "No per-device benchmark saved yet. Click “Re-run Benchmark” above to compare NPU, GPU, and CPU latencies."));
+    benchBox.replaceChildren(element("div", "diag-empty", "No per-device benchmark saved yet. Run \"Re-run benchmark\" to compare available devices."));
     return;
   }
 
-  const activeDev = diagLive.activeDevice || doctor.active_device || perf.device || "";
+  const rawActiveDev = diagLive.activeDevice || doctor.active_device || perf.device || "";
+  const activeKey = rawActiveDev.replace("-", "_");
   const cols = [
     { key: "text_ms", label: "Text" },
     { key: "picture_ms", label: "Picture" },
@@ -2701,36 +2853,35 @@ function renderBenchmark() {
   // Column min/max for proportional bars
   const bounds = {};
   for (const col of cols) {
-    const vals = present.map(([k]) => Number(bench[k]?.[col.key])).filter((v) => Number.isFinite(v) && v > 0);
+    const vals = present.map(([k]) => Number(rowForKey(k)?.[col.key])).filter((v) => Number.isFinite(v) && v > 0);
     bounds[col.key] = vals.length ? { min: Math.min(...vals), max: Math.max(...vals) } : { min: 0, max: 0 };
   }
 
   const children = [];
 
-  // Speedup callout comparing active/measured device against CPU (only claims "is active" if compareKey === activeDev!)
+  // Speedup callout comparing active/measured device against CPU
   const baseline = bench.cpu ? { key: "cpu", label: "CPU", data: bench.cpu } : null;
-  const compareKey = present.some(([k]) => k === activeDev) ? activeDev : present[0][0];
+  const compareKey = present.some(([k]) => k === activeKey) ? activeKey : present[0][0];
   const compareLabel = deviceOrder.find(([k]) => k === compareKey)?.[1] || compareKey;
-  if (baseline && compareKey !== "cpu" && bench[compareKey]) {
-    const cur = bench[compareKey];
+  const compareData = rowForKey(compareKey);
+  if (baseline && compareKey !== "cpu" && compareData) {
     const gains = [];
-    if (cur.picture_ms > 0 && baseline.data.picture_ms > 0) {
-      const ratio = baseline.data.picture_ms / cur.picture_ms;
-      if (ratio >= 1.15) gains.push(`${ratio.toFixed(1)}× faster on pictures`);
+    if (compareData.picture_ms > 0 && baseline.data.picture_ms > 0) {
+      const ratio = baseline.data.picture_ms / compareData.picture_ms;
+      if (ratio >= 1.15) gains.push(`${ratio.toFixed(1)}x faster on pictures`);
     }
-    if (cur.text_ms > 0 && baseline.data.text_ms > 0) {
-      const ratio = baseline.data.text_ms / cur.text_ms;
-      if (ratio >= 1.15) gains.push(`${ratio.toFixed(1)}× faster on text`);
+    if (compareData.text_ms > 0 && baseline.data.text_ms > 0) {
+      const ratio = baseline.data.text_ms / compareData.text_ms;
+      if (ratio >= 1.15) gains.push(`${ratio.toFixed(1)}x faster on text`);
     }
-    if (cur.sound_ms > 0 && baseline.data.sound_ms > 0 && gains.length < 2) {
-      const ratio = baseline.data.sound_ms / cur.sound_ms;
-      if (ratio >= 1.15) gains.push(`${ratio.toFixed(1)}× faster on audio`);
+    if (compareData.sound_ms > 0 && baseline.data.sound_ms > 0 && gains.length < 2) {
+      const ratio = baseline.data.sound_ms / compareData.sound_ms;
+      if (ratio >= 1.15) gains.push(`${ratio.toFixed(1)}x faster on audio`);
     }
     if (gains.length) {
       const callout = element("div", "bench-callout");
-      callout.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9 1.5 L3.5 9 H8 L7 14.5 L12.5 7 H8 Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
-      const verb = compareKey === activeDev ? "is active" : "measured";
-      callout.append(document.createTextNode(`${compareLabel} ${verb} — ${gains.join(" and ")} than CPU.`));
+      const verb = compareKey === activeKey ? "is active" : "measured";
+      callout.append(iconSvg("bolt", 16), document.createTextNode(`${compareLabel} ${verb}: ${gains.join(" and ")} than CPU.`));
       children.push(callout);
     }
   }
@@ -2751,14 +2902,15 @@ function renderBenchmark() {
 
   const tbody = document.createElement("tbody");
   for (const [devKey, label] of present) {
-    const rowData = bench[devKey];
-    const isActive = devKey === activeDev;
+    const rowData = rowForKey(devKey);
+    const isActive = devKey === activeKey;
     const tr = document.createElement("tr");
     if (isActive) tr.className = "active";
 
     const devTd = document.createElement("td");
-    const devWrap = element("span", "bench-dev", label);
-    if (isActive) devWrap.append(makePill("Active", "ok"));
+    const devWrap = element("span", "bench-dev");
+    devWrap.append(document.createTextNode(label));
+    if (isActive) devWrap.append(element("span", "bench-active-note", "(active)"));
     devTd.append(devWrap);
     tr.append(devTd);
 
@@ -2781,7 +2933,7 @@ function renderBenchmark() {
     }
 
     const loadVal = rowData.load_s == null || Number.isNaN(Number(rowData.load_s))
-      ? "—"
+      ? "-"
       : `${Number(rowData.load_s).toFixed(2)} s`;
     tr.append(element("td", "", loadVal));
     tbody.append(tr);
@@ -2790,22 +2942,23 @@ function renderBenchmark() {
   wrap.append(table);
   children.push(wrap);
 
-  // Footer with cosine agreement pills
-  const agreements = [];
-  if (bench.npu_agreement != null) {
-    const v = Number(bench.npu_agreement);
-    const tone = v >= 0.98 ? "ok" : v < 0.95 ? "warn" : "muted";
-    agreements.push(makePill(`NPU vs CPU cosine ${v.toFixed(4)}`, tone, true));
-  }
-  if (bench.gpu_agreement != null) {
-    const v = Number(bench.gpu_agreement);
-    const tone = v >= 0.98 ? "ok" : v < 0.95 ? "warn" : "muted";
-    agreements.push(makePill(`GPU vs CPU cosine ${v.toFixed(4)}`, tone, true));
-  }
-  if (agreements.length || bench.measured_at) {
+  // Footer with cosine agreements: plain text when >= 0.95, .badge-warn ONLY when < 0.95 (Rule 06/13).
+  const agreementItems = [];
+  const pushAgreement = (label, rawVal) => {
+    if (rawVal == null) return;
+    const v = Number(rawVal);
+    if (!Number.isFinite(v)) return;
+    const text = `${label} vs CPU cosine ${v.toFixed(4)}`;
+    agreementItems.push(v < 0.95 ? makeBadge(text, "warn") : element("span", "bench-agreement-text", text));
+  };
+  pushAgreement("Intel NPU", bench.npu_agreement ?? bench.npuAgreement);
+  pushAgreement("Intel GPU", bench.intel_gpu_agreement ?? bench.intelGpuAgreement);
+  pushAgreement("GPU", bench.gpu_agreement ?? bench.gpuAgreement);
+
+  if (agreementItems.length || bench.measured_at) {
     const foot = element("div", "bench-foot");
     const leftGroup = element("div", "bench-agreements");
-    leftGroup.append(...agreements);
+    leftGroup.append(...agreementItems);
     foot.append(leftGroup);
     if (bench.measured_at) foot.append(element("span", "", `Measured ${fmtShortDate(bench.measured_at)}`));
     children.push(foot);
@@ -2818,7 +2971,7 @@ function renderRealWorldSpeeds() {
   const doctor = diagDoctor || {};
   const box = $("diag-indexing-speed");
   if (doctor.error) {
-    box.replaceChildren(element("div", "diag-empty", "Unavailable — diagnostic check failed."));
+    box.replaceChildren(element("div", "diag-empty", "Unavailable because the diagnostic check failed."));
     return;
   }
   const tallies = doctor.performance?.tallies || {};
@@ -2854,16 +3007,18 @@ function renderRealWorldSpeeds() {
     track.append(fill);
     const units = Math.round(item.units || 0);
     const unitLabel = one === "s" ? `${units.toLocaleString()} s` : `${units.toLocaleString()} ${units === 1 ? one : many}`;
-    row.append(track, element("span", "speed-val", `${fmtMs(item.ms_per_unit)} avg · ${unitLabel}`));
+    row.append(track, element("span", "speed-val", `${fmtMs(item.ms_per_unit)} avg (${unitLabel})`));
     return row;
   });
   box.replaceChildren(...rows);
 }
 
-function healthCard(title, pill, mainText, detailText, progress = null) {
+// Rule 06: Health cards only render a badge when `badge` is a genuine exception (warn/error).
+function healthCard(title, badge, mainText, detailText, progress = null) {
   const card = element("div", "health-card");
   const top = element("div", "health-top");
-  top.append(element("span", "health-title", title), pill);
+  top.append(element("span", "health-title", title));
+  if (badge) top.append(badge);
   card.append(top, element("div", "health-main", mainText));
   if (progress) {
     const pct = Math.max(0, Math.min(100, progress.pct));
@@ -2888,104 +3043,147 @@ function renderHealthCards() {
   const grid = $("diag-health");
 
   if (doctor.error) {
-    pillsEl.replaceChildren(makePill("Check failed", "err", true));
+    pillsEl.replaceChildren(makeBadge("Check failed", "error"));
     grid.replaceChildren(
-      healthCard("Models", makePill("Unavailable", "err", true), "Unavailable (doctor check failed)", "Retry diagnostics above to verify model files."),
-      healthCard("Intel NPU Runtime", makePill("Unavailable", "err", true), "Unavailable (doctor check failed)", "OpenVINO probe could not run."),
-      healthCard("FFmpeg / FFprobe", makePill("Unavailable", "err", true), "Unavailable (doctor check failed)", "Media tool status unknown."),
-      healthCard("Index Database", makePill("Unavailable", "err", true), "Unavailable (doctor check failed)", "Database health could not be inspected."),
+      healthCard("Models", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "Run Retry diagnostics above to verify model files."),
+      healthCard("OpenVINO runtime", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "OpenVINO probe could not run."),
+      healthCard("FFmpeg and FFprobe", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "Media tool status unknown."),
+      healthCard("Index database", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "Database health could not be inspected."),
     );
     return;
   }
 
-  pillsEl.replaceChildren(makePill(doctor.platform || "Doctor snapshot", "muted"));
-  if (doctor.memory_bytes) pillsEl.append(makePill(`${bytes(doctor.memory_bytes)} RAM`, "muted"));
-  if (doctor.disk_free_bytes) pillsEl.append(makePill(`${bytes(doctor.disk_free_bytes)} free`, "muted"));
+  // Plain metadata summary (no platform/RAM/disk pills, Rule 06)
+  const metaParts = [];
+  if (doctor.platform) metaParts.push(doctor.platform);
+  if (doctor.memory_bytes) metaParts.push(`${bytes(doctor.memory_bytes)} RAM`);
+  if (doctor.disk_free_bytes) metaParts.push(`${bytes(doctor.disk_free_bytes)} free`);
+  pillsEl.replaceChildren(metaParts.length ? element("span", "section-meta-text", metaParts.join(", ")) : document.createTextNode(""));
 
   const npu = doctor.npu || {};
-  const probe = npu.probe || {};
+  const intelGpu = doctor.intel_gpu || {};
+  const npuProbe = npu.probe || {};
+  const gpuProbe = intelGpu.probe || {};
   const gguf = doctor.models?.gguf || {};
-  const npuModels = doctor.models?.intel_npu || {};
+  const ovModels = doctor.models?.intel_npu || {};
   const idx = doctor.index || {};
   const ffmpeg = doctor.tools?.ffmpeg;
   const ffprobe = doctor.tools?.ffprobe;
+  const hasAnyOvHardware = Boolean(npu.detected || intelGpu.detected);
 
   // 1. Models card
   const ggufOk = Boolean(gguf.complete || (gguf.total > 0 && gguf.present >= gguf.total));
-  const npuModelsNeeded = Boolean(npu.detected && probe.available);
-  const npuModelsOk = !npuModelsNeeded || Boolean(npuModels.complete || (npuModels.total > 0 && npuModels.present >= npuModels.total));
-  const modelsOk = ggufOk && npuModelsOk;
+  const npuAvail = Boolean(npu.detected && (npuProbe.npu_available ?? npuProbe.available));
+  const igpuAvail = Boolean(intelGpu.detected && (gpuProbe.gpu_available ?? gpuProbe.available ?? npuProbe.gpu_available));
+  const ovModelsNeeded = npuAvail || igpuAvail;
+  const ovModelsOk = !ovModelsNeeded || Boolean(ovModels.complete || (ovModels.total > 0 && ovModels.present >= ovModels.total));
+  const modelsOk = ggufOk && ovModelsOk;
   const modelsMain = `${gguf.present || 0}/${gguf.total || 0} GGUF`
-    + (npu.detected ? ` · ${npuModels.present || 0}/${npuModels.total || 0} OpenVINO ONNX` : "");
-  const missingList = [...(gguf.missing || []), ...(npu.detected ? (npuModels.missing || []) : [])];
-  const partialList = [...(gguf.partial || []), ...(npu.detected ? (npuModels.partial || []) : [])];
-  let modelsDetail = bytes((gguf.bytes || 0) + (npu.detected ? (npuModels.bytes || 0) : 0)) + " on disk";
+    + (hasAnyOvHardware ? `, ${ovModels.present || 0}/${ovModels.total || 0} OpenVINO ONNX` : "");
+  const missingList = [...(gguf.missing || []), ...(hasAnyOvHardware ? (ovModels.missing || []) : [])];
+  const partialList = [...(gguf.partial || []), ...(hasAnyOvHardware ? (ovModels.partial || []) : [])];
+  let modelsDetail = bytes((gguf.bytes || 0) + (hasAnyOvHardware ? (ovModels.bytes || 0) : 0)) + " on disk";
   if (partialList.length) modelsDetail = `In progress: ${partialList.slice(0, 2).join(", ")}`;
   else if (missingList.length) modelsDetail = `Missing: ${missingList.slice(0, 3).join(", ")}${missingList.length > 3 ? ` (+${missingList.length - 3} more)` : ""}`;
 
   const modelsCard = healthCard(
     "Models",
-    makePill(modelsOk ? "Healthy" : "Incomplete", modelsOk ? "ok" : "warn", true),
+    modelsOk ? null : makeBadge("Incomplete", "warn"),
     modelsMain,
     modelsDetail,
   );
 
-  // 2. Intel NPU Runtime + Blob Cache card
-  let npuPill, npuMain, npuDetail, npuProg = null;
-  if (!npu.detected) {
-    npuPill = makePill("Not present", "muted");
-    npuMain = "No Intel NPU detected";
-    npuDetail = `Using ${doctor.llama_has_gpu ? "GPU / CPU via llama.cpp" : "CPU via llama.cpp"}.`;
-  } else if (probe.available) {
-    const cached = (npu.cached_stages || []).length;
-    const expected = npu.expected_stages_count || 8;
-    const cacheComplete = cached >= expected;
-    npuPill = makePill("Healthy", "ok", true);
-    npuMain = `${probe.npu_name || npu.name} · OpenVINO ${probe.openvino_version || "?"}`;
-    npuProg = { pct: expected ? Math.round((100 * cached) / expected) : 0, warn: !cacheComplete };
-    const missingStages = npu.missing_stages || [];
-    npuDetail = `Blob cache: ${cached}/${expected} stages (${bytes(npu.cache_bytes || 0)})`
-      + (missingStages.length ? ` · uncompiled: ${missingStages.slice(0, 3).join(", ")}` : "");
+  // 2. OpenVINO Runtime card (generalized for BOTH Intel GPU and Intel NPU; no invented stage-count fallback, Rule 19)
+  let ovBadge = null, ovMain = "", ovDetail = "", ovProg = null;
+  if (!hasAnyOvHardware) {
+    ovMain = "No Intel NPU or Intel GPU detected";
+    const vulkanList = Array.isArray(doctor.vulkan_gpus) ? doctor.vulkan_gpus : [];
+    if (vulkanList.length) {
+      const names = vulkanList.map((g) => (typeof g === "string" ? g : g.name)).filter(Boolean);
+      ovDetail = names.length ? `Vulkan GPU: ${names.join(", ")}` : "Using GPU (Vulkan) via llama.cpp.";
+    } else {
+      ovDetail = doctor.llama_has_gpu ? "Using GPU or CPU via llama.cpp." : "Using CPU via llama.cpp.";
+    }
   } else {
-    npuPill = makePill("Unavailable", "warn", true);
-    npuMain = npu.name || "Intel NPU detected";
-    npuDetail = npu.access_error || probe.error || "OpenVINO probe reported NPU unavailable.";
-  }
-  const npuCard = healthCard("Intel NPU Runtime", npuPill, npuMain, npuDetail, npuProg);
+    const hwParts = [];
+    const issueParts = [];
+    if (npu.detected) {
+      const npuLabel = npuProbe.npu_name || npu.name || "Intel NPU";
+      hwParts.push(npuAvail ? `NPU: ${npuLabel}` : `NPU: ${npuLabel} (unavailable)`);
+      if (!npuAvail) issueParts.push(npu.access_error || npuProbe.error || "Intel NPU unavailable");
+    }
+    if (intelGpu.detected) {
+      const igpuLabel = gpuProbe.gpu_name || npuProbe.gpu_name || intelGpu.name || "Intel GPU";
+      hwParts.push(igpuAvail ? `GPU: ${igpuLabel}` : `GPU: ${igpuLabel} (unavailable)`);
+      if (!igpuAvail) {
+        issueParts.push(intelGpu.access_error || gpuProbe.gpu_error || gpuProbe.error || npuProbe.gpu_error || "Intel GPU unavailable");
+      }
+    }
 
-  // 3. FFmpeg / FFprobe card
+    const ovVersion = npuProbe.openvino_version || gpuProbe.openvino_version;
+    ovMain = hwParts.join("; ") + (ovVersion ? ` (OpenVINO ${ovVersion})` : "");
+
+    if (!npuAvail && !igpuAvail) {
+      ovBadge = makeBadge("Unavailable", "warn");
+      ovDetail = issueParts.join("; ") || "OpenVINO probe reported no usable Intel device.";
+    } else {
+      if (issueParts.length) ovBadge = makeBadge("Partial", "warn");
+      // Prefer active device's cache stats when present, otherwise whichever detected device has cache metadata
+      const activeDev = diagLive.activeDevice || doctor.active_device || "";
+      const cacheSrc = (activeDev === "intel-gpu" && intelGpu.detected) ? intelGpu
+        : (activeDev === "npu" && npu.detected) ? npu
+        : (npuAvail ? npu : intelGpu);
+      const cached = Array.isArray(cacheSrc.cached_stages) ? cacheSrc.cached_stages.length : 0;
+      const expected = Number(cacheSrc.expected_stages_count) || 0;
+      const missingStages = Array.isArray(cacheSrc.missing_stages) ? cacheSrc.missing_stages : [];
+      const detailParts = [];
+      if (expected > 0) {
+        ovProg = { pct: Math.round((100 * cached) / expected), warn: cached < expected };
+        detailParts.push(`Compiled cache: ${cached}/${expected} stages (${bytes(cacheSrc.cache_bytes || 0)})`);
+      } else if (cached > 0) {
+        detailParts.push(`Compiled cache: ${cached} stages (${bytes(cacheSrc.cache_bytes || 0)})`);
+      }
+      if (missingStages.length) {
+        detailParts.push(`uncompiled: ${missingStages.slice(0, 3).join(", ")}`);
+      }
+      if (issueParts.length) detailParts.push(issueParts.join("; "));
+      ovDetail = detailParts.join(", ") || "OpenVINO runtime ready.";
+    }
+  }
+  const ovCard = healthCard("OpenVINO runtime", ovBadge, ovMain, ovDetail, ovProg);
+
+  // 3. FFmpeg and FFprobe card
   const mediaOk = Boolean(ffmpeg && ffprobe);
   const mediaPartial = Boolean(ffmpeg || ffprobe) && !mediaOk;
   const mediaCard = healthCard(
-    "FFmpeg & FFprobe",
-    makePill(mediaOk ? "Healthy" : mediaPartial ? "Partial" : "Missing", mediaOk ? "ok" : "warn", true),
-    mediaOk ? "Audio & video indexing enabled" : mediaPartial ? "Partially available" : "Audio & video disabled",
+    "FFmpeg and FFprobe",
+    mediaOk ? null : makeBadge(mediaPartial ? "Partial" : "Missing", "warn"),
+    mediaOk ? "Audio and video indexing enabled" : mediaPartial ? "Partially available" : "Audio and video disabled",
     ffmpeg ? shown(ffmpeg) : "Install FFmpeg to index audio recordings and videos.",
   );
 
-  // 4. Index Database card
-  let idxPill, idxMain, idxDetail;
+  // 4. Index database card
+  let idxBadge = null, idxMain = "", idxDetail = "";
   if (idx.error) {
-    idxPill = makePill("Error", "err", true);
+    idxBadge = makeBadge("Error", "error");
     idxMain = "Could not open index database";
     idxDetail = String(idx.error);
   } else if (!idx.exists) {
-    idxPill = makePill("Not created", "muted");
     idxMain = "No index database yet";
     idxDetail = "Created automatically once you choose folders to index.";
   } else {
     const hasStopped = Boolean(idx.stopped_file?.path);
-    idxPill = makePill(hasStopped ? "Warning" : "Healthy", hasStopped ? "warn" : "ok", true);
-    idxMain = `${bytes(idx.bytes || 0)} · ${idx.vector_source || "empty"}`;
+    if (hasStopped) idxBadge = makeBadge("Warning", "warn");
+    idxMain = `${bytes(idx.bytes || 0)}, ${idx.vector_source || "empty"}`;
     const details = [`${(idx.vectors || 0).toLocaleString()} vectors`];
     if (idx.unfinished_files) details.push(`${idx.unfinished_files.toLocaleString()} long ${idx.unfinished_files === 1 ? "file" : "files"} finishing`);
     if (idx.failed) details.push(`${idx.failed.toLocaleString()} failed`);
     if (hasStopped) details.push(`Watchdog: ${nameOf(idx.stopped_file.path)}`);
-    idxDetail = details.join(" · ");
+    idxDetail = details.join(", ");
   }
-  const indexCard = healthCard("Index Database", idxPill, idxMain, idxDetail);
+  const indexCard = healthCard("Index database", idxBadge, idxMain, idxDetail);
 
-  grid.replaceChildren(modelsCard, npuCard, mediaCard, indexCard);
+  grid.replaceChildren(modelsCard, ovCard, mediaCard, indexCard);
 }
 
 function renderRecentErrors({ metrics }) {
@@ -3001,15 +3199,12 @@ function renderRecentErrors({ metrics }) {
 
   const prevScroll = list.scrollTop;
   const summary = $("diag-errors-summary");
-  summary.replaceChildren(
-    element("span", "", `Recent Errors (${errs.length})`),
-    makePill("Session log", "err", true),
-  );
+  summary.replaceChildren(element("span", "", `Recent errors (${errs.length})`));
   list.replaceChildren(...errs.map((err) => {
     const item = element("div", "diag-err-item");
     item.append(
       element("span", "diag-err-clock", err.clock || "--:--"),
-      makePill(err.source || "app", "muted"),
+      element("span", "diag-err-source", err.source || "app"),
       element("span", "diag-err-msg", err.message || ""),
     );
     return item;
@@ -3017,7 +3212,7 @@ function renderRecentErrors({ metrics }) {
   list.scrollTop = prevScroll;
 }
 
-// MARK: F5 Live Failed & Skipped Files Inspector + 1-Click Retry
+// MARK: Live Failed & Skipped Files Inspector + 1-Click Retry
 
 function openFailedFilesForFolder(folder) {
   issuesTab = "failed";
@@ -3035,6 +3230,7 @@ function openFailedFilesForFolder(folder) {
 async function loadIssues() {
   const seq = ++issuesSeq;
   loadingIssues = true;
+  renderIssuesInspector();
   const rootParam = issuesRoot ? shown(issuesRoot) : null;
   const reqBase = { code: false, limit: 100, offset: 0 };
   if (rootParam) reqBase.root = rootParam;
@@ -3054,7 +3250,6 @@ async function loadIssues() {
       fallback: false,
     };
   } else {
-    // Graceful fallback to doctor snapshot when search-service is unavailable
     const doctor = diagDoctor || {};
     const docFailed = !doctor.error ? (doctor.index?.failed_files || []) : [];
     const docTotal = !doctor.error ? (Number(doctor.index?.failed) || docFailed.length) : 0;
@@ -3177,7 +3372,7 @@ function renderIssuesInspector() {
   if (retryAllBtn) {
     retryAllBtn.hidden = issuesTab !== "failed" || failedTotal === 0;
     retryAllBtn.disabled = retryingAllFailed;
-    retryAllBtn.textContent = retryingAllFailed ? "Retrying…" : (issuesRoot ? "Retry Folder Failed" : "Retry All Failed");
+    retryAllBtn.textContent = retryingAllFailed ? "Retrying" : (issuesRoot ? "Retry folder failed" : "Retry all failed");
   }
 
   if (rootChip && rootLabel) {
@@ -3198,7 +3393,7 @@ function renderIssuesInspector() {
     if (reasonEntries.length) {
       reasonsBar.replaceChildren(...reasonEntries.map(([reason, count]) => {
         const active = issuesReasonFilter === reason;
-        const btn = element("button", "btn-chip" + (active ? " active" : ""), `${reason} (${count.toLocaleString()})`);
+        const btn = element("button", "reason-chip" + (active ? " active" : ""), `${reason} (${count.toLocaleString()})`);
         btn.type = "button";
         btn.setAttribute("aria-pressed", String(active));
         btn.onclick = () => {
@@ -3210,13 +3405,14 @@ function renderIssuesInspector() {
     }
   }
 
-  // Client-side filter by text + reason + folder (when in fallback mode without server root filter)
+  // Bug #4: Match default empty reason to the active tab ("skipped" vs "unreadable")
+  const defaultReason = issuesTab === "skipped" ? "skipped" : "unreadable";
   const q = issuesQuery.trim().toLowerCase();
   const filtered = rawFiles.filter((item) => {
     if (issuesRoot && bucket.fallback && (!item.path || !pathInsideRoot(item.path, issuesRoot))) {
       return false;
     }
-    if (issuesReasonFilter && (item.detail || "unreadable") !== issuesReasonFilter) return false;
+    if (issuesReasonFilter && (item.detail || defaultReason) !== issuesReasonFilter) return false;
     if (q) {
       const hay = `${item.name || ""} ${item.path || ""} ${item.detail || ""} ${item.kind || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -3224,26 +3420,35 @@ function renderIssuesInspector() {
     return true;
   });
 
+  // Rule 06: No routine "None" green pill; only badge failed count as warning, otherwise plain muted text.
   if (pillsSlot) {
     if (total === 0) {
-      pillsSlot.replaceChildren(makePill("None", "ok"));
-    } else if (rawFiles.length < total) {
-      pillsSlot.replaceChildren(makePill(`Showing ${filtered.length} of ${total.toLocaleString()}`, issuesTab === "failed" ? "warn" : "muted"));
-    } else if (filtered.length !== rawFiles.length) {
-      pillsSlot.replaceChildren(makePill(`${filtered.length} matching of ${total.toLocaleString()}`, "muted"));
+      pillsSlot.replaceChildren();
+    } else if (issuesTab === "failed") {
+      const label = rawFiles.length < total
+        ? `Showing ${filtered.length} of ${total.toLocaleString()}`
+        : filtered.length !== rawFiles.length
+          ? `${filtered.length} matching of ${total.toLocaleString()}`
+          : `${total.toLocaleString()} failed`;
+      pillsSlot.replaceChildren(makeBadge(label, "warn"));
     } else {
-      pillsSlot.replaceChildren(makePill(`${total.toLocaleString()} ${total === 1 ? "file" : "files"}`, issuesTab === "failed" ? "warn" : "muted"));
+      const label = rawFiles.length < total
+        ? `Showing ${filtered.length} of ${total.toLocaleString()}`
+        : filtered.length !== rawFiles.length
+          ? `${filtered.length} matching of ${total.toLocaleString()}`
+          : `${total.toLocaleString()} ${total === 1 ? "file" : "files"}`;
+      pillsSlot.replaceChildren(element("span", "section-meta-text", label));
     }
   }
 
   if (loadingIssues && !rawFiles.length) {
-    list.replaceChildren(element("div", "empty", "Loading file issues…"));
+    list.replaceChildren(makeSkeletonRows(3, true));
     return;
   }
 
   if (!filtered.length) {
     const emptyMsg = total === 0
-      ? (issuesTab === "failed" ? "No unreadable files — everything indexed cleanly." : "No skipped files recorded.")
+      ? (issuesTab === "failed" ? "No failed files. Everything indexed cleanly." : "No skipped files recorded.")
       : (bucket.fallback && issuesTab === "skipped"
         ? `${total.toLocaleString()} skipped ${total === 1 ? "file" : "files"} in index (start search service to inspect individual paths).`
         : "No files match the current filter.");
@@ -3251,13 +3456,18 @@ function renderIssuesInspector() {
     return;
   }
 
+  const revealLabel = isWindows ? "Show in Explorer" : "Show in Files";
   const rows = filtered.map((item) => {
-    const row = element("div", "issue-row");
+    const row = element("div", "issue-row" + (item.path ? " row-item clickable" : ""));
     const main = element("div", "issue-main");
     const title = element("div", "issue-title");
     title.append(element("span", "", item.name || (item.path ? nameOf(item.path) : "Unknown file")));
-    if (item.kind) title.append(makePill(item.kind, "muted"));
-    if (item.size > 0) title.append(makePill(bytes(item.size), "muted"));
+
+    // Rule 06: Plain secondary metadata instead of muted kind/size pills.
+    const metaParts = [];
+    if (item.kind) metaParts.push(item.kind);
+    if (item.size > 0) metaParts.push(bytes(item.size));
+    if (metaParts.length) title.append(element("span", "issue-meta", metaParts.join(", ")));
     main.append(title);
 
     if (item.path) {
@@ -3265,23 +3475,34 @@ function renderIssuesInspector() {
       pEl.title = shown(item.path);
       main.append(pEl);
     }
-    const reasonText = item.detail || (issuesTab === "failed" ? "unreadable" : "skipped");
+    const reasonText = item.detail || defaultReason;
     main.append(element("div", "issue-reason" + (issuesTab === "skipped" ? " skipped" : ""), reasonText));
 
     const actions = element("div", "issue-actions");
     if (item.path) {
-      const revealBtn = element("button", "btn-compact", "Reveal");
+      const revealFile = () => { clearProblem(); invoke("reveal", { path: item.path }).catch(fail); };
+      // Rule 08: Full-row click reveals file while keeping explicit action buttons on the right.
+      row.onclick = (event) => {
+        if (event.target.closest("button") || hasTextSelection()) return;
+        revealFile();
+      };
+      const revealBtn = element("button", "btn btn-sm", revealLabel);
       revealBtn.type = "button";
-      revealBtn.title = isWindows ? "Show in Explorer" : "Show in Files";
-      revealBtn.onclick = () => { clearProblem(); invoke("reveal", { path: item.path }).catch(fail); };
+      revealBtn.onclick = (event) => {
+        event.stopPropagation();
+        revealFile();
+      };
       actions.append(revealBtn);
     }
     if (issuesTab === "failed" && item.path) {
       const busy = retryingFilePaths.has(item.path) || retryingAllFailed;
-      const retryBtn = element("button", "btn-compact", busy ? "Retrying…" : "Retry");
+      const retryBtn = element("button", "btn btn-sm", busy ? "Retrying" : "Retry file");
       retryBtn.type = "button";
       retryBtn.disabled = busy;
-      retryBtn.onclick = () => retrySingleFile(item.path);
+      retryBtn.onclick = (event) => {
+        event.stopPropagation();
+        retrySingleFile(item.path);
+      };
       actions.append(retryBtn);
     }
     row.append(main, actions);
@@ -3312,7 +3533,7 @@ $("diag-issues-root-clear")?.addEventListener("click", () => {
 
 $("diag-retry-all-failed")?.addEventListener("click", () => retryAllFailedFiles({ all: false }));
 
-// MARK: Upgraded Live-Tailing Log Viewer
+// MARK: Live-Tailing Log Viewer
 
 function syncLogSelectorOptions() {
   const select = $("diag-log-select");
@@ -3395,7 +3616,7 @@ function renderLogTail(force = false) {
   } else if (!entry || !entry.exists || !(entry.tail || []).length) {
     emptyText = `(${selected} is empty or not created yet)`;
     isEmpty = true;
-    meta.textContent = entry?.exists ? `0 lines · ${bytes(entry.bytes || 0)}` : "Not created yet";
+    meta.textContent = entry?.exists ? `0 lines, ${bytes(entry.bytes || 0)}` : "Not created yet";
   } else {
     rawLines = entry.tail;
   }
@@ -3407,7 +3628,7 @@ function renderLogTail(force = false) {
     const suffix = (logLevelFilter !== "all" || logSearchQuery.trim())
       ? `${matchCount} matching of ${totalCount} ${totalCount === 1 ? "line" : "lines"}`
       : `${totalCount} ${totalCount === 1 ? "line" : "lines"}`;
-    meta.textContent = `${suffix} · ${bytes(entry.bytes || 0)}`;
+    meta.textContent = `${suffix}, ${bytes(entry.bytes || 0)}`;
     if (!matchCount) {
       emptyText = "(No log lines match the current filter)";
       isEmpty = true;
@@ -3524,7 +3745,7 @@ $("diag-copy-log").onclick = async () => {
     const filtered = filterLogLines(lines).map((item) => item.line);
     if (!filtered.length) return;
     await copyTextNative(filtered.join("\n"));
-    showDiagFeedback("Redacted log copied!", "ok");
+    showDiagFeedback("Redacted log copied", "ok");
   } catch (error) {
     fail(error);
   } finally {
@@ -3532,19 +3753,13 @@ $("diag-copy-log").onclick = async () => {
   }
 };
 
-// MARK: Diagnostics Toolbar Actions
+// MARK: Diagnostics Toolbar & Card Header Actions
 
 $("diag-health-check")?.addEventListener("click", () => {
   clearProblem();
   loadDiagnostics(true, { fromHealthCheck: true });
   pollMetricsOnce();
 });
-
-$("diag-refresh").onclick = () => {
-  clearProblem();
-  loadDiagnostics(true);
-  pollMetricsOnce();
-};
 
 $("diag-retry-doctor").onclick = () => {
   clearProblem();
@@ -3559,7 +3774,7 @@ $("diag-copy").onclick = async () => {
   $("diag-copy").disabled = true;
   try {
     await invoke("copy_diagnostics", { includeLogs, refresh: false });
-    showDiagFeedback("Diagnostics copied!", "ok");
+    showDiagFeedback("Diagnostics copied", "ok");
   } catch (error) {
     fail(error);
   } finally {
@@ -3590,7 +3805,7 @@ async function triggerRerunBenchmark() {
   syncBenchmarkButton();
   try {
     await invoke("rerun_speed_check");
-    showDiagFeedback("Benchmark running…", "ok", true);
+    showDiagFeedback("Benchmark running", "ok", true);
   } catch (error) {
     diagLive.speedChecking = false;
     info.speed_checking = false;
@@ -3674,8 +3889,8 @@ function countsText(kinds) {
     part(kinds.doc, "document", "documents"),
     part(kinds.audio, "recording", "recordings"),
     part(kinds.video, "video", "videos"),
-    part(kinds.code, "file of code", "files of code"),
-  ].filter(Boolean).join(" · ");
+    part(kinds.code, "code file", "code files"),
+  ].filter(Boolean).join(", ");
 }
 
 /// Sizes the way file managers count them: "62 KB", "2.1 MB".
@@ -3732,52 +3947,40 @@ function element(tag, className, text) {
 
 // MARK: Start & Events
 
-async function refresh() {
-  info = await invoke("settings_info");
-  initialized = true;
-  const checking = info.speed_checking !== undefined ? Boolean(info.speed_checking) : Boolean(info.state?.measuring);
-  info.speed_checking = checking;
-  diagLive.speedChecking = checking;
-  if (!checking && info.state?.model?.state === "ready") deviceSwitching = false;
-  if (info.activeDevice !== undefined) diagLive.activeDevice = info.activeDevice;
-  if (info.devicePreference !== undefined) diagLive.devicePreference = info.devicePreference;
-  if (info.hasIntelNpu !== undefined) diagLive.hasIntelNpu = Boolean(info.hasIntelNpu);
-  if (info.state) diagLive.status = info.state;
-
-  renderGeneral();
-  renderStatus();
-  renderFolders();
-  renderFields();
-  renderStorage();
-  renderCode();
-  if (activeTab === "folders") loadSummaries();
-  if (activeTab === "code") loadCodeSummaries();
-  if (activeTab === "storage") loadBreakdown();
-  if (activeTab === "diagnostics") {
-    renderDiagnosticsLive();
+function syncDeviceSwitchingFromState(isChecking, modelState, activeDevice) {
+  if (!deviceSwitching) return;
+  if (isChecking || modelState === "downloading" || isOpenVinoSetupState(modelState)) {
+    deviceSwitchSawBusy = true;
+    return;
+  }
+  if (modelState === "failed") {
+    deviceSwitching = false;
+    deviceSwitchSawBusy = false;
+    deviceSwitchTarget = null;
+    return;
+  }
+  // Bug #13c: Only clear deviceSwitching once we observed the busy cycle or the active device settled to our target.
+  const targetMatched = Boolean(deviceSwitchTarget && deviceSwitchTarget !== "auto" && activeDevice === deviceSwitchTarget);
+  if (modelState === "ready" && (deviceSwitchSawBusy || targetMatched)) {
+    deviceSwitching = false;
+    deviceSwitchSawBusy = false;
+    deviceSwitchTarget = null;
   }
 }
 
-// Back from the code folders window (or anything else that changed the settings): shown as they are now.
-window.addEventListener("focus", () => {
-  refresh().catch(() => {});
-  if (canPollMetrics()) startMetricsPolling(true);
-});
-
-// Indexing as it goes, and what's indexed under each folder at most every two seconds.
-tauri.event.listen("state", ({ payload }) => {
-  if (!initialized) return;
+function applyStateEvent(payload) {
   const before = info.state || {};
   info.state = payload || {};
   diagLive.status = info.state;
+  const isChecking = info.state.measuring !== undefined ? Boolean(info.state.measuring) : Boolean(info.speed_checking);
   if (info.state.measuring !== undefined) {
-    const isChecking = Boolean(info.state.measuring);
     diagLive.speedChecking = isChecking;
     info.speed_checking = isChecking;
   }
-  if (!info.state.measuring && info.state.model?.state === "ready" && deviceSwitching) {
-    deviceSwitching = false;
-    renderDeviceInfo(false);
+  const wasSwitching = deviceSwitching;
+  syncDeviceSwitchingFromState(isChecking, info.state.model?.state, info.activeDevice || diagLive.activeDevice);
+  if (wasSwitching !== deviceSwitching) {
+    renderDeviceInfo(deviceSwitching);
   }
 
   renderStatus();
@@ -3791,7 +3994,7 @@ tauri.event.listen("state", ({ payload }) => {
   const becameIdle = before.activity !== "idle" && info.state.activity === "idle";
   if (modelBecameReady || becameIdle) {
     refresh().catch(() => {});
-    if (activeTab === "storage" || activeTab === "diagnostics") loadBreakdown();
+    if (activeTab === "storage") loadBreakdown();
     if (activeTab === "diagnostics") loadIssues();
   }
 
@@ -3801,10 +4004,72 @@ tauri.event.listen("state", ({ payload }) => {
   if (load && !summariesTimer) {
     summariesTimer = setTimeout(() => { summariesTimer = null; load(); }, 2000);
   }
+}
+
+async function refresh() {
+  const seq = ++refreshSeq;
+  const nextInfo = await invoke("settings_info");
+  if (seq !== refreshSeq) return; // Bug #13a: discard stale out-of-order settings_info response
+
+  const wasInitialized = initialized;
+  info = nextInfo || {};
+  initialized = true;
+
+  // Bug #13b: replay any live "state" event buffered before initial settings_info resolved
+  if (!wasInitialized && bufferedStateEvent) {
+    const buffered = bufferedStateEvent;
+    bufferedStateEvent = null;
+    info.state = buffered;
+  }
+
+  const checking = info.speed_checking !== undefined ? Boolean(info.speed_checking) : Boolean(info.state?.measuring);
+  info.speed_checking = checking;
+  diagLive.speedChecking = checking;
+  syncDeviceSwitchingFromState(checking, info.state?.model?.state, info.activeDevice);
+
+  if (info.activeDevice !== undefined) diagLive.activeDevice = info.activeDevice;
+  if (info.activeBackend !== undefined) diagLive.activeBackend = info.activeBackend;
+  if (info.devicePreference !== undefined) diagLive.devicePreference = info.devicePreference;
+  if (info.hasIntelNpu !== undefined) diagLive.hasIntelNpu = Boolean(info.hasIntelNpu);
+  if (info.hasIntelGpu !== undefined) diagLive.hasIntelGpu = Boolean(info.hasIntelGpu);
+  if (info.hasVulkanGpu !== undefined) diagLive.hasVulkanGpu = Boolean(info.hasVulkanGpu);
+  if (info.usesOpenVino !== undefined) diagLive.usesOpenVino = Boolean(info.usesOpenVino);
+  if (Array.isArray(info.availableDevices)) diagLive.availableDevices = info.availableDevices;
+  if (info.state) diagLive.status = info.state;
+
+  renderGeneral();
+  renderStatus();
+  renderFolders();
+  renderFields();
+  renderStorage();
+  renderCode();
+  if (activeTab === "folders") loadSummaries();
+  if (activeTab === "code") loadCodeSummaries();
+  if (activeTab === "storage") loadBreakdown();
+  if (activeTab === "diagnostics" && diagDoctorLoaded) {
+    renderDiagnosticsLive();
+  }
+}
+
+// Back from the code folders window (or anything else that changed the settings): shown as they are now.
+window.addEventListener("focus", () => {
+  refresh().catch(() => {});
+  if (canPollMetrics()) startMetricsPolling(true);
+});
+
+// Indexing as it goes, and what's indexed under each folder at most every two seconds.
+tauri.event.listen("state", ({ payload }) => {
+  if (!initialized) {
+    bufferedStateEvent = payload || {};
+    return;
+  }
+  applyStateEvent(payload);
 });
 
 tauri.event.listen("speed", ({ payload }) => {
   deviceSwitching = false;
+  deviceSwitchSawBusy = false;
+  deviceSwitchTarget = null;
   diagLive.speedChecking = false;
   info.speed_checking = false;
   if (info.state) info.state.measuring = false;
@@ -3814,7 +4079,7 @@ tauri.event.listen("speed", ({ payload }) => {
     showDiagFeedback("Benchmark failed", "error");
     fail(`Benchmark failed: ${payload.error}`);
   } else {
-    showDiagFeedback("Benchmark updated!", "ok");
+    showDiagFeedback("Benchmark updated", "ok");
   }
   refresh().catch(() => {});
   if (activeTab === "diagnostics" || diagDoctorLoaded) {
@@ -3822,19 +4087,36 @@ tauri.event.listen("speed", ({ payload }) => {
   }
 });
 
+// Support switching tabs when open_settings({ tab }) focuses an already-open Settings window.
+tauri.event.listen("settings-tab", ({ payload }) => {
+  const tab = typeof payload === "string" ? payload : payload?.tab;
+  if (tab) showTab(tab);
+});
+
+window.addEventListener("hashchange", () => {
+  const hashTab = location.hash.replace(/^#/, "").trim();
+  if (hashTab) showTab(hashTab);
+});
+
 async function start() {
+  const asked = new URLSearchParams(location.search).get("tab") || location.hash.replace(/^#/, "").trim();
+  applyVisibleTab(asked || "general", false);
+  if (activeTab === "diagnostics") renderDiagnosticsSkeleton();
   try {
     await refresh();
   } catch (error) {
-    fail(`Couldn't load settings: ${error}`);
+    fail(`Could not load settings: ${error}`);
   }
   // Debug runs (--debug-settings): the page is up.
   if (info.debug) {
     invoke("debug_report", { report: { settings: true, hotkey: info.hotkey, openAtLogin: info.openAtLogin,
                                        canOpenAtLogin: info.canOpenAtLogin, folders: info.folders } }).catch(() => {});
   }
-  const asked = new URLSearchParams(location.search).get("tab");   // dev snapshots: ?tab=folders
-  showTab(asked || "general");
+  if (activeTab === "diagnostics") {
+    if (!diagDoctorLoaded && !loadingDoctor) loadDiagnostics(false);
+    loadIssues();
+    startMetricsPolling(true);
+  }
 }
 
 start();

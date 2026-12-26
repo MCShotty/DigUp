@@ -217,9 +217,6 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
         }
         if let currentTask {
             currentTask.cancel()
-            #if canImport(FoundationNetworking)
-            SharedSessionRouter.shared.unregister(task: currentTask)
-            #endif
         }
         #if !canImport(FoundationNetworking)
         currentSession?.invalidateAndCancel()
@@ -380,7 +377,7 @@ public final class FileFetcher: NSObject, URLSessionDataDelegate, @unchecked Sen
 /// Single shared `URLSession` for process lifetime on `FoundationNetworking` (Linux/Windows).
 /// Freeing a session makes libcurl drop connections and can trigger `_MultiHandle deallocated with non-zero retain count`
 /// on Debian 13 / Ubuntu 26.04, while allocating a new session per attempt leaked sessions and queues across retries.
-private final class SharedSessionRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class SharedSessionRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = SharedSessionRouter()
 
     private let lock = NSLock()
@@ -404,8 +401,8 @@ private final class SharedSessionRouter: NSObject, URLSessionDataDelegate, @unch
         lock.withLock { handlers[task.taskIdentifier] = fetcher }
     }
 
-    func unregister(task: URLSessionTask) {
-        _ = lock.withLock { handlers.removeValue(forKey: task.taskIdentifier) }
+    func hasHandler(for task: URLSessionTask) -> Bool {
+        lock.withLock { handlers[task.taskIdentifier] != nil }
     }
 
     private func handler(for task: URLSessionTask) -> FileFetcher? {
@@ -418,7 +415,7 @@ private final class SharedSessionRouter: NSObject, URLSessionDataDelegate, @unch
             fetcher.urlSession(session, task: task, willPerformHTTPRedirection: response,
                                newRequest: request, completionHandler: completionHandler)
         } else {
-            completionHandler(request)
+            completionHandler(nil)
         }
     }
 

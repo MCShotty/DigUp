@@ -65,14 +65,15 @@ final class Watchdog: @unchecked Sendable {
             while true {
                 Thread.sleep(forTimeInterval: 1)
                 let nowAwake = Self.awakeUptime()
-                let nowReading = Indexer.nowReading
+                let nowReading = Indexer.readingState
                 let nowCommitting = Indexer.nowCommitting
                 let currentFootprint = Self.footprint()
 
                 if let nowReading {
                     if readingTracked?.path != nowReading.path || readingTracked?.since != nowReading.since {
                         let initial = min(1.0, max(0.0, Date().timeIntervalSince(nowReading.since)))
-                        readingTracked = (nowReading.path, nowReading.since, nowAwake - initial, currentFootprint ?? 0)
+                        let baseFootprint = nowReading.baselineFootprint ?? currentFootprint ?? 0
+                        readingTracked = (nowReading.path, nowReading.since, nowAwake - initial, baseFootprint)
                     }
                 } else {
                     readingTracked = nil
@@ -92,7 +93,8 @@ final class Watchdog: @unchecked Sendable {
                     // blame the reading file rather than the innocent committing batch.
                     let blamedPath: String?
                     if let reading = readingTracked, committingTracked != nil,
-                       footprint > reading.baseFootprint &+ (256 << 20) {
+                       footprint > reading.baseFootprint,
+                       footprint - reading.baseFootprint > (256 << 20) {
                         blamedPath = reading.path
                     } else {
                         blamedPath = committingTracked?.path ?? readingTracked?.path ?? Indexer.activeFile?.path
@@ -117,7 +119,7 @@ final class Watchdog: @unchecked Sendable {
         MediaExtractorControl.terminateActive()
         EmbeddingWorker.terminateActive()
         StoppedFile(path: path, why: why).write(to: note)
-        // Write watchdog error directly without acquiring `emitLock`, which a wedged thread could be holding.
+        // Write watchdog error lock-free via ProtocolOutput so a wedged thread holding ProtocolOutput.lock cannot block exit.
         let message = "watchdog: \(why): \(path ?? "no file being read")"
         ProtocolOutput.writeUnblockedError(message: message)
         #if os(Windows)

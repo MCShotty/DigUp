@@ -340,8 +340,8 @@ impl Status {
         if model["state"] == "downloading" {
             return Some(format!("Downloading model · {}%", (fraction(model) * 100.0) as u64));
         }
-        if model["state"] == "npu_setup" {
-            return Some("Setting up Intel NPU…".into());
+        if matches!(model["state"].as_str(), Some("npu_setup" | "openvino_setup")) {
+            return Some(format!("Setting up {}…", openvino_setup_label(model)));
         }
         let (_, _, pending) = self.effective_counts();
         if self.paused && pending > 0 {
@@ -387,7 +387,9 @@ impl Status {
             Some("downloading") => {
                 return Some(format!("Matching words only until the model has downloaded ({}%)", (fraction(model) * 100.0) as u64))
             }
-            Some("npu_setup") => return Some("Matching words only while Intel NPU is being set up".into()),
+            Some("npu_setup" | "openvino_setup") => {
+                return Some(format!("Matching words only while {} is being set up", openvino_setup_label(model)))
+            }
             Some("waiting" | "failed") => return Some("Matching words only: the model isn't downloaded".into()),
             _ => {}
         }
@@ -451,11 +453,24 @@ impl Status {
     }
 }
 
+fn openvino_setup_label(model: &Value) -> &str {
+    if let Some(hw) = model["hardware"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return hw;
+    }
+    if model["state"].as_str() == Some("openvino_setup") {
+        return "OpenVINO";
+    }
+    if model["message"].as_str().is_some_and(|m| m.contains("Intel NPU")) {
+        return "Intel NPU";
+    }
+    "OpenVINO"
+}
+
 /// While the model isn't there, how its download goes.
 fn download_line(model: &Value) -> Option<String> {
     match model["state"].as_str()? {
         "downloading" => Some(format!("Downloading the model · {}%", (fraction(model) * 100.0) as u64)),
-        "npu_setup" => Some("Setting up Intel NPU…".into()),
+        "npu_setup" | "openvino_setup" => Some(format!("Setting up {}…", openvino_setup_label(model))),
         "checking" => Some("Checking the model download…".into()),
         "waiting" => Some("Model download: waiting for the network".into()),
         "failed" => Some("⚠︎ The model download stopped".into()),
@@ -692,5 +707,26 @@ mod tests {
         assert_eq!(number(999), "999");
         assert_eq!(number(1000), "1,000");
         assert_eq!(number(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn openvino_setup_labels_adapt_to_hardware() {
+        let status = Status::default();
+        let igpu = json!({"state": "npu_setup", "hardware": "Intel GPU"});
+        assert_eq!(status.line(true, &igpu), "Setting up Intel GPU…");
+        assert_eq!(status.badge(&igpu).as_deref(), Some("Setting up Intel GPU…"));
+        assert_eq!(status.caveat(&igpu).as_deref(), Some("Matching words only while Intel GPU is being set up"));
+        assert!(status.busy(&igpu));
+
+        let both = json!({"state": "npu_setup", "hardware": "Intel NPU & GPU"});
+        assert_eq!(status.line(true, &both), "Setting up Intel NPU & GPU…");
+
+        let generic = json!({"state": "openvino_setup"});
+        assert_eq!(status.line(true, &generic), "Setting up OpenVINO…");
+        assert_eq!(status.badge(&generic).as_deref(), Some("Setting up OpenVINO…"));
+        assert_eq!(status.caveat(&generic).as_deref(), Some("Matching words only while OpenVINO is being set up"));
+
+        let unlabeled = json!({"state": "npu_setup"});
+        assert_eq!(status.line(true, &unlabeled), "Setting up OpenVINO…");
     }
 }

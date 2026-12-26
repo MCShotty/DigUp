@@ -100,8 +100,9 @@ public struct WorkerConfig: Sendable {
         return config
     }
 
-    /// The native OpenVINO Intel NPU Python worker in `folder` (`worker/intel-npu` or bundled `npu-worker`).
-    public static func intelNPU(_ folder: URL, model: URL, cacheDir: URL? = nil) throws -> WorkerConfig {
+    /// The native OpenVINO Intel NPU/GPU Python worker in `folder` (`worker/intel-npu` or bundled `npu-worker`).
+    public static func intelNPU(_ folder: URL, model: URL, cacheDir: URL? = nil,
+                                device: String? = nil) throws -> WorkerConfig {
         if IntelNPU.samePath(folder, IntelNPU.installedWorkerDirectory),
            IntelNPU.scriptSyncNeeded(in: folder) {
             try? IntelNPUBootstrap.syncWorkerScriptLocked(into: folder)
@@ -118,13 +119,16 @@ public struct WorkerConfig: Sendable {
         if let cacheDir {
             arguments += ["--cache-dir", cacheDir.path]
         }
+        if let rawDevice = device?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDevice.isEmpty {
+            arguments += ["--device", rawDevice]
+        }
         return WorkerConfig(executable: python, arguments: arguments)
     }
 
     /// Backwards-compatible overload ignoring legacy `dispatchLibDir`.
     public static func intelNPU(_ folder: URL, model: URL, cacheDir: URL? = nil,
                                 dispatchLibDir: String?) throws -> WorkerConfig {
-        try intelNPU(folder, model: model, cacheDir: cacheDir)
+        try intelNPU(folder, model: model, cacheDir: cacheDir, device: nil)
     }
 
     /// $DIGUP_WORKER_DIR: a worker folder to use instead of the built-in runtime (mlx-vlm for evals: `worker`).

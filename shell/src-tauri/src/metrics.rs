@@ -18,7 +18,7 @@ const ACTIVE_RATE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 struct SearchSample {
-    embed_ms: u64,
+    embed_ms: Option<u64>,
     search_ms: u64,
     total_ms: u64,
     wall_ms: u64,
@@ -38,6 +38,7 @@ struct ErrorEntry {
     source: String,
     message: String,
     clock: String,
+    count: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -97,9 +98,15 @@ impl Metrics {
     }
 
     pub fn record_search(&mut self, reply: &Value, wall_ms: u64) {
-        let embed_ms = reply.pointer("/ms/embed").and_then(Value::as_u64).unwrap_or(0);
-        let search_ms = reply.pointer("/ms/search").and_then(Value::as_u64).unwrap_or(wall_ms);
-        let total_ms = if reply.get("ms").is_some() { embed_ms + search_ms } else { wall_ms };
+        let embed_ms = reply.pointer("/ms/embed").and_then(Value::as_u64);
+        let raw_search_ms = reply.pointer("/ms/search").and_then(Value::as_u64);
+        let search_ms = raw_search_ms.unwrap_or(wall_ms);
+        let total_ms = match (embed_ms, raw_search_ms) {
+            (Some(embed), Some(search)) => embed.saturating_add(search),
+            (Some(embed), None) => wall_ms.max(embed),
+            (None, Some(search)) => search,
+            (None, None) => wall_ms,
+        };
         let meaning = reply.get("meaning").and_then(Value::as_bool).unwrap_or(false);
         let hits = reply.get("hits").and_then(Value::as_array).map_or(0, Vec::len);
         self.total_searches += 1;
@@ -235,14 +242,27 @@ impl Metrics {
     }
 
     fn push_error(&mut self, source: &str, message: &str) {
+        let clock = crate::hours::clock(crate::hours::now());
+        if let Some(pos) = self
+            .recent_errors
+            .iter()
+            .position(|entry| entry.source == source && entry.message == message)
+        {
+            if let Some(mut existing) = self.recent_errors.remove(pos) {
+                existing.count = existing.count.saturating_add(1);
+                existing.clock = clock;
+                self.recent_errors.push_back(existing);
+                return;
+            }
+        }
         if self.recent_errors.len() >= MAX_RECENT_ERRORS {
             self.recent_errors.pop_front();
         }
-        let clock = crate::hours::clock(crate::hours::now());
         self.recent_errors.push_back(ErrorEntry {
             source: source.to_string(),
             message: message.to_string(),
             clock,
+            count: 1,
         });
     }
 
@@ -327,7 +347,7 @@ impl Metrics {
 
         let last_search = self.searches.back().map(|s| {
             json!({
-                "embedMs": s.embed_ms,
+                "embedMs": s.embed_ms.unwrap_or(0),
                 "searchMs": s.search_ms,
                 "totalMs": s.total_ms,
                 "wallMs": s.wall_ms,
@@ -337,7 +357,12 @@ impl Metrics {
         });
         let totals: Vec<u64> = self.searches.iter().map(|s| s.total_ms).collect();
         let walls: Vec<u64> = self.searches.iter().map(|s| s.wall_ms).collect();
-        let embeds: Vec<u64> = self.searches.iter().filter(|s| s.meaning).map(|s| s.embed_ms).collect();
+        let embeds: Vec<u64> = self
+            .searches
+            .iter()
+            .filter(|s| s.meaning)
+            .filter_map(|s| s.embed_ms)
+            .collect();
         let skip = self.searches.len().saturating_sub(MAX_LATENCY_HISTORY);
         let latency_history: Vec<Value> = self
             .searches
@@ -347,7 +372,7 @@ impl Metrics {
                 json!({
                     "totalMs": s.total_ms,
                     "wallMs": s.wall_ms,
-                    "embedMs": s.embed_ms,
+                    "embedMs": s.embed_ms.unwrap_or(0),
                     "meaning": s.meaning,
                 })
             })
@@ -386,7 +411,7 @@ impl Metrics {
             .recent_errors
             .iter()
             .rev()
-            .map(|e| json!({"source": e.source, "message": e.message, "clock": e.clock}))
+            .map(|e| json!({"source": e.source, "message": e.message, "clock": e.clock, "count": e.count}))
             .collect();
 
         json!({
@@ -423,11 +448,14 @@ impl Metrics {
 }
 
 /// Synthesizes structured health check cards (`checks`) for `diagnostics_info` with actionable remediation IDs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_health_checks(
     status: &Value,
     doctor: &Value,
     metrics: &Value,
     has_npu: bool,
+    has_intel_gpu: bool,
+    speed_checking: bool,
     device_pref: &str,
     active_device: Option<&str>,
 ) -> Vec<Value> {
@@ -442,7 +470,7 @@ pub fn build_health_checks(
             "status": "ok",
             "summary": "Models downloaded and verified",
         }),
-        "downloading" | "checking" | "npu_setup" => json!({
+        "downloading" | "checking" | "npu_setup" | "openvino_setup" => json!({
             "id": "model",
             "label": "Embedding Model",
             "status": "warn",
@@ -525,7 +553,9 @@ pub fn build_health_checks(
 
     // 3. Index health
     let doctor_err = doctor.get("error").and_then(Value::as_str);
-    let failed_count = doctor.pointer("/index/failed").and_then(Value::as_u64).unwrap_or(0);
+    let main_failed = doctor.pointer("/index/failed").and_then(Value::as_u64).unwrap_or(0);
+    let code_failed = doctor.pointer("/code_index/failed").and_then(Value::as_u64).unwrap_or(0);
+    let failed_count = main_failed.saturating_add(code_failed);
     let missing_count = status.get("missing").and_then(Value::as_array).map_or(0, Vec::len);
     let unreadable_count = status.get("unreadable").and_then(Value::as_array).map_or(0, Vec::len);
     let index_check = if let Some(err) = doctor_err {
@@ -584,16 +614,82 @@ pub fn build_health_checks(
     let has_bench = doctor
         .pointer("/performance/benchmark")
         .and_then(Value::as_object)
-        .is_some_and(|b| b.contains_key("npu") || b.contains_key("gpu") || b.contains_key("cpu"));
-    let npu_probe_avail = doctor.pointer("/npu/probe/available").and_then(Value::as_bool);
-    let npu_probe_err = doctor.pointer("/npu/probe/error").and_then(Value::as_str);
-    let hardware_check = if has_npu && device_pref == "npu" && npu_probe_avail == Some(false) {
+        .is_some_and(|b| {
+            b.contains_key("npu")
+                || b.contains_key("intel_gpu")
+                || b.contains_key("gpu")
+                || b.contains_key("cpu")
+        });
+    let npu_probe_avail = doctor
+        .pointer("/npu/probe/npu_available")
+        .and_then(Value::as_bool)
+        .or_else(|| doctor.pointer("/npu/probe/available").and_then(Value::as_bool));
+    let npu_probe_err = doctor
+        .pointer("/npu/probe/error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let igpu_probe_avail = doctor
+        .pointer("/intel_gpu/probe/gpu_available")
+        .and_then(Value::as_bool)
+        .or_else(|| doctor.pointer("/intel_gpu/probe/available").and_then(Value::as_bool))
+        .or_else(|| doctor.pointer("/npu/probe/gpu_available").and_then(Value::as_bool));
+    let igpu_access_err = doctor
+        .pointer("/intel_gpu/access_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let igpu_probe_err = doctor
+        .pointer("/intel_gpu/probe/gpu_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            doctor
+                .pointer("/intel_gpu/probe/error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            doctor
+                .pointer("/npu/probe/gpu_error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or(igpu_access_err);
+    let hardware_check = if doctor_err.is_some() {
+        json!({
+            "id": "hardware",
+            "label": "Compute Hardware",
+            "status": "warn",
+            "summary": "Hardware benchmark status unavailable while diagnostic probe failed",
+        })
+    } else if speed_checking {
+        json!({
+            "id": "hardware",
+            "label": "Compute Hardware",
+            "status": "warn",
+            "summary": "Hardware benchmark is currently running…",
+        })
+    } else if has_npu && device_pref == "npu" && npu_probe_avail == Some(false) {
         json!({
             "id": "hardware",
             "label": "Compute Hardware",
             "status": "err",
             "summary": npu_probe_err.map(redact_paths).unwrap_or_else(|| "Intel NPU runtime unavailable".into()),
             "action": "retry_model",
+        })
+    } else if device_pref == "intel-gpu" && (igpu_probe_avail == Some(false) || (!has_intel_gpu && igpu_probe_avail != Some(true))) {
+        json!({
+            "id": "hardware",
+            "label": "Compute Hardware",
+            "status": "err",
+            "summary": igpu_probe_err.map(redact_paths).unwrap_or_else(|| "Intel GPU OpenVINO runtime unavailable".into()),
+            "action": "retry_model",
+        })
+    } else if let Some(access_err) = igpu_access_err {
+        json!({
+            "id": "hardware",
+            "label": "Compute Hardware",
+            "status": "warn",
+            "summary": redact_paths(access_err),
         })
     } else if !has_bench {
         json!({
@@ -673,16 +769,49 @@ pub fn basename(path: &str) -> String {
     path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path).to_string()
 }
 
-/// Redacts the local user's home directory path (e.g. `C:\Users\alice`, `C:\\Users\\alice`, or `/home/alice`) to `~`
-/// so diagnostic reports and copied logs are safe to paste into GitHub issues or chat.
-pub fn redact_paths(text: &str) -> String {
-    let home = std::env::var("USERPROFILE")
+fn current_home_dir() -> Option<String> {
+    std::env::var("USERPROFILE")
         .ok()
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|v| !v.is_empty()));
-    match home {
+        .or_else(|| std::env::var("HOME").ok().filter(|v| !v.is_empty()))
+}
+
+/// Redacts the local user's home directory path (e.g. `C:\Users\alice`, `C:\\Users\\alice`, `\/home\/alice`, or
+/// `/home/alice`) to `~` so diagnostic reports and copied logs are safe to paste into GitHub issues or chat.
+pub fn redact_paths(text: &str) -> String {
+    match current_home_dir() {
         Some(home) => redact_home(text, &home, cfg!(windows)),
         None => text.to_string(),
+    }
+}
+
+/// Recursively redacts all string values AND object keys inside a JSON `Value` before serialization so double-escaped
+/// JSON paths never leak PII when exporting `.json` diagnostics.
+pub fn redact_value(value: &mut Value) {
+    if let Some(home) = current_home_dir() {
+        redact_value_with_home(value, &home, cfg!(windows));
+    }
+}
+
+fn redact_value_with_home(value: &mut Value, home: &str, case_insensitive: bool) {
+    match value {
+        Value::String(s) => {
+            *s = redact_home(s, home, case_insensitive);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value_with_home(item, home, case_insensitive);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (k, mut v) in entries {
+                let redacted_key = redact_home(&k, home, case_insensitive);
+                redact_value_with_home(&mut v, home, case_insensitive);
+                map.insert(redacted_key, v);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -691,25 +820,27 @@ fn redact_home(text: &str, home: &str, case_insensitive: bool) -> String {
     if normalized.len() <= 2 {
         return text.to_string();
     }
-    // Redact JSON-escaped backslash paths (e.g. `C:\\Users\\Alice`) BEFORE single-backslash paths so the entire
-    // escaped sequence collapses cleanly to `~`.
-    let mut out = if normalized.contains('\\') {
-        let json_escaped = normalized.replace('\\', r"\\");
-        replace_home_variant(text, &json_escaped, case_insensitive)
-    } else {
-        text.to_string()
-    };
-    out = replace_home_variant(&out, normalized, case_insensitive);
-    let alt = if normalized.contains('\\') {
-        normalized.replace('\\', "/")
-    } else {
-        normalized.replace('/', "\\")
-    };
-    if !normalized.contains('\\') && alt.contains('\\') {
-        let json_alt = alt.replace('\\', r"\\");
-        out = replace_home_variant(&out, &json_alt, case_insensitive);
+    let bwd = normalized.replace('/', "\\");
+    let fwd = normalized.replace('\\', "/");
+
+    // Try longest / most-escaped sequences first so `\\\\`, `\\`, and `\/` collapse cleanly to `~`.
+    let mut out = text.to_string();
+    if bwd.contains('\\') {
+        let double_json = bwd.replace('\\', r"\\\\");
+        out = replace_home_variant(&out, &double_json, case_insensitive);
+        let json_bwd = bwd.replace('\\', r"\\");
+        out = replace_home_variant(&out, &json_bwd, case_insensitive);
     }
-    replace_home_variant(&out, &alt, case_insensitive)
+    if fwd.contains('/') {
+        let json_fwd = fwd.replace('/', r"\/");
+        out = replace_home_variant(&out, &json_fwd, case_insensitive);
+    }
+    out = replace_home_variant(&out, normalized, case_insensitive);
+    let alt = if normalized.contains('\\') { &fwd } else { &bwd };
+    if alt != normalized {
+        out = replace_home_variant(&out, alt, case_insensitive);
+    }
+    out
 }
 
 fn replace_home_variant(text: &str, needle: &str, case_insensitive: bool) -> String {
@@ -760,13 +891,20 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
         .as_str()
         .or_else(|| snapshot.pointer("/doctor/active_device").and_then(Value::as_str))
         .unwrap_or("auto");
+    let backend = snapshot["activeBackend"]
+        .as_str()
+        .or_else(|| snapshot["active_backend"].as_str());
     let pref = snapshot["devicePreference"]
         .as_str()
         .or_else(|| snapshot["device_preference"].as_str())
         .unwrap_or("auto");
     let line = snapshot.pointer("/status/line").and_then(Value::as_str).unwrap_or("");
     out.push_str(&format!("- **Version:** DigUp {version} ({platform})\n"));
-    out.push_str(&format!("- **Device:** `{active}` (preference: `{pref}`)\n"));
+    if let Some(backend) = backend {
+        out.push_str(&format!("- **Device:** `{active}` (backend: `{backend}`, preference: `{pref}`)\n"));
+    } else {
+        out.push_str(&format!("- **Device:** `{active}` (preference: `{pref}`)\n"));
+    }
     out.push_str(&format!("- **Status:** {line}\n"));
     if let Some(err) = snapshot.pointer("/doctor/error").and_then(Value::as_str) {
         out.push_str(&format!("- **Doctor Error:** `{}`\n", redact_paths(err)));
@@ -787,10 +925,13 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
         let name = npu["name"].as_str().unwrap_or("not detected");
         out.push_str(&format!("- **Detected:** {detected} ({name})\n"));
         if let Some(probe) = npu.get("probe").filter(|v| v.is_object()) {
-            let avail = probe["available"].as_bool().unwrap_or(false);
-            let arch = probe["npu_arch"].as_str().unwrap_or("?");
-            let ov = probe["openvino_version"].as_str().unwrap_or("?");
-            let err = probe["error"].as_str().unwrap_or("");
+            let avail = probe["npu_available"]
+                .as_bool()
+                .or_else(|| probe["available"].as_bool())
+                .unwrap_or(false);
+            let arch = probe["npu_arch"].as_str().filter(|s| !s.is_empty()).unwrap_or("?");
+            let ov = probe["openvino_version"].as_str().filter(|s| !s.is_empty()).unwrap_or("?");
+            let err = probe["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("");
             out.push_str(&format!("- **OpenVINO Probe:** available={avail}, arch={arch}, OpenVINO={ov}"));
             if !err.is_empty() {
                 out.push_str(&format!(", error=`{}`", redact_paths(err)));
@@ -801,6 +942,82 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
         let expected = npu["expected_stages_count"].as_u64().unwrap_or(8);
         let cache_mb = npu["cache_bytes"].as_f64().unwrap_or(0.0) / 1_000_000.0;
         out.push_str(&format!("- **NPU Blob Cache:** {cached}/{expected} stages cached ({cache_mb:.1} MB)\n"));
+    }
+
+    if let Some(igpu) = snapshot.pointer("/doctor/intel_gpu").filter(|v| v.is_object()) {
+        out.push_str("\n### Intel GPU (OpenVINO)\n");
+        let detected = igpu["detected"].as_bool().unwrap_or(false);
+        let name = igpu["name"].as_str().unwrap_or("not detected");
+        out.push_str(&format!("- **Detected:** {detected} ({name})\n"));
+        if let Some(pci) = igpu["pci_id"].as_str().filter(|s| !s.is_empty()) {
+            out.push_str(&format!("- **PCI ID:** `{pci}`\n"));
+        }
+        if let Some(err) = igpu["access_error"].as_str().filter(|s| !s.is_empty()) {
+            out.push_str(&format!("- **Access Error:** `{}`\n", redact_paths(err)));
+        }
+        if let Some(probe) = igpu.get("probe").filter(|v| v.is_object()) {
+            let avail = probe["gpu_available"]
+                .as_bool()
+                .or_else(|| probe["available"].as_bool())
+                .unwrap_or(false);
+            let dev = probe["gpu_device"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| probe["device"].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or("?");
+            let arch = probe["gpu_arch"].as_str().filter(|s| !s.is_empty()).unwrap_or("?");
+            let ov = probe["openvino_version"].as_str().filter(|s| !s.is_empty()).unwrap_or("?");
+            let err = probe["gpu_error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| probe["error"].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or("");
+            out.push_str(&format!(
+                "- **OpenVINO GPU Probe:** available={avail}, device={dev}, arch={arch}, OpenVINO={ov}"
+            ));
+            if !err.is_empty() {
+                out.push_str(&format!(", error=`{}`", redact_paths(err)));
+            }
+            out.push('\n');
+        }
+        if igpu.get("cached_stages").is_some() || igpu.get("cache_bytes").is_some() {
+            let cached = igpu["cached_stages"].as_array().map_or(0, Vec::len);
+            let expected = igpu["expected_stages_count"].as_u64().unwrap_or(8);
+            let cache_mb = igpu["cache_bytes"].as_f64().unwrap_or(0.0) / 1_000_000.0;
+            out.push_str(&format!("- **Intel GPU Cache:** {cached}/{expected} stages cached ({cache_mb:.1} MB)\n"));
+        }
+    }
+
+    let vulkan_gpus = snapshot
+        .pointer("/doctor/vulkan_gpus")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    let skipped_intel_vk = snapshot
+        .pointer("/doctor/skipped_intel_vulkan_gpus")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    if vulkan_gpus.is_some() || skipped_intel_vk.is_some() {
+        out.push_str("\n### Vulkan GPUs\n");
+        if let Some(gpus) = vulkan_gpus {
+            for gpu in gpus {
+                let name = gpu["name"].as_str().unwrap_or("unknown");
+                let vendor = gpu["vendor"].as_str().unwrap_or("?");
+                let discrete = gpu["is_discrete"].as_bool().or_else(|| gpu["isDiscrete"].as_bool()).unwrap_or(false);
+                let mem_mb = gpu["memory_bytes"]
+                    .as_f64()
+                    .or_else(|| gpu["memoryBytes"].as_f64())
+                    .map(|b| format!(", {:.0} MB", b / 1_000_000.0))
+                    .unwrap_or_default();
+                let kind = if discrete { "discrete" } else { "integrated" };
+                out.push_str(&format!("- `{name}` ({vendor}, {kind}{mem_mb})\n"));
+            }
+        }
+        if let Some(skipped) = skipped_intel_vk {
+            let names: Vec<&str> = skipped.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                out.push_str(&format!("- **Skipped Intel Vulkan GPUs (routed to OpenVINO):** {}\n", names.join(", ")));
+            }
+        }
     }
 
     if let Some(idx) = snapshot.pointer("/doctor/index").filter(|v| v.is_object()) {
@@ -816,6 +1033,17 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
         ));
         if let Some(src) = idx["vector_source"].as_str().filter(|s| !s.is_empty()) {
             out.push_str(&format!("- **Vector Source:** `{src}`\n"));
+        }
+        if let Some(code_idx) = snapshot.pointer("/doctor/code_index").filter(|v| v.is_object()) {
+            let c_files = code_idx["files"].as_u64().unwrap_or(0);
+            let c_failed = code_idx["failed"].as_u64().unwrap_or(0);
+            if c_files > 0 || c_failed > 0 {
+                let c_searchable = code_idx["searchable"].as_u64().unwrap_or(0);
+                let c_pending = code_idx["pending"].as_u64().unwrap_or(0);
+                out.push_str(&format!(
+                    "- **Code Index:** {c_searchable}/{c_files} searchable · {c_pending} pending · {c_failed} failed\n"
+                ));
+            }
         }
         if let Some(failed_files) = idx["failed_files"].as_array().filter(|a| !a.is_empty()) {
             out.push_str("- **Failed Files:**\n");
@@ -843,7 +1071,7 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
     }
     if let Some(bench) = snapshot.pointer("/doctor/performance/benchmark").filter(|v| v.is_object()) {
         out.push_str("- **Hardware Benchmark:**\n");
-        for dev in ["npu", "gpu", "cpu"] {
+        for dev in ["npu", "intel_gpu", "gpu", "cpu"] {
             if let Some(d) = bench.get(dev).filter(|v| v.is_object()) {
                 out.push_str(&format!(
                     "  - `{dev}`: text {} ms · pic {} ms · frame {} ms · audio {} ms · load {} s\n",
@@ -858,6 +1086,12 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
         if let Some(cos) = bench["npu_agreement"].as_f64() {
             out.push_str(&format!("  - NPU vs CPU cosine agreement: `{cos:.4}`\n"));
         }
+        if let Some(cos) = bench["intel_gpu_agreement"].as_f64() {
+            out.push_str(&format!("  - Intel GPU vs CPU cosine agreement: `{cos:.4}`\n"));
+        }
+        if let Some(cos) = bench["gpu_agreement"].as_f64() {
+            out.push_str(&format!("  - GPU vs CPU cosine agreement: `{cos:.4}`\n"));
+        }
     }
 
     if let Some(errors) = snapshot.pointer("/metrics/recentErrors").and_then(Value::as_array).filter(|a| !a.is_empty()) {
@@ -866,7 +1100,12 @@ pub fn format_markdown_report_with_options(snapshot: &Value, include_logs: bool)
             let clock = err["clock"].as_str().unwrap_or("--:--");
             let src = err["source"].as_str().unwrap_or("app");
             let msg = redact_paths(err["message"].as_str().unwrap_or(""));
-            out.push_str(&format!("- `[{clock}] {src}`: {msg}\n"));
+            let count = err["count"].as_u64().unwrap_or(1);
+            if count > 1 {
+                out.push_str(&format!("- `[{clock}] {src}`: {msg} (×{count})\n"));
+            } else {
+                out.push_str(&format!("- `[{clock}] {src}`: {msg}\n"));
+            }
         }
     }
 
@@ -920,6 +1159,40 @@ mod tests {
         assert_eq!(hist.last().unwrap()["wallMs"], 110);
         assert_eq!(hist.last().unwrap()["embedMs"], 35);
         assert_eq!(hist.last().unwrap()["meaning"], false);
+    }
+
+    #[test]
+    fn local_only_hits_do_not_pollute_embed_latency_and_partial_ms_does_not_double_count() {
+        let mut metrics = Metrics::default();
+        // Local-only Windows app/settings reply sets `meaning: true` without `/ms`.
+        metrics.record_search(&json!({"hits": [{}], "meaning": true}), 4);
+        let snap1 = metrics.snapshot();
+        assert!(snap1["search"]["avgEmbedMs"].is_null());
+        assert!(snap1["search"]["p95EmbedMs"].is_null());
+
+        // Real semantic reply contributes to embed averages.
+        metrics.record_search(&json!({"ms": {"embed": 30, "search": 12}, "meaning": true, "hits": [{}]}), 45);
+        // Reply with `/ms/embed` but no `/ms/search` does not double-count `embed + wall_ms`.
+        metrics.record_search(&json!({"ms": {"embed": 10}, "meaning": true, "hits": []}), 15);
+        let snap2 = metrics.snapshot();
+        assert_eq!(snap2["search"]["avgEmbedMs"], 20);
+        assert_eq!(snap2["search"]["last"]["totalMs"], 15);
+    }
+
+    #[test]
+    fn recent_errors_deduplicate_identical_entries_without_evicting_distinct_ones() {
+        let mut metrics = Metrics::default();
+        metrics.record_error("index", "first distinct error");
+        for _ in 0..30 {
+            metrics.record_error("watchdog", "repeated loop error");
+        }
+        let snap = metrics.snapshot();
+        let errs = snap["recentErrors"].as_array().unwrap();
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0]["message"], "repeated loop error");
+        assert_eq!(errs[0]["count"], 30);
+        assert_eq!(errs[1]["message"], "first distinct error");
+        assert_eq!(errs[1]["count"], 1);
     }
 
     #[test]
@@ -1031,6 +1304,11 @@ mod tests {
             redact_home(r#"{"path":"C:\\Users\\Alice\\Docs\\a.pdf"}"#, r"C:\Users\Alice", true),
             r#"{"path":"~\\Docs\\a.pdf"}"#
         );
+        // Swift JSONSerialization `\/`-escaped Unix paths.
+        assert_eq!(
+            redact_home(r#"{"path":"\/home\/alice\/Docs\/a.pdf"}"#, "/home/alice", false),
+            r#"{"path":"~\/Docs\/a.pdf"}"#
+        );
         // Does not partially redact a longer sibling username.
         assert_eq!(
             redact_home("/home/alice/Docs/a.pdf", "/home/al", false),
@@ -1041,6 +1319,20 @@ mod tests {
             redact_home("café /home/alice/résumé.pdf", "/home/alice", false),
             "café ~/résumé.pdf"
         );
+
+        // Recursive Value redaction catches object keys and nested JSON log lines BEFORE pretty serialization.
+        let mut doc = json!({
+            "leftOut": { r"C:\Users\Alice\Docs": {"code": 2} },
+            "logs": {
+                "speed.log": {
+                    "tail": [r#"speed check: {"path":"C:\\Users\\Alice\\Models\\m.onnx"}"#]
+                }
+            }
+        });
+        redact_value_with_home(&mut doc, r"C:\Users\Alice", true);
+        let pretty = serde_json::to_string_pretty(&doc).unwrap();
+        assert!(!pretty.to_ascii_lowercase().contains("alice"), "leaked username in JSON: {pretty}");
+        assert!(doc["leftOut"].get(r"~\Docs").is_some());
     }
 
     #[test]
@@ -1063,7 +1355,7 @@ mod tests {
             "search": {"encoder": {"state": "unavailable", "error": "missing model"}},
             "recentErrors": [{"source": "index", "message": "err", "clock": "12:00"}]
         });
-        let checks = build_health_checks(&status, &doctor, &metrics, false, "auto", None);
+        let checks = build_health_checks(&status, &doctor, &metrics, false, false, false, "auto", None);
         let find = |id: &str| checks.iter().find(|c| c["id"] == id).unwrap().clone();
         assert_eq!(find("model")["status"], "err");
         assert_eq!(find("model")["action"], "retry_model");
@@ -1085,10 +1377,41 @@ mod tests {
             "search": {"encoder": {"state": "unavailable", "error": "worker stopped: exited (status 1)"}},
             "recentErrors": []
         });
-        let crash_checks = build_health_checks(&ready_status, &doctor, &crash_metrics, false, "auto", None);
+        let crash_checks = build_health_checks(&ready_status, &doctor, &crash_metrics, false, false, false, "auto", None);
         let enc = crash_checks.iter().find(|c| c["id"] == "encoder").unwrap();
         assert_eq!(enc["status"], "err");
         assert_eq!(enc["action"], "restart_encoder");
+
+        // When doctor fails, hardware check must NOT falsely emit `rerun_speed`.
+        let err_doctor = json!({"error": "digup doctor timed out"});
+        let err_checks = build_health_checks(&ready_status, &err_doctor, &crash_metrics, false, false, false, "auto", None);
+        let hw_err = err_checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw_err["status"], "warn");
+        assert!(hw_err.get("action").is_none());
+
+        // When code_index has failed files while main index has 0 failed, index check surfaces retry_failed.
+        let code_fail_doc = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "code_index": {"files": 5, "searchable": 4, "failed": 1},
+            "performance": {"benchmark": {"intel_gpu": {"text_ms": 18}}}
+        });
+        let code_checks = build_health_checks(&ready_status, &code_fail_doc, &crash_metrics, false, true, false, "intel-gpu", Some("intel-gpu"));
+        let idx_check = code_checks.iter().find(|c| c["id"] == "index").unwrap();
+        assert_eq!(idx_check["status"], "warn");
+        assert_eq!(idx_check["action"], "retry_failed");
+        let hw_ok = code_checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw_ok["status"], "ok");
+
+        // When intel-gpu is forced and probe says unavailable, hardware check errors with retry_model.
+        let igpu_fail_doc = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "intel_gpu": {"detected": true, "probe": {"gpu_available": false, "gpu_error": "no Level Zero runtime"}},
+            "performance": {}
+        });
+        let igpu_checks = build_health_checks(&ready_status, &igpu_fail_doc, &crash_metrics, false, true, false, "intel-gpu", Some("intel-gpu"));
+        let hw_igpu = igpu_checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw_igpu["status"], "err");
+        assert_eq!(hw_igpu["action"], "retry_model");
     }
 
     #[test]
@@ -1096,6 +1419,7 @@ mod tests {
         let snap = json!({
             "version": "0.8.0",
             "activeDevice": null,
+            "activeBackend": "openvino",
             "devicePreference": "auto",
             "status": {"line": "3,855 files indexed", "lastError": null},
             "metrics": {
@@ -1110,19 +1434,40 @@ mod tests {
                 "platform": "windows-x64",
                 "active_device": "npu",
                 "npu": {"detected": true, "name": "Intel NPU", "cached_stages": ["text_q32"], "expected_stages_count": 8, "cache_bytes": 12000000},
+                "intel_gpu": {
+                    "detected": true,
+                    "name": "Intel Arc Graphics",
+                    "pci_id": "0x8086:0x7d55",
+                    "probe": {"gpu_available": true, "gpu_device": "GPU.0", "gpu_arch": "Xe-LPG", "openvino_version": "2026.4.0"},
+                    "cached_stages": ["text_q32"],
+                    "expected_stages_count": 8,
+                    "cache_bytes": 8000000
+                },
+                "vulkan_gpus": [
+                    {"name": "NVIDIA RTX 4060", "vendor": "nvidia", "is_discrete": true, "memory_bytes": 8000000000u64}
+                ],
+                "skipped_intel_vulkan_gpus": ["Intel Arc Graphics"],
                 "index": {"searchable": 100, "files": 100, "pending": 0, "failed": 0, "vectors": 500, "bytes": 5000000},
                 "performance": {
                     "benchmark": {
                         "npu": {"text_ms": 31, "picture_ms": 732, "frame_ms": 399, "sound_ms": 267, "load_s": 2.1},
-                        "npu_agreement": 0.992
+                        "intel_gpu": {"text_ms": 22, "picture_ms": 410, "frame_ms": 250, "sound_ms": 180, "load_s": 1.8},
+                        "npu_agreement": 0.992,
+                        "intel_gpu_agreement": 0.996
                     }
                 }
             }
         });
         let with_logs = format_markdown_report(&snap);
         assert!(with_logs.contains("DigUp Diagnostics Report"));
-        assert!(with_logs.contains("Device:** `npu`"));
+        assert!(with_logs.contains("Device:** `npu` (backend: `openvino`, preference: `auto`)"));
         assert!(with_logs.contains("1/8 stages cached"));
+        assert!(with_logs.contains("### Intel GPU (OpenVINO)"));
+        assert!(with_logs.contains("Intel Arc Graphics"));
+        assert!(with_logs.contains("### Vulkan GPUs"));
+        assert!(with_logs.contains("NVIDIA RTX 4060"));
+        assert!(with_logs.contains("`intel_gpu`: text 22 ms"));
+        assert!(with_logs.contains("Intel GPU vs CPU cosine agreement: `0.9960`"));
         assert!(with_logs.contains("text 31 ms"));
         assert!(with_logs.contains("avg 32 ms"));
         assert!(with_logs.contains("sample log line"));
@@ -1130,5 +1475,71 @@ mod tests {
         let without_logs = format_markdown_report_with_options(&snap, false);
         assert!(without_logs.contains("DigUp Diagnostics Report"));
         assert!(!without_logs.contains("sample log line"));
+    }
+
+    #[test]
+    fn doctor_swift_probe_schema_handles_device_key_and_empty_error_strings() {
+        let ready_status = json!({"activity": "idle", "model": {"state": "ready"}});
+        let idle_metrics = json!({"search": {"encoder": {"state": "stopped"}}, "recentErrors": []});
+
+        // Doctor.swift emits `"device"` (not `"gpu_device"`) and `"error": ""` when unset.
+        let doc_empty_err = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "intel_gpu": {
+                "detected": true,
+                "name": "Intel Arc Graphics",
+                "access_error": "/dev/dri/renderD128 permission denied",
+                "probe": {
+                    "available": false,
+                    "device": "GPU.0",
+                    "gpu_name": "Intel Arc Graphics",
+                    "openvino_version": "2026.4.0",
+                    "error": ""
+                }
+            },
+            "performance": {}
+        });
+        let checks = build_health_checks(&ready_status, &doc_empty_err, &idle_metrics, false, true, false, "intel-gpu", Some("intel-gpu"));
+        let hw = checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw["status"], "err");
+        assert_eq!(hw["summary"], "/dev/dri/renderD128 permission denied");
+
+        // When both probe error and access_error are empty, fall back to a non-empty message.
+        let doc_no_access = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "intel_gpu": {
+                "detected": true,
+                "name": "Intel Arc Graphics",
+                "probe": {"available": false, "device": "GPU.0", "openvino_version": "", "error": ""}
+            },
+            "npu": {
+                "detected": true,
+                "name": "Intel NPU",
+                "probe": {"available": false, "openvino_version": "", "error": ""}
+            },
+            "performance": {}
+        });
+        let igpu_checks = build_health_checks(&ready_status, &doc_no_access, &idle_metrics, false, true, false, "intel-gpu", Some("intel-gpu"));
+        assert_eq!(
+            igpu_checks.iter().find(|c| c["id"] == "hardware").unwrap()["summary"],
+            "Intel GPU OpenVINO runtime unavailable"
+        );
+        let npu_checks = build_health_checks(&ready_status, &doc_no_access, &idle_metrics, true, false, false, "npu", Some("npu"));
+        assert_eq!(
+            npu_checks.iter().find(|c| c["id"] == "hardware").unwrap()["summary"],
+            "Intel NPU runtime unavailable"
+        );
+
+        let report = format_markdown_report(&json!({
+            "version": "0.8.0",
+            "activeDevice": "intel-gpu",
+            "activeBackend": "openvino",
+            "devicePreference": "auto",
+            "status": {"line": "Ready"},
+            "metrics": idle_metrics,
+            "doctor": doc_empty_err,
+        }));
+        assert!(report.contains("device=GPU.0"), "expected device=GPU.0 in report:\n{report}");
+        assert!(!report.contains("device=?"), "unexpected device=? in report:\n{report}");
     }
 }

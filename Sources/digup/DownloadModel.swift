@@ -1,5 +1,14 @@
 import DigUpKit
 import Foundation
+#if os(Windows)
+import WinSDK
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// `digup download-model [--to DIR]`: the model files into DIR (default: DigUp's own Models folder), for shells that
 /// set DigUp up on first launch (the Mac app downloads them itself, with the same `FileFetcher`). A file already in the
@@ -38,6 +47,48 @@ private func shouldSwitchToCurlImmediately(_ message: String) -> Bool {
         || lowered.contains("schannel")
 }
 
+/// Atomically promotes a verified `.partial` file into `final`. On Windows, uses `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` and a brief retry loop so transient antivirus/indexer sharing violations
+/// after SHA-256 verification do not abort the download.
+private func promotePartialFile(from partial: URL, to final: URL) throws {
+    #if os(Windows)
+    func windowsNativePath(_ path: String) -> String {
+        var native = path.replacingOccurrences(of: "/", with: "\\")
+        if native.count >= 3, native.first == "\\",
+           native[native.index(native.startIndex, offsetBy: 2)] == ":" {
+            native.removeFirst()
+        }
+        return native
+    }
+    let from = windowsNativePath(partial.path)
+    let to = windowsNativePath(final.path)
+    let flags = DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH)
+    var lastError: DWORD = 0
+    for attempt in 0..<40 {
+        let ok = from.withCString(encodedAs: UTF16.self) { src in
+            to.withCString(encodedAs: UTF16.self) { dst in
+                MoveFileExW(src, dst, flags)
+            }
+        }
+        if ok { return }
+        lastError = GetLastError()
+        if lastError != DWORD(ERROR_SHARING_VIOLATION),
+           lastError != DWORD(ERROR_LOCK_VIOLATION),
+           lastError != DWORD(ERROR_ACCESS_DENIED) {
+            break
+        }
+        if attempt < 39 {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+    throw CLIError("failed to move \(partial.lastPathComponent) into place (Win32 error \(lastError))")
+    #else
+    if rename(partial.path, final.path) == 0 { return }
+    try? FileManager.default.removeItem(at: final)
+    try FileManager.default.moveItem(at: partial, to: final)
+    #endif
+}
+
 private func runDownloadModel(_ args: Arguments) throws -> Int32 {
     let env = ProcessInfo.processInfo.environment
     let folder = args.values["--to"].map(Arguments.folderURL)
@@ -47,52 +98,97 @@ private func runDownloadModel(_ args: Arguments) throws -> Int32 {
         ?? ModelFiles.installed
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
-    let forcedDevice = IntelNPUBootstrap.envValue("DIGUP_DEVICE", in: env)?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased()
-    let npuOnly = args.flags.contains("--npu-only")
-    let explicitNPU = npuOnly || args.flags.contains("--npu") || forcedDevice == "npu"
-    let detectedNPU = IntelNPU.detect(environment: env)
-    let npuAccessError = detectedNPU == nil ? IntelNPU.accessError(environment: env) : nil
-    let autoNPU = !args.flags.contains("--no-npu") && forcedDevice != "cpu" && forcedDevice != "gpu"
-        && detectedNPU != nil
+    let forcedDevice = validatedForcedDevice(environment: env)
+    let noOpenVINO = args.flags.contains("--no-npu") || args.flags.contains("--no-openvino")
+    let openVINOOnly = args.flags.contains("--npu-only") || args.flags.contains("--openvino-only")
+    let explicitCLIFlag = openVINOOnly || args.flags.contains("--npu") || args.flags.contains("--openvino")
+    let explicitForcedOpenVINO = forcedDevice == "npu" || forcedDevice == "intel-gpu"
+    let explicitOpenVINO = explicitCLIFlag || explicitForcedOpenVINO
 
-    var required: [ModelFiles.File] = npuOnly ? [] : ModelFiles.all
-    if !args.flags.contains("--no-npu"), explicitNPU || autoNPU {
-        if let npuAccessError, detectedNPU == nil {
+    let detectedNPU = IntelNPU.detect(environment: env)
+    let detectedIntelGPU = IntelNPU.detectGPU(environment: env)
+    let npuAccessError = detectedNPU == nil ? IntelNPU.accessError(environment: env) : nil
+    let gpuAccessError = detectedIntelGPU == nil ? IntelNPU.gpuAccessError(environment: env) : nil
+    let autoOpenVINO = !noOpenVINO && forcedDevice != "cpu" && forcedDevice != "gpu"
+        && (detectedNPU != nil || detectedIntelGPU != nil)
+
+    let hardwareLabel: String = {
+        if detectedNPU != nil && detectedIntelGPU != nil { return "Intel NPU & GPU" }
+        if detectedNPU != nil { return "Intel NPU" }
+        if detectedIntelGPU != nil { return "Intel GPU" }
+        if forcedDevice == "intel-gpu" { return "Intel GPU" }
+        if forcedDevice == "npu" || args.flags.contains("--npu") || args.flags.contains("--npu-only") {
+            return "Intel NPU"
+        }
+        return "Intel NPU & GPU"
+    }()
+
+    var required: [ModelFiles.File] = openVINOOnly ? [] : ModelFiles.all
+    if !noOpenVINO, explicitOpenVINO || autoOpenVINO {
+        if forcedDevice == "npu", detectedNPU == nil, let npuAccessError {
             try? FileHandle.standardError.write(contentsOf: Data("intel npu skipped: \(npuAccessError)\n".utf8))
-            if explicitNPU {
-                ProtocolOutput.writeJSON(["event": "error", "message": "Intel NPU unavailable: \(npuAccessError)"])
+            ProtocolOutput.writeJSON(["event": "error", "message": "Intel NPU unavailable: \(npuAccessError)"])
+            return 1
+        }
+        if forcedDevice == "intel-gpu", detectedIntelGPU == nil, let gpuAccessError {
+            try? FileHandle.standardError.write(contentsOf: Data("intel gpu skipped: \(gpuAccessError)\n".utf8))
+            ProtocolOutput.writeJSON(["event": "error", "message": "Intel GPU unavailable: \(gpuAccessError)"])
+            return 1
+        }
+        let combinedAccessError = [npuAccessError, gpuAccessError].compactMap { $0 }.joined(separator: "; ")
+        if detectedNPU == nil && detectedIntelGPU == nil && !combinedAccessError.isEmpty {
+            try? FileHandle.standardError.write(contentsOf: Data("openvino skipped: \(combinedAccessError)\n".utf8))
+            if explicitOpenVINO {
+                ProtocolOutput.writeJSON(["event": "error", "message": "Intel OpenVINO hardware unavailable: \(combinedAccessError)"])
                 return 1
             }
-            ProtocolOutput.writeJSON(["event": "npu_unavailable", "reason": npuAccessError])
+            ProtocolOutput.writeJSON(["event": "npu_unavailable", "reason": combinedAccessError])
         } else {
             do {
                 let workerDir = try IntelNPUBootstrap.ensureReady(environment: env) { stage in
-                    ProtocolOutput.writeJSON(["event": "npu_setup", "stage": stage])
+                    ProtocolOutput.writeJSON(["event": "npu_setup", "stage": stage, "hardware": hardwareLabel])
                 }
-                ProtocolOutput.writeJSON(["event": "npu_setup", "stage": "probing"])
-                let probe = IntelNPU.probe(workerDir: workerDir, environment: env)
-                if probe.available || explicitNPU {
+                ProtocolOutput.writeJSON(["event": "npu_setup", "stage": "probing", "hardware": hardwareLabel])
+                let probe = IntelNPU.probe(workerDir: workerDir, environment: env, device: "AUTO")
+                if forcedDevice == "intel-gpu" && !probe.gpuAvailable {
+                    let detail = probe.gpuError ?? gpuAccessError ?? probe.error
+                        ?? "OpenVINO did not detect a usable Intel GPU"
+                    ProtocolOutput.writeJSON(["event": "error", "message": "Intel GPU unavailable via OpenVINO: \(detail)"])
+                    return 1
+                }
+                if forcedDevice == "npu" && !probe.npuAvailable {
+                    let detail = probe.error ?? npuAccessError
+                        ?? "OpenVINO did not detect a usable Intel NPU"
+                    ProtocolOutput.writeJSON(["event": "error", "message": "Intel NPU unavailable via OpenVINO: \(detail)"])
+                    return 1
+                }
+                if probe.npuAvailable || probe.gpuAvailable || explicitCLIFlag {
                     required.append(contentsOf: ModelFiles.IntelNPU.all)
                 } else {
-                    let reason = probe.error ?? "Intel NPU is not ready"
-                    try? FileHandle.standardError.write(contentsOf: Data("intel npu skipped: \(reason)\n".utf8))
+                    let reasons = [probe.error, probe.gpuError]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let reason = reasons.isEmpty ? "Intel OpenVINO accelerator is not ready" : reasons.joined(separator: "; ")
+                    try? FileHandle.standardError.write(contentsOf: Data("openvino skipped: \(reason)\n".utf8))
                     ProtocolOutput.writeJSON(["event": "npu_unavailable", "reason": reason])
                 }
             } catch {
-                if explicitNPU {
-                    ProtocolOutput.writeJSON(["event": "error", "message": "Intel NPU setup failed: \(error)"])
+                if explicitOpenVINO {
+                    ProtocolOutput.writeJSON(["event": "error", "message": "OpenVINO setup failed: \(error)"])
                     return 1
                 }
-                try? FileHandle.standardError.write(contentsOf: Data("intel npu setup skipped: \(error)\n".utf8))
+                try? FileHandle.standardError.write(contentsOf: Data("openvino setup skipped: \(error)\n".utf8))
                 ProtocolOutput.writeJSON(["event": "npu_unavailable", "reason": "\(error)"])
             }
         }
-    } else if !args.flags.contains("--no-npu"), forcedDevice != "cpu", forcedDevice != "gpu", let npuAccessError {
-        // Hardware is present on Linux but lacks /dev/accel R/W permission (`render` group).
-        try? FileHandle.standardError.write(contentsOf: Data("intel npu skipped: \(npuAccessError)\n".utf8))
-        ProtocolOutput.writeJSON(["event": "npu_unavailable", "reason": npuAccessError])
+    } else if !noOpenVINO, forcedDevice != "cpu", forcedDevice != "gpu" {
+        // Hardware is present on Linux but lacks /dev/accel or /dev/dri R/W permission (`render` group).
+        let accessErrors = [npuAccessError, gpuAccessError].compactMap { $0 }
+        if !accessErrors.isEmpty {
+            let combined = accessErrors.joined(separator: "; ")
+            try? FileHandle.standardError.write(contentsOf: Data("openvino skipped: \(combined)\n".utf8))
+            ProtocolOutput.writeJSON(["event": "npu_unavailable", "reason": combined])
+        }
     }
 
     let totalBytes = required.reduce(Int64(0)) { $0 + $1.bytes }
@@ -110,8 +206,7 @@ private func runDownloadModel(_ args: Arguments) throws -> Int32 {
             let partial = folder.appendingPathComponent(file.name + ".partial")
             try? FileManager.default.removeItem(at: partial)
             try FileManager.default.copyItem(at: cached, to: partial)
-            try? FileManager.default.removeItem(at: final)
-            try FileManager.default.moveItem(at: partial, to: final)
+            try promotePartialFile(from: partial, to: final)
             done += file.bytes
             continue
         }
@@ -151,8 +246,7 @@ private func runDownloadModel(_ args: Arguments) throws -> Int32 {
                     ProtocolOutput.writeJSON(["event": "retry", "message": "\(file.name) arrived damaged", "seconds": 0])
                     continue
                 }
-                try? FileManager.default.removeItem(at: final)
-                try FileManager.default.moveItem(at: partial, to: final)
+                try promotePartialFile(from: partial, to: final)
                 done += file.bytes
             case .failed(let message, let retry):
                 let afterBytes = FileFetcher.size(of: partialPath)

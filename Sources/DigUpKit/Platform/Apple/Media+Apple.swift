@@ -33,7 +33,7 @@ extension AudioExtractor {
         var pieces: [MediaPiece] = []
         func emit(_ count: Int) throws {
             let slice = buffer[0..<count]
-            guard rms(slice) > 0.003 else { return }   // ≈ −50 dBFS: silence isn't worth a vector
+            guard hasAudibleEnergy(slice) else { return }   // rejects DC-biased silence; keeps brief utterances
             let out = folder.appendingPathComponent(UUID().uuidString + ".wav")
             try writeWAV(slice, to: out)
             pieces.append(MediaPiece(path: out.path, start: Double(offset) / sampleRate,

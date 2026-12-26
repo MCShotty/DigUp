@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -111,7 +112,9 @@ enum Launch {
             == OSType(keyAELaunchedAsLogInItem) {
             return (true, "the login item")
         }
-        // In case macOS doesn't mark the login item's launch: within two minutes of logging in counts as at login.
+        // In case macOS doesn't mark the login item's launch: within two minutes of logging in counts as at login,
+        // only when the login item is actually enabled.
+        guard SMAppService.mainApp.status == .enabled else { return (false, "login item off") }
         guard let login = consoleLogin() else { return (false, "no login time") }
         let since = Date().timeIntervalSince(login)
         return (since < 120, "logged in \(Int(since)) s ago")

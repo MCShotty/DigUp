@@ -82,8 +82,25 @@ public final class LlamaEmbedder: Embedder {
         let initialCPU = Self.cpuOnly
         let forcedGPU = Self.forcedDevice == "gpu"
         Self.ensureBackend(cpuOnly: initialCPU)
+        #if os(macOS)
         let canFallbackToCPU = !initialCPU && !forcedGPU && Self.hasLoadedGPUDevice()
         let attempts = canFallbackToCPU ? [false, true] : [initialCPU]
+        #else
+        let primaryGPU = initialCPU ? nil : Self.primaryVulkanGPUDevice()
+        if !initialCPU && primaryGPU == nil && forcedGPU {
+            throw WorkerError.notFound(
+                "no NVIDIA or AMD Vulkan GPU available (Intel GPUs use OpenVINO; use DIGUP_DEVICE=intel-gpu)"
+            )
+        }
+        let attempts: [Bool]
+        if initialCPU || primaryGPU == nil {
+            attempts = [true]
+        } else if forcedGPU {
+            attempts = [false]
+        } else {
+            attempts = [false, true]
+        }
+        #endif
 
         var ranOnCPU = initialCPU
         var lastError: Error?
@@ -124,10 +141,43 @@ public final class LlamaEmbedder: Embedder {
 
     private func loadRuntime(models: LlamaModels, textOnly: Bool, useCPU: Bool) throws {
         var modelParams = llama_model_default_params()
+        #if os(macOS)
         modelParams.n_gpu_layers = useCPU ? 0 : 999
         guard let model = llama_model_load_from_file(models.text.path, modelParams) else {
             throw WorkerError.failed("can't load \(models.text.path)")
         }
+        #else
+        let selectedGPU: ggml_backend_dev_t?
+        let model: OpaquePointer
+        if useCPU {
+            selectedGPU = nil
+            modelParams.n_gpu_layers = 0
+            modelParams.split_mode = LLAMA_SPLIT_MODE_NONE
+            modelParams.main_gpu = -1
+            guard let loaded = llama_model_load_from_file(models.text.path, modelParams) else {
+                throw WorkerError.failed("can't load \(models.text.path)")
+            }
+            model = loaded
+        } else {
+            guard let primaryGPU = Self.primaryVulkanGPUDevice() else {
+                throw WorkerError.notFound(
+                    "no NVIDIA or AMD Vulkan GPU available (Intel GPUs use OpenVINO; use DIGUP_DEVICE=intel-gpu)"
+                )
+            }
+            selectedGPU = primaryGPU
+            modelParams.n_gpu_layers = 999
+            modelParams.split_mode = LLAMA_SPLIT_MODE_NONE
+            modelParams.main_gpu = 0
+            var devList: [ggml_backend_dev_t?] = [primaryGPU, nil]
+            guard let loaded = devList.withUnsafeMutableBufferPointer({ buffer -> OpaquePointer? in
+                modelParams.devices = buffer.baseAddress
+                return llama_model_load_from_file(models.text.path, modelParams)
+            }) else {
+                throw WorkerError.failed("can't load \(models.text.path)")
+            }
+            model = loaded
+        }
+        #endif
         var params = llama_context_default_params()
         params.n_ctx = UInt32(maxTokens)
         params.n_batch = UInt32(maxTokens)
@@ -154,6 +204,7 @@ public final class LlamaEmbedder: Embedder {
             mediaParams.image_max_tokens = 1120
             #if !os(macOS)
             mediaParams.n_threads = Self.threads
+            mediaParams.device = useCPU ? nil : selectedGPU
             #endif
             media = mtmd_init_from_file(mediaFile.path, model, mediaParams)
             if media == nil {
@@ -629,7 +680,7 @@ public final class LlamaEmbedder: Embedder {
     }
 
     private static var forcedDevice: String? {
-        ProcessInfo.processInfo.environment["DIGUP_DEVICE"]?
+        IntelNPUBootstrap.envValue("DIGUP_DEVICE")?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
@@ -638,11 +689,33 @@ public final class LlamaEmbedder: Embedder {
     /// (`MeasuredCosts.Speed.device`; the helpers set it before the model loads), or `DIGUP_DEVICE=cpu`.
     nonisolated(unsafe) public static var cpuOnly = forcedDevice == "cpu"
 
-    /// A GPU llama.cpp can run on here (Metal on a Mac; CUDA or Vulkan elsewhere, when their backend loaded and found
-    /// one), before `cpuOnly` leaves it out.
+    public typealias VulkanGPUInfo = DigUpKit.VulkanGPUInfo
+
+    /// A GPU llama.cpp can run on here (Metal on a Mac; NVIDIA or AMD via Vulkan elsewhere, with Intel GPUs
+    /// excluded so they route to OpenVINO), before `cpuOnly` leaves it out.
     public static var hasGPU: Bool {
         ensureBackend(cpuOnly: false)
         return backendLock.withLock { gpuFound }
+    }
+
+    /// Eligible NVIDIA or AMD Vulkan GPUs detected on Linux/Windows (sorted discrete-first by VRAM). Empty on macOS.
+    public static var vulkanGPUs: [VulkanGPUInfo] {
+        #if os(macOS)
+        return []
+        #else
+        ensureBackend(cpuOnly: false)
+        return backendLock.withLock { cachedVulkanGPUs }
+        #endif
+    }
+
+    /// Intel GPUs reported by Vulkan that were excluded so they route through OpenVINO instead. Empty on macOS.
+    public static var skippedIntelVulkanGPUs: [String] {
+        #if os(macOS)
+        return []
+        #else
+        ensureBackend(cpuOnly: false)
+        return backendLock.withLock { cachedSkippedIntelVulkanGPUs }
+        #endif
     }
 
     private static let backendLock = NSLock()
@@ -651,6 +724,11 @@ public final class LlamaEmbedder: Embedder {
     nonisolated(unsafe) private static var cpuBackendLoaded = false
     nonisolated(unsafe) private static var allBackendsLoaded = false
     nonisolated(unsafe) private static var gpuFound = false
+    #if !os(macOS)
+    nonisolated(unsafe) private static var cachedVulkanGPUs: [VulkanGPUInfo] = []
+    nonisolated(unsafe) private static var cachedSkippedIntelVulkanGPUs: [String] = []
+    nonisolated(unsafe) private static var cachedPrimaryVulkanDevice: ggml_backend_dev_t? = nil
+    #endif
 
     private static func isGPU(_ device: ggml_backend_dev_t?) -> Bool {
         let type = ggml_backend_dev_type(device)
@@ -662,7 +740,7 @@ public final class LlamaEmbedder: Embedder {
     }
 
     /// Process-wide ggml/llama.cpp backend setup. When `cpuOnly == true` on Linux/Windows, loads ONLY the best
-    /// CPU backend module so Vulkan/CUDA DLLs and drivers are never touched.
+    /// CPU backend module so Vulkan DLLs and drivers are never touched.
     private static func ensureBackend(cpuOnly: Bool) {
         backendLock.withLock {
             if !logInstalled {
@@ -682,7 +760,6 @@ public final class LlamaEmbedder: Embedder {
                     loadCPUBackendOnly()
                     if ggml_backend_dev_count() == 0 {
                         loadAllBackends()
-                        gpuFound = hasLoadedGPUDevice()
                         unloadGPUBackends()
                         allBackendsLoaded = false
                     }
@@ -691,12 +768,15 @@ public final class LlamaEmbedder: Embedder {
                 }
             } else if !allBackendsLoaded {
                 if !cpuBackendLoaded {
-                    loadAllBackends()
+                    loadCPUBackendOnly()
                     cpuBackendLoaded = true
-                } else {
-                    loadGPUBackendsOnly()
                 }
-                gpuFound = hasLoadedGPUDevice()
+                loadGPUBackendsOnly()
+                if ggml_backend_dev_count() == 0 {
+                    loadAllBackends()
+                    unloadNonVulkanGPUBackends()
+                }
+                refreshVulkanInventoryLocked()
                 allBackendsLoaded = true
                 logLoadedBackends(note: nil)
             }
@@ -709,20 +789,70 @@ public final class LlamaEmbedder: Embedder {
     }
 
     #if !os(macOS)
+    private static func primaryVulkanGPUDevice() -> ggml_backend_dev_t? {
+        ensureBackend(cpuOnly: false)
+        return backendLock.withLock { cachedPrimaryVulkanDevice }
+    }
+
+    private static func refreshVulkanInventoryLocked() {
+        let devCount = ggml_backend_dev_count()
+        var descriptors: [VulkanDeviceFilter.DeviceDescriptor] = []
+        var handles: [ggml_backend_dev_t] = []
+        descriptors.reserveCapacity(devCount)
+        handles.reserveCapacity(devCount)
+
+        for i in 0..<devCount {
+            guard let dev = ggml_backend_dev_get(i) else { continue }
+            let backendName: String
+            if let reg = ggml_backend_dev_backend_reg(dev), let cName = ggml_backend_reg_name(reg) {
+                backendName = String(cString: cName)
+            } else {
+                backendName = ""
+            }
+            var props = ggml_backend_dev_props()
+            ggml_backend_dev_get_props(dev, &props)
+            let name = props.name.map { String(cString: $0) } ?? ""
+            let description = props.description.map { String(cString: $0) } ?? ""
+            let pciBusID = props.device_id.map { String(cString: $0) }
+            let isGPU = props.type == GGML_BACKEND_DEVICE_TYPE_GPU || props.type == GGML_BACKEND_DEVICE_TYPE_IGPU
+            let isDiscrete = props.type == GGML_BACKEND_DEVICE_TYPE_GPU
+            descriptors.append(VulkanDeviceFilter.DeviceDescriptor(
+                backendName: backendName,
+                name: name,
+                description: description,
+                pciBusID: pciBusID,
+                isGPU: isGPU,
+                isDiscrete: isDiscrete,
+                memoryBytes: UInt64(props.memory_total)
+            ))
+            handles.append(dev)
+        }
+
+        let selection = VulkanDeviceFilter.select(
+            from: descriptors,
+            lookupPCIVendor: VulkanDeviceFilter.makeSystemPCIVendorLookup()
+        )
+        cachedVulkanGPUs = selection.eligible
+        cachedSkippedIntelVulkanGPUs = selection.skippedIntel
+        cachedPrimaryVulkanDevice = selection.eligibleIndices.first.map { handles[$0] }
+        gpuFound = !selection.eligible.isEmpty
+    }
+
     /// The threads llama.cpp computes on (what runs on the CPU: all of it on a machine without a GPU): every logical
     /// processor up to 8, where llama.cpp's default is 4; `DIGUP_THREADS` says otherwise. 43 photos, 2026-10-12: an
     /// i5-8350U laptop (4 cores, 8 threads) 227 s on 4 threads, 174 s on 8; a Core Ultra 9 285K (8 + 16
     /// cores) 48 s on 4, 31 s on 8, 29–30 s on 12, 40 s on 24 (its slow cores hold the others back).
     static let threads: Int32 = {
-        let chosen = ProcessInfo.processInfo.environment["DIGUP_THREADS"].flatMap(Int32.init)
+        let chosen = IntelNPUBootstrap.envValue("DIGUP_THREADS")
+            .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return max(1, chosen ?? Int32(min(ProcessInfo.processInfo.activeProcessorCount, 8)))
     }()
 
     private static func backendFolders() -> [String] {
-        let environment = ProcessInfo.processInfo.environment
         var folders: [String] = []
-        if let chosen = environment["DIGUP_BACKENDS"],
-           !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let chosen = IntelNPUBootstrap.envValue("DIGUP_BACKENDS")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !chosen.isEmpty {
             folders.append(chosen)
         }
         if let executable = Bundle.main.executableURL {
@@ -763,7 +893,7 @@ public final class LlamaEmbedder: Embedder {
         loweredName.contains("-x64") || loweredName.contains("-sse42") || loweredName.contains("-arm")
     }
 
-    /// Loads only the best CPU variant module (`[lib]ggml-cpu-*.[so|dll]`) without touching Vulkan/CUDA DLLs.
+    /// Loads only the best CPU variant module (`[lib]ggml-cpu-*.[so|dll]`) without touching Vulkan DLLs.
     private static func loadCPUBackendOnly() {
         #if os(Windows)
         let prefix = "ggml-cpu-"
@@ -815,12 +945,12 @@ public final class LlamaEmbedder: Embedder {
         }
     }
 
-    /// Loads GPU backend modules (`cuda`/`vulkan`) when the CPU backend was already loaded earlier.
+    /// Loads ONLY the Vulkan GPU backend module (`ggml-vulkan.dll` / `libggml-vulkan.so`).
     private static func loadGPUBackendsOnly() {
         #if os(Windows)
-        let names = ["ggml-cuda.dll", "ggml-vulkan.dll"]
+        let names = ["ggml-vulkan.dll"]
         #else
-        let names = ["libggml-cuda.so", "libggml-vulkan.so"]
+        let names = ["libggml-vulkan.so"]
         #endif
         let fm = FileManager.default
         for folder in backendFolders() {
@@ -852,12 +982,32 @@ public final class LlamaEmbedder: Embedder {
         }
     }
 
+    private static func unloadNonVulkanGPUBackends() {
+        for index in (0..<ggml_backend_reg_count()).reversed() {
+            let registry = ggml_backend_reg_get(index)
+            let regName = ggml_backend_reg_name(registry).map { String(cString: $0) } ?? ""
+            if regName == "Vulkan" { continue }
+            if (0..<ggml_backend_reg_dev_count(registry)).contains(where: { isGPU(ggml_backend_reg_dev_get(registry, $0)) }) {
+                ggml_backend_unload(registry)
+            }
+        }
+    }
+
     private static func logLoadedBackends(note: String?) {
         let names = (0..<ggml_backend_reg_count()).map {
             String(cString: ggml_backend_reg_name(ggml_backend_reg_get($0)))
         }.joined(separator: ", ")
         let suffix = note.map { " (\($0))" } ?? ""
         LlamaLog.shared.line("backends: \(names)\(suffix)")
+        if !cachedVulkanGPUs.isEmpty {
+            let list = cachedVulkanGPUs.map { gpu in
+                "\(gpu.name) [\(gpu.vendor), \(gpu.isDiscrete ? "discrete" : "integrated"), \(gpu.memoryBytes / (1024 * 1024)) MiB]"
+            }.joined(separator: "; ")
+            LlamaLog.shared.line("vulkan gpus: \(list)")
+        }
+        if !cachedSkippedIntelVulkanGPUs.isEmpty {
+            LlamaLog.shared.line("vulkan skipped intel gpus (routed to OpenVINO): \(cachedSkippedIntelVulkanGPUs.joined(separator: "; "))")
+        }
     }
     #endif
 }

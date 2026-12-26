@@ -185,11 +185,11 @@ pub async fn check(app: &AppHandle, asked: bool) {
     match result {
         Ok(Some(update)) => {
             log(&shell, &format!("found {} ({})", update.version, update.download_url));
-            {
-                let mut settings = shell.settings.lock().unwrap();
-                settings.update_checked = now();
-                let _ = settings.save(&shell.settings_path);
-            }
+            let checked_at = now();
+            let _ = crate::update_settings(&shell, move |settings| {
+                settings.update_checked = checked_at;
+            })
+            .await;
             // Update `found` before returning `phase` to Idle so observers never see Idle with stale `found`.
             *shell.updates.found.lock().unwrap() = Some(update);
             *shell.updates.phase.lock().unwrap() = Phase::Idle;
@@ -206,11 +206,11 @@ pub async fn check(app: &AppHandle, asked: bool) {
         }
         Ok(None) => {
             log(&shell, "up to date");
-            {
-                let mut settings = shell.settings.lock().unwrap();
-                settings.update_checked = now();
-                let _ = settings.save(&shell.settings_path);
-            }
+            let checked_at = now();
+            let _ = crate::update_settings(&shell, move |settings| {
+                settings.update_checked = checked_at;
+            })
+            .await;
             *shell.updates.found.lock().unwrap() = None;
             *shell.updates.phase.lock().unwrap() = Phase::Idle;
             changed(app);
@@ -343,6 +343,7 @@ pub async fn install(app: &AppHandle) {
 fn recover_after_failed_install(app: &AppHandle, shell: &Arc<Shell>) {
     if shell.quitting.swap(false, Ordering::SeqCst) {
         shell.search.set_quitting(false);
+        crate::start_ui_worker(app, shell);
         crate::watch_folders(app);
     }
 }

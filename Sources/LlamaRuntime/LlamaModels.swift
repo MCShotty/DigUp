@@ -18,8 +18,9 @@ public struct LlamaModels: Sendable {
     /// then: the developer's Hugging Face cache mustn't hide a download that's missing. Without it (the CLI):
     /// Application Support, then the Hugging Face cache.
     public static var folders: [URL] {
-        if let chosen = ProcessInfo.processInfo.environment["DIGUP_MODELS"],
-           !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let chosen = IntelNPUBootstrap.envValue("DIGUP_MODELS")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !chosen.isEmpty {
             return [URL(fileURLWithPath: chosen)]
         }
         return [ModelFiles.installed, ModelFiles.huggingFaceSnapshot]

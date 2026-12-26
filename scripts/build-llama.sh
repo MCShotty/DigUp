@@ -4,10 +4,10 @@
 # Metal shaders are embedded and compiled on first use, so no Metal toolchain is needed. CMake comes from PATH, or from
 # a venv in Vendor/ (needs uv). Does nothing when that build is already there; build.sh runs it every time.
 # On Linux and Windows it builds shared libraries instead, with ggml's backends as modules loaded at run
-# time (GGML_BACKEND_DL): the CPU variants always, CUDA when nvcc is found (CUDACXX, or on PATH; CUDA_ARCHS picks the GPU
-# architectures, default native), else Vulkan when its SDK is. LLAMA_SOURCE / LLAMA_BUILD point at an existing clone and
-# build folder. On Windows it runs in Git for Windows' bash inside the MSVC environment (vcvars64) and
-# leaves DLLs with their import libraries.
+# time (GGML_BACKEND_DL): the CPU variants always, Vulkan when its SDK (glslc) is found, else CUDA when nvcc is
+# (CUDACXX, or on PATH; CUDA_ARCHS picks the GPU architectures, default native; set LLAMA_FLAVOR=cuda|vulkan|cpu to
+# override). LLAMA_SOURCE / LLAMA_BUILD point at an existing clone and build folder. On Windows it runs in Git for
+# Windows' bash inside the MSVC environment (vcvars64) and leaves DLLs with their import libraries.
 set -euo pipefail
 SCRIPT=$(realpath "$0" 2>/dev/null || (cd "$(dirname "$0")" && printf '%s/%s' "$PWD" "$(basename "$0")"))
 cd "$(dirname "$0")/.."
@@ -27,10 +27,15 @@ if [[ $OS == MINGW* || $OS == MSYS* ]]; then
 fi
 if [[ $OS == Darwin ]]; then
   FLAVOR=metal
-elif command -v "${CUDACXX:-nvcc}" > /dev/null; then
-  FLAVOR=cuda
+elif [[ -n "${LLAMA_FLAVOR:-}" ]]; then
+  case "$LLAMA_FLAVOR" in
+    vulkan|cuda|cpu) FLAVOR="$LLAMA_FLAVOR" ;;
+    *) echo "unknown LLAMA_FLAVOR: $LLAMA_FLAVOR (expected vulkan, cuda, or cpu)" >&2; exit 2 ;;
+  esac
 elif command -v glslc > /dev/null; then
   FLAVOR=vulkan
+elif command -v "${CUDACXX:-nvcc}" > /dev/null; then
+  FLAVOR=cuda
 else
   FLAVOR=cpu
 fi

@@ -2,27 +2,41 @@ import AppKit
 import DigUpKit
 import SwiftUI
 
-/// The app's own colors, from its icon (moss tiles around an amber D, `Resources/AppIcon`): amber marks what DigUp
-/// finds (accent icons), moss is for brand moments (onboarding's glow and tiles); selection and controls follow the
-/// system accent color like any Mac app.
+/// Tight 4-step typography scale and restrained icon sizes shared across the app.
+enum Typography {
+    static let titleSize: CGFloat = 20
+    static let headingSize: CGFloat = 15
+    static let bodySize: CGFloat = 13
+    static let captionSize: CGFloat = 11
+
+    static let title = Font.system(size: titleSize, weight: .bold)
+    static let heading = Font.system(size: headingSize, weight: .semibold)
+    static let body = Font.system(size: bodySize)
+    static let bodyMedium = Font.system(size: bodySize, weight: .medium)
+    static let bodySemibold = Font.system(size: bodySize, weight: .semibold)
+    static let caption = Font.system(size: captionSize)
+    static let captionMedium = Font.system(size: captionSize, weight: .medium)
+    static let captionSemibold = Font.system(size: captionSize, weight: .semibold)
+    static let code = Font.system(size: captionSize, design: .monospaced)
+
+    static let iconSmall: CGFloat = 12
+    static let iconMedium: CGFloat = 16
+    static let iconLarge: CGFloat = 28
+}
+
+/// The app's own solid colors, from its icon (moss tiles around an amber D, `Resources/AppIcon`): amber/ember marks
+/// what DigUp finds, moss/leaf is for brand accents; selection and controls follow the system accent color.
 enum Brand {
     static let amber = Color(red: 0.949, green: 0.635, blue: 0.165)    // #F2A22A, the D
-    static let ember = Color(red: 0.851, green: 0.482, blue: 0.102)    // #D97B1A, a deeper amber that holds up on white
-    static let moss = Color(red: 0.208, green: 0.400, blue: 0.322)     // #356652, the darkest tile
+    static let ember = Color(red: 0.851, green: 0.482, blue: 0.102)    // #D97B1A, holds up on light surfaces
+    static let moss = Color(red: 0.208, green: 0.400, blue: 0.322)     // #356652, dark icon tile
     static let leaf = Color(red: 0.310, green: 0.502, blue: 0.345)     // #4F8058
-    static let sprout = Color(red: 0.635, green: 0.780, blue: 0.557)   // #A2C78E, a light tile
-    /// Accent icons: the D's amber.
-    static let gradient = LinearGradient(colors: [amber, ember], startPoint: .top, endPoint: .bottom)
-    /// Tiles with a white symbol on them, like the icon's.
-    static let tile = LinearGradient(colors: [leaf, moss], startPoint: .top, endPoint: .bottom)
-    /// The soft glow behind onboarding's steps.
-    static let wash = LinearGradient(colors: [sprout, leaf], startPoint: .topLeading, endPoint: .bottomTrailing)
 }
 
 /// ⇧ ⌘ Space as keycaps.
 struct Keycaps: View {
     let caps: [String]
-    var size: CGFloat = 12
+    var size: CGFloat = Typography.captionSize
 
     var body: some View {
         HStack(spacing: size * 0.3) {
@@ -43,18 +57,29 @@ struct Keycaps: View {
     }
 }
 
-/// "p. 3" or "0:06" on a result: the page or moment that matched.
+/// "p. 3" or "0:06" on a result: plain secondary metadata in lists, or a dark scrim pill over images/video frames.
 struct PlaceBadge: View {
     let text: String
+    var icon: String? = nil
     var onImage = false
 
     var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-            .foregroundStyle(onImage ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(onImage ? AnyShapeStyle(.black.opacity(0.6)) : AnyShapeStyle(.quaternary)))
+        HStack(spacing: 3) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: Typography.captionSize, weight: .medium))
+            }
+            Text(text)
+                .font((onImage ? Typography.captionSemibold : Typography.caption).monospacedDigit())
+        }
+        .foregroundStyle(onImage ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+        .padding(.horizontal, onImage ? 6 : 0)
+        .padding(.vertical, onImage ? 2 : 0)
+        .background {
+            if onImage {
+                Capsule().fill(Color.black.opacity(0.65))
+            }
+        }
     }
 }
 
@@ -94,7 +119,7 @@ struct MomentBar: View {
     }
 }
 
-/// What a folder holds, compactly: 📷 136  🖼 104  📄 25 … (the full wording in the tooltip).
+/// What a folder holds, compactly: icon + count per kind (the full wording in the tooltip).
 struct KindCounts: View {
     let counts: [FileKind: Int]
 
@@ -107,7 +132,7 @@ struct KindCounts: View {
                     .fixedSize()
             }
         }
-        .font(.system(size: 11).monospacedDigit())
+        .font(Typography.caption.monospacedDigit())
         .foregroundStyle(.secondary)
         .help(description)
         .accessibilityElement(children: .ignore)
@@ -125,7 +150,7 @@ struct KindCounts: View {
 private struct CompactLabel: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 3) {
-            configuration.icon.font(.system(size: 10))
+            configuration.icon.font(.system(size: Typography.captionSize))
             configuration.title
         }
     }
@@ -155,8 +180,9 @@ func openFolderPrivacySettings() {
     }
 }
 
-/// Matched words, which FTS marks with « », in bold.
-func highlighted(_ text: String, size: CGFloat) -> AttributedString {
+/// Matched words, which FTS marks with « », in bold while preserving the caller's font size and design.
+func highlighted(_ text: String, size: CGFloat = Typography.captionSize,
+                 design: Font.Design = .default) -> AttributedString {
     var result = AttributedString()
     var bold = false
     var piece = ""
@@ -164,7 +190,7 @@ func highlighted(_ text: String, size: CGFloat) -> AttributedString {
         guard !piece.isEmpty else { return }
         var run = AttributedString(piece)
         if bold {
-            run.font = .system(size: size, weight: .bold)
+            run.font = .system(size: size, weight: .bold, design: design)
             run.foregroundColor = .primary
         }
         result += run
@@ -181,6 +207,387 @@ func highlighted(_ text: String, size: CGFloat) -> AttributedString {
     return result
 }
 
+// MARK: Hover
+
+/// Uniform full-row hover and selection fill for clickable rows and buttons.
+struct RowHoverModifier: ViewModifier {
+    var selected: Bool = false
+    var cornerRadius: CGFloat = 8
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(selected ? Color.accentColor.opacity(0.22)
+                      : hovering ? Color.primary.opacity(0.06) : Color.clear))
+            .onHover { hovering = $0 }
+    }
+}
+
+extension View {
+    func rowHover(selected: Bool = false, cornerRadius: CGFloat = 8) -> some View {
+        modifier(RowHoverModifier(selected: selected, cornerRadius: cornerRadius))
+    }
+}
+
+// MARK: Unified Skeletons
+
+/// Single calm placeholder bar shared by every loading state across the app.
+struct SkeletonBar: View {
+    var width: CGFloat? = nil
+    var height: CGFloat = 11
+    var cornerRadius: CGFloat = 4
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.primary.opacity(0.08))
+            .frame(width: width, height: height)
+            .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
+            .accessibilityHidden(true)
+    }
+}
+
+struct ResultRowSkeleton: View {
+    var titleWidth: CGFloat = 150
+    var subtitleWidth: CGFloat = 110
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SkeletonBar(width: ThumbnailView.side, height: ThumbnailView.side, cornerRadius: 6)
+            VStack(alignment: .leading, spacing: 5) {
+                SkeletonBar(width: titleWidth, height: 12)
+                SkeletonBar(width: subtitleWidth, height: 10)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+    }
+}
+
+struct GridCellSkeleton: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SkeletonBar(height: 132, cornerRadius: 8)
+            VStack(alignment: .leading, spacing: 4) {
+                SkeletonBar(width: 120, height: 11)
+                SkeletonBar(width: 84, height: 9)
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+}
+
+struct CodeRowSkeleton: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            SkeletonBar(width: 30, height: 30, cornerRadius: 6)
+            VStack(alignment: .leading, spacing: 5) {
+                SkeletonBar(width: 180, height: 12)
+                SkeletonBar(width: 280, height: 10)
+                SkeletonBar(width: 220, height: 10)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+}
+
+struct FolderRowSkeleton: View {
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            SkeletonBar(width: 32, height: 32, cornerRadius: 6)
+            VStack(alignment: .leading, spacing: 5) {
+                SkeletonBar(width: 130, height: 12)
+                SkeletonBar(width: 210, height: 10)
+            }
+            Spacer(minLength: 8)
+            SkeletonBar(width: 90, height: 11)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct PreviewSkeleton: View {
+    let imageSize: CGSize
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SkeletonBar(height: imageSize.height, cornerRadius: 8)
+                .frame(maxWidth: imageSize.width)
+                .frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 6) {
+                SkeletonBar(width: 180, height: 14)
+                SkeletonBar(width: 140, height: 10)
+                SkeletonBar(width: 210, height: 10)
+            }
+            .padding(.top, 12)
+            VStack(alignment: .leading, spacing: 6) {
+                SkeletonBar(width: 160, height: 11)
+                SkeletonBar(width: 220, height: 10)
+            }
+            .padding(.top, 14)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+// MARK: Shared Views
+
+/// Consistent empty state across the search panel and search window.
+struct EmptyStateView: View {
+    let symbol: String
+    let title: String
+    var message: String? = nil
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: Typography.iconLarge, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(Typography.heading)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 440)
+            if let message {
+                Text(message)
+                    .font(Typography.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+            }
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .padding(.top, 6)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Shared code-search prompt when code search is off or no code query has been typed yet.
+struct CodePromptView: View {
+    let isOff: Bool
+    var examples: [String] = []
+    let chooseFolders: () -> Void
+    var tryExample: ((String) -> Void)? = nil
+
+    static let panelExamples = [
+        "code: retry a request with backoff",
+        "code: where the settings are saved",
+        "code: parse the command line options",
+    ]
+    static let windowExamples = [
+        "retry a request with backoff",
+        "where the settings are saved",
+        "parse the command line options",
+    ]
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: FileKind.code.symbol)
+                .font(.system(size: Typography.iconLarge, weight: .medium))
+                .foregroundStyle(Brand.ember)
+            if isOff {
+                Text("Code search is off")
+                    .font(Typography.heading)
+                Text("Search code by behavior or symbol name in a separate index.")
+                    .font(Typography.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                Button("Choose Code Folders…", action: chooseFolders)
+                    .padding(.top, 4)
+            } else {
+                Text("Search your code")
+                    .font(Typography.heading)
+                Text("Describe what the code does, or type a symbol name.")
+                    .font(Typography.body)
+                    .foregroundStyle(.secondary)
+                if !examples.isEmpty, let tryExample {
+                    VStack(spacing: 6) {
+                        ForEach(examples, id: \.self) { example in
+                            CodeExampleButton(text: example) { tryExample(example) }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct CodeExampleButton: View {
+    let text: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(text)
+                .font(Typography.code)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Brand.leaf.opacity(hovering ? 0.2 : 0.12)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// Full-width clickable fold for weaker search matches, shared by the search panel and window.
+struct WeakerMatchesRow: View {
+    let count: Int
+    let expanded: Bool
+    var selected: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: Typography.captionSize, weight: .semibold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                Text(expanded ? "Weaker matches" : "\(count) weaker \(count == 1 ? "match" : "matches")")
+                    .font(Typography.captionMedium)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            .rowHover(selected: selected)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Shared row for an excluded/skipped folder across Settings (Folders & Code) and Onboarding.
+struct SkippedFolderRow: View {
+    let path: String
+    let help: String
+    var iconSide: CGFloat = 18
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .frame(width: iconSide, height: iconSide)
+            Text(tildePath(path))
+                .font(iconSide <= 16 ? Typography.caption : Typography.body)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Button(action: remove) {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: Typography.iconMedium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(help)
+            .accessibilityLabel("Stop skipping \((path as NSString).lastPathComponent)")
+        }
+    }
+}
+
+/// Shared "Open code in" editor selector used in Onboarding and Settings → Code.
+struct CodeEditorPicker: View {
+    let selectedID: String?
+    var inForm: Bool = true
+    let onChange: (String) -> Void
+    @State private var installedEditors: [CodeEditor] = []
+    @State private var chosenEditorID = CodeEditor.defaultApp.id
+
+    var body: some View {
+        Group {
+            if inForm {
+                picker
+            } else {
+                HStack(spacing: 8) {
+                    Text("Open code in")
+                        .font(Typography.body)
+                    picker
+                        .labelsHidden()
+                        .fixedSize()
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .onAppear { syncEditors() }
+        .onChange(of: selectedID) { _, newValue in
+            chosenEditorID = CodeEditor.chosen(newValue, from: installedEditors).id
+        }
+    }
+
+    private var picker: some View {
+        Picker("Open code in", selection: Binding(get: { chosenEditorID }, set: {
+            chosenEditorID = $0
+            onChange($0)
+        })) {
+            ForEach(installedEditors) { editor in Text(editor.name).tag(editor.id) }
+            Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
+        }
+    }
+
+    private func syncEditors() {
+        let editors = CodeEditor.installed
+        installedEditors = editors
+        chosenEditorID = CodeEditor.chosen(selectedID, from: editors).id
+    }
+}
+
+/// Shared boolean setting row: native Form toggle in Settings, or full-row clickable toggle in Onboarding.
+struct SettingToggleRow: View {
+    let title: String
+    var detail: String? = nil
+    var detailIsError: Bool = false
+    @Binding var isOn: Bool
+    var inForm: Bool = false
+
+    var body: some View {
+        if inForm {
+            Toggle(isOn: $isOn) { label }
+        } else {
+            HStack(alignment: .center, spacing: 16) {
+                label
+                Spacer(minLength: 0)
+                Toggle(title, isOn: $isOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .rowHover(cornerRadius: 8)
+            .onTapGesture { isOn.toggle() }
+        }
+    }
+
+    private var label: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(inForm ? Typography.body : Typography.bodyMedium)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(Typography.caption)
+                    .foregroundStyle(detailIsError ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+// MARK: Shortcut Recorder
+
 /// Click, then press the new shortcut; Esc cancels. While it listens, the global hotkey steps aside (`listening`) so
 /// that pressing the current one lands here instead of opening the panel.
 struct ShortcutRecorder: View {
@@ -188,39 +595,45 @@ struct ShortcutRecorder: View {
     /// Tries a combination: nil when it's set, else why it can't be used.
     let apply: (KeyCombo) -> String?
     let listening: (Bool) -> Void
-    var capSize: CGFloat = 15
+    var capSize: CGFloat = Typography.headingSize
     @State private var recording = false
     @State private var problem: String?
+    @State private var hovering = false
 
     var body: some View {
         VStack(spacing: 6) {
             Button { setRecording(!recording) } label: {
                 Group {
                     if recording {
-                        Text("Press the new shortcut…").foregroundStyle(.secondary)
+                        Text("Press shortcut, Esc to cancel")
+                            .foregroundStyle(.secondary)
                     } else if let combo {
                         Keycaps(caps: combo.caps, size: capSize)
                     } else {
-                        Text("Click to set a shortcut").foregroundStyle(.secondary)
+                        Text("Set Shortcut")
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .font(.system(size: 13))
+                .font(Typography.body)
                 .frame(minWidth: 190, minHeight: capSize * 2.4)
                 .padding(.horizontal, 12)
                 .contentShape(Rectangle())
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(recording ? 0.03 : 0.05)))
+                    .fill(Color.primary.opacity(recording ? 0.03 : hovering ? 0.08 : 0.05)))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(recording ? Color.accentColor : Color.primary.opacity(0.15),
                                   lineWidth: recording ? 2 : 1))
             }
             .buttonStyle(.plain)
+            .onHover { hovering = $0 }
             .background(KeyCatcher(active: recording, onKey: handle, onResign: { setRecording(false) }))
             .accessibilityLabel(recording ? "Recording a new shortcut" : "Shortcut \(combo?.display ?? "none"), click to change")
-            Text(problem ?? (recording ? "Esc cancels" : "Click to change"))
-                .font(.system(size: 11))
-                .foregroundStyle(problem == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.red))
-                .multilineTextAlignment(.center)
+            if let problem {
+                Text(problem)
+                    .font(Typography.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
         }
         .onDisappear { setRecording(false) }
     }
@@ -276,7 +689,11 @@ private final class KeyCatcherView: NSView {
     var active = false
     var onKey: (NSEvent) -> Void = { _ in }
     var onResign: () -> Void = {}
-    private var resignObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var resignObserver: NSObjectProtocol?
+
+    deinit {
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+    }
 
     override var acceptsFirstResponder: Bool { active }
 

@@ -2,7 +2,7 @@ import DigUpKit
 import Foundation
 
 /// Where people keep code: the folders code search offers before you pick your own.
-enum CodeFolders {
+nonisolated enum CodeFolders {
     /// The home folder's folders that hold a repo (themselves or one level down): ~/Developer, ~/Projects, ~/Codes…,
     /// or `-codeLocations a:b` (tests point it at the testbed; a dev run never offers real folders). Desktop, Documents
     /// and Downloads are only looked into when they're searched already (macOS would ask first), for the usual names

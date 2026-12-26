@@ -102,6 +102,8 @@ nonisolated final class Engine: @unchecked Sendable {
     private var helperGeneration = 0
     private var helperStarted = Date()
     private var helperOutput = Data()
+    private var helperStdoutEOF = false
+    private var helperExitStatus: Int32?
     /// The folders changed while a helper ran: start a new one with them when it's gone.
     private var restartHelper = false
     /// A start asked while a helper was still on its way out (Resume right after Pause, the hours beginning): the
@@ -517,10 +519,11 @@ nonisolated final class Engine: @unchecked Sendable {
     /// 50 new files on any power source, then the backfill if the power policy allows; it exits a minute after
     /// its last file. Before the model has downloaded it only syncs (file names become searchable) and exits.
     private func startHelper() {
-        let (roots, excluded, types, paused, backfill): ([URL], [URL], [String], Bool, Bool) = lock.withLock {
-            (self.roots, self.excluded, self.excludedTypes, self.paused || heldUntil != nil, backfillBlocker == nil)
+        let (roots, excluded, types, paused, backfill, codeRoots, codeExcluded):
+            ([URL], [URL], [String], Bool, Bool, [URL], [URL]) = lock.withLock {
+            (self.roots, self.excluded, self.excludedTypes, self.paused || heldUntil != nil,
+             backfillBlocker == nil, self.codeRoots, self.codeExcluded)
         }
-        let (codeRoots, codeExcluded) = lock.withLock { (self.codeRoots, self.codeExcluded) }
         guard helper == nil, !paused else {
             // Paused, or outside the set hours: the next start syncs. Launched outside them, it never started.
             if helper == nil { update { if case .starting = $0.activity { $0.activity = .idle } } }
@@ -557,19 +560,24 @@ nonisolated final class Engine: @unchecked Sendable {
         process.standardError = stderrHandle ?? FileHandle.nullDevice
         helperGeneration += 1
         let generation = helperGeneration
+        helperStdoutEOF = false
+        helperExitStatus = nil
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 try? handle.close()
+                guard let self else { return }
+                indexQueue.async { self.helperStdoutEnded(generation: generation) }
+                return
             }
-            guard let self, !data.isEmpty else { return }
+            guard let self else { return }
             indexQueue.async { self.received(data, generation: generation) }
         }
         process.terminationHandler = { [weak self] process in
             let status = process.terminationStatus
             guard let self else { return }
-            indexQueue.async { self.helperExited(status: status, generation: generation) }
+            indexQueue.async { self.helperTerminated(status: status, generation: generation) }
         }
         do {
             try process.run()
@@ -787,8 +795,43 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
+    private func helperStdoutEnded(generation: Int) {
+        guard generation == helperGeneration else { return }
+        // Flush any trailing JSON line that arrived without a final newline before EOF.
+        if !helperOutput.isEmpty {
+            let line = helperOutput
+            helperOutput = Data()
+            if let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                handle(event)
+            }
+        }
+        helperStdoutEOF = true
+        if let status = helperExitStatus {
+            helperExitStatus = nil
+            helperExited(status: status, generation: generation)
+        }
+    }
+
+    private func helperTerminated(status: Int32, generation: Int) {
+        guard generation == helperGeneration else { return }
+        helperExitStatus = status
+        if helperStdoutEOF {
+            helperExitStatus = nil
+            helperExited(status: status, generation: generation)
+        } else {
+            // Safety fallback in case a descriptor kept stdout open after termination.
+            indexQueue.asyncAfter(deadline: .now() + 2) { [self] in
+                guard generation == helperGeneration, let pending = helperExitStatus else { return }
+                helperExitStatus = nil
+                helperExited(status: pending, generation: generation)
+            }
+        }
+    }
+
     private func helperExited(status: Int32, generation: Int) {
         guard generation == helperGeneration else { return }
+        helperStdoutEOF = false
+        helperExitStatus = nil
         try? helperInput?.close()
         helperInput = nil
         helper = nil

@@ -117,3 +117,22 @@ function shortcutKeyName(code) {
                   Quote: "Quote", BracketLeft: "BracketLeft", BracketRight: "BracketRight", Backslash: "Backslash" };
   return names[code] || null;
 }
+
+/// Splits a hotkey label ("Ctrl+Shift+Space", "Ctrl++", "⇧⌘Space", "⇧⌘+") into keycap parts
+/// without dropping a literal "+" key.
+function splitHotkey(hotkey) {
+  const raw = String(hotkey || "").trim();
+  if (!raw) return [];
+  if (/^[⌃⌥⇧⌘]/.test(raw)) {
+    const signs = [...raw.replace(/[^⌃⌥⇧⌘]/g, "")];
+    const key = raw.replace(/[⌃⌥⇧⌘]/g, "");
+    return [...signs, ...(key ? [key] : [])];
+  }
+  if (!raw.includes("+")) return [raw];
+  if (raw === "+") return ["+"];
+  const trailingPlus = /\+\s*\+$/.test(raw);
+  const body = trailingPlus ? raw.replace(/\+\s*\+$/, "") : raw;
+  const parts = body.split("+").map((part) => part.trim()).filter(Boolean);
+  if (trailingPlus) parts.push("+");
+  return parts;
+}

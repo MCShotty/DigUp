@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -128,25 +128,36 @@ impl ProcessGuard {
     }
 }
 
-/// Terminates `child` and its descendants (e.g. `digup_npu_worker.py` / `ffmpeg`). Must only be called before `child`
-/// is reaped so its PID/PGID cannot be recycled.
-fn kill_tree(child: &mut Child, guard: &ProcessGuard) {
+/// Terminates any surviving descendants in `guard`'s process group / Job Object (safe even after direct `child` exit).
+fn kill_process_group(guard: &ProcessGuard) {
     #[cfg(windows)]
     if let Some(job) = &guard.job {
         job.terminate();
     }
     #[cfg(unix)]
-    {
-        let pid = if guard.pgid > 1 { guard.pgid } else { child.id() as libc::pid_t };
+    if guard.pgid > 1 {
+        // SAFETY: `guard.pgid` was created with `setpgid(0, 0)` and remains allocated while any descendant lives.
+        unsafe {
+            libc::kill(-guard.pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = guard;
+}
+
+/// Terminates `child` and its descendants (e.g. `digup_npu_worker.py` / `ffmpeg`). Must only be called before `child`
+/// is reaped so its PID/PGID cannot be recycled.
+fn kill_tree(child: &mut Child, guard: &ProcessGuard) {
+    kill_process_group(guard);
+    #[cfg(unix)]
+    if guard.pgid <= 1 {
+        let pid = child.id() as libc::pid_t;
         if pid > 1 {
-            // SAFETY: pid is the process group leader of our un-reaped child (`setpgid(0, 0)` on spawn).
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
-    #[cfg(not(any(windows, unix)))]
-    let _ = guard;
     let _ = child.kill();
 }
 
@@ -242,7 +253,7 @@ pub fn run_with_timeout(command: Command, timeout: Duration) -> Result<(ExitStat
 }
 
 /// Runs a one-shot helper command with a hard wall-clock timeout, optional stderr log file, and periodic cancellation
-/// polling (terminating the full process group / Job Object on timeout or cancel).
+/// polling (terminating the full process group / Job Object on timeout, cancel, or lingering grandchild stdout).
 pub fn run_cancellable_with_timeout(
     mut command: Command,
     timeout: Duration,
@@ -272,32 +283,62 @@ pub fn run_cancellable_with_timeout(
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let guard = ProcessGuard::for_child(&child);
     let mut stdout = child.stdout.take().ok_or_else(|| "no stdout".to_string())?;
-    let reader = std::thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let bytes = reader.join().unwrap_or_default();
-                drop(guard);
-                return Ok((status, bytes));
+                // Direct child exited; bound stdout EOF wait so a lingering grandchild inheriting stdout can never
+                // wedge this call past cancel/timeout.
+                let drain_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+                loop {
+                    let remaining = drain_deadline.saturating_duration_since(Instant::now());
+                    match out_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                        Ok(bytes) => {
+                            drop(guard);
+                            return Ok((status, bytes));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            drop(guard);
+                            return Ok((status, Vec::new()));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if is_cancelled() {
+                                kill_process_group(&guard);
+                                drop(guard);
+                                return Err("cancelled".to_string());
+                            }
+                            if Instant::now() >= drain_deadline {
+                                kill_process_group(&guard);
+                                let bytes = out_rx.recv_timeout(Duration::from_millis(300)).unwrap_or_default();
+                                drop(guard);
+                                if bytes.is_empty() && Instant::now() >= deadline {
+                                    return Err(format!("timed out after {} s", timeout.as_secs()));
+                                }
+                                return Ok((status, bytes));
+                            }
+                        }
+                    }
+                }
             }
             Ok(None) => {
                 if is_cancelled() {
                     kill_tree(&mut child, &guard);
                     let _ = child.wait();
-                    let _ = reader.join();
                     drop(guard);
+                    let _ = out_rx.recv_timeout(Duration::from_millis(200));
                     return Err("cancelled".to_string());
                 }
                 if Instant::now() >= deadline {
                     kill_tree(&mut child, &guard);
                     let _ = child.wait();
-                    let _ = reader.join();
                     drop(guard);
+                    let _ = out_rx.recv_timeout(Duration::from_millis(200));
                     return Err(format!("timed out after {} s", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -305,8 +346,8 @@ pub fn run_cancellable_with_timeout(
             Err(error) => {
                 kill_tree(&mut child, &guard);
                 let _ = child.wait();
-                let _ = reader.join();
                 drop(guard);
+                let _ = out_rx.recv_timeout(Duration::from_millis(200));
                 return Err(error.to_string());
             }
         }
@@ -410,157 +451,298 @@ struct SearchInner {
     running: Arc<Mutex<Option<Searching>>>,
     next_id: AtomicU64,
     quitting: AtomicBool,
-    consecutive_timeouts: AtomicU64,
+    /// `(helper_number, consecutive_timeout_count)` so stale timeouts from helper #1 never kill helper #2.
+    timeout_strikes: Mutex<(u64, u64)>,
     on_event: EventSink,
 }
 
 struct Searching {
-    child: Child,
-    stdin: ChildStdin,
-    guard: ProcessGuard,
+    child_and_guard: Arc<Mutex<Option<(Child, ProcessGuard)>>>,
+    /// Separate lock from `running` & `child_and_guard` so `stop_sync` can terminate a wedged helper without blocking
+    /// on a full stdin pipe write.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pid: u32,
     number: u64,
+    superseded: Arc<AtomicBool>,
     /// Replies still to come, by request id. Each process has its own, so one that dies fails only its own requests.
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
 }
 
+struct WriteHandle {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    number: u64,
+}
+
 impl SearchInner {
+    fn kill_searching(searching: Searching, already_exited: bool) {
+        searching.superseded.store(true, Ordering::SeqCst);
+        searching.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Ok(mut stdin_guard) = searching.stdin.try_lock() {
+            stdin_guard.take();
+        }
+        if let Some((mut child, guard)) = searching
+            .child_and_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if already_exited {
+                kill_process_group(&guard);
+            } else {
+                kill_tree(&mut child, &guard);
+                let _ = child.wait();
+            }
+            drop(guard);
+        }
+    }
+
+    fn evict_number(&self, number: u64) {
+        let taken = {
+            let mut running = self.running.lock().unwrap();
+            if running.as_ref().is_some_and(|s| s.number == number) {
+                if let Some(s) = running.as_ref() {
+                    s.superseded.store(true, Ordering::SeqCst);
+                }
+                running.take()
+            } else {
+                None
+            }
+        };
+        if let Some(broken) = taken {
+            Self::kill_searching(broken, false);
+            (self.on_event)(json!({"event": "exit"}));
+        }
+    }
+
+    fn write_to_handle(
+        &self,
+        handle: WriteHandle,
+        id: u64,
+        request: &Value,
+    ) -> Result<(oneshot::Receiver<Value>, PendingGuard, u64), String> {
+        let (sender, receiver) = oneshot::channel();
+        handle.pending.lock().unwrap().insert(id, sender);
+        let write_result = {
+            let mut stdin_guard = handle.stdin.lock().unwrap();
+            match stdin_guard.as_mut() {
+                Some(stdin) => writeln!(stdin, "{request}").and_then(|_| stdin.flush()),
+                None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "helper stopped")),
+            }
+        };
+        if let Err(error) = write_result {
+            handle.pending.lock().unwrap().remove(&id);
+            self.evict_number(handle.number);
+            return Err(format!("DigUp's helper isn't answering: {error}"));
+        }
+        Ok((
+            receiver,
+            PendingGuard { pending: handle.pending, id, active: true },
+            handle.number,
+        ))
+    }
+
+    /// Checks whether a live helper is in `self.running`; if dead, evicts it (killing descendants and emitting `"exit"`).
+    /// Returns a cloned `WriteHandle` with `self.running` unlocked so blocking stdin writes never block `stop_sync()`.
+    fn acquire_existing_handle(&self) -> Option<WriteHandle> {
+        let mut dead_eviction: Option<(Searching, bool)> = None;
+        let handle = {
+            let mut running = self.running.lock().unwrap();
+            if let Some(searching) = running.as_ref() {
+                let wait_state = searching
+                    .child_and_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                    .map(|(child, _)| child.try_wait());
+                match wait_state {
+                    Some(Ok(None)) => Some(WriteHandle {
+                        stdin: searching.stdin.clone(),
+                        pending: searching.pending.clone(),
+                        number: searching.number,
+                    }),
+                    Some(Ok(Some(_))) => {
+                        searching.superseded.store(true, Ordering::SeqCst);
+                        dead_eviction = running.take().map(|s| (s, true));
+                        None
+                    }
+                    _ => {
+                        searching.superseded.store(true, Ordering::SeqCst);
+                        dead_eviction = running.take().map(|s| (s, false));
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((dead, already_exited)) = dead_eviction {
+            Self::kill_searching(dead, already_exited);
+            (self.on_event)(json!({"event": "exit"}));
+        }
+        handle
+    }
+
     fn try_send_existing(
         &self,
         id: u64,
         request: &Value,
-    ) -> Result<Option<(oneshot::Receiver<Value>, PendingGuard)>, String> {
-        let mut running = self.running.lock().unwrap();
-        if let Some(searching) = running.as_mut() {
-            match searching.child.try_wait() {
-                Ok(None) => {
-                    return Self::write_request(&mut running, id, request).map(Some);
-                }
-                Ok(Some(_)) => {
-                    *running = None;
-                }
-                Err(_) => {
-                    if let Some(mut dead) = running.take() {
-                        std::thread::spawn(move || {
-                            kill_tree(&mut dead.child, &dead.guard);
-                            let _ = dead.child.wait();
-                            drop(dead.guard);
-                        });
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn write_request(
-        running: &mut Option<Searching>,
-        id: u64,
-        request: &Value,
-    ) -> Result<(oneshot::Receiver<Value>, PendingGuard), String> {
-        let searching = running.as_mut().ok_or_else(|| "DigUp's helper stopped".to_string())?;
-        let (sender, receiver) = oneshot::channel();
-        let pending = searching.pending.clone();
-        pending.lock().unwrap().insert(id, sender);
-        if let Err(error) = writeln!(searching.stdin, "{request}").and_then(|_| searching.stdin.flush()) {
-            pending.lock().unwrap().remove(&id);
-            if let Some(mut broken) = running.take() {
-                std::thread::spawn(move || {
-                    kill_tree(&mut broken.child, &broken.guard);
-                    let _ = broken.child.wait();
-                    drop(broken.guard);
-                });
-            }
-            return Err(format!("DigUp's helper isn't answering: {error}"));
-        }
-        Ok((receiver, PendingGuard { pending, id, active: true }))
+    ) -> Result<Option<(oneshot::Receiver<Value>, PendingGuard, u64)>, String> {
+        let Some(handle) = self.acquire_existing_handle() else {
+            return Ok(None);
+        };
+        self.write_to_handle(handle, id, request).map(Some)
     }
 
     fn start_and_send(
         &self,
         id: u64,
         request: &Value,
-    ) -> Result<(oneshot::Receiver<Value>, PendingGuard), String> {
-        // Serialize process spawns against `stop()` so an exiting helper's preview-dir cleanup / VRAM teardown
-        // never collides with a freshly spawned helper.
-        let _lifecycle = self.lifecycle.lock().unwrap();
-        if self.quitting.load(Ordering::SeqCst) {
-            return Err("DigUp is closing".to_string());
-        }
-        let mut running = self.running.lock().unwrap();
-        if let Some(searching) = running.as_mut() {
-            if matches!(searching.child.try_wait(), Ok(None)) {
-                return Self::write_request(&mut running, id, request);
+    ) -> Result<(oneshot::Receiver<Value>, PendingGuard, u64), String> {
+        let handle = {
+            // Serialize process spawns against `stop()` so an exiting helper's preview-dir cleanup / VRAM teardown
+            // never collides with a freshly spawned helper.
+            let _lifecycle = self.lifecycle.lock().unwrap();
+            if self.quitting.load(Ordering::SeqCst) {
+                return Err("DigUp is closing".to_string());
             }
-            if let Some(mut dead) = running.take() {
-                drop(running);
-                kill_tree(&mut dead.child, &dead.guard);
-                let _ = dead.child.wait();
-                drop(dead.guard);
-                running = self.running.lock().unwrap();
+            if let Some(existing) = self.acquire_existing_handle() {
+                existing
+            } else {
+                if self.quitting.load(Ordering::SeqCst) {
+                    return Err("DigUp is closing".to_string());
+                }
+                // Spawn OUTSIDE `self.running.lock()` so log rotation and fork/exec never block `pid()` or `stop`.
+                let launch = self.launch.lock().unwrap().clone();
+                let (mut child, stdin, stdout, guard) = launch.spawn()?;
+                if self.quitting.load(Ordering::SeqCst) {
+                    drop(stdin);
+                    drop(stdout);
+                    kill_tree(&mut child, &guard);
+                    let _ = child.wait();
+                    drop(guard);
+                    return Err("DigUp is closing".to_string());
+                }
+                let pid = child.id();
+                let number = STARTED.fetch_add(1, Ordering::Relaxed);
+                let superseded = Arc::new(AtomicBool::new(false));
+                let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
+                let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
+                let child_and_guard = Arc::new(Mutex::new(Some((child, guard))));
+                let searching = Searching {
+                    child_and_guard,
+                    stdin: stdin_arc.clone(),
+                    pid,
+                    number,
+                    superseded: superseded.clone(),
+                    pending: pending.clone(),
+                };
+                *self.running.lock().unwrap() = Some(searching);
+                let (replies, on_event, slot) = (pending.clone(), self.on_event.clone(), self.running.clone());
+                std::thread::spawn(move || {
+                    let mut saw_exit = false;
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                        match message.get("id").and_then(Value::as_u64) {
+                            Some(reply_id) => {
+                                if let Some(sender) = replies.lock().unwrap().remove(&reply_id) {
+                                    let _ = sender.send(message);
+                                }
+                            }
+                            None => {
+                                let is_current = !superseded.load(Ordering::SeqCst)
+                                    && slot.lock().unwrap().as_ref().is_some_and(|s| s.number == number);
+                                if !is_current {
+                                    continue;
+                                }
+                                if message.get("event").and_then(Value::as_str) == Some("exit") {
+                                    saw_exit = true;
+                                }
+                                on_event(message);
+                            }
+                        }
+                    }
+                    // Gone: its waiting requests fail (their senders drop here), and the next request starts another.
+                    replies.lock().unwrap().clear();
+                    let taken = {
+                        let mut slot = slot.lock().unwrap();
+                        if !superseded.load(Ordering::SeqCst)
+                            && slot.as_ref().is_some_and(|searching| searching.number == number)
+                        {
+                            superseded.store(true, Ordering::SeqCst);
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    let was_current = taken.is_some();
+                    if let Some(searching) = taken {
+                        if let Some((mut child, guard)) = searching
+                            .child_and_guard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            reap(&mut child, &guard);
+                            drop(guard);
+                        }
+                    }
+                    // Only emit a synthetic exit if this process was still the active helper and didn't already report
+                    // exit, so a replaced helper can never wipe a newer helper's encoder telemetry.
+                    if was_current && !saw_exit {
+                        on_event(json!({"event": "exit"}));
+                    }
+                });
+                WriteHandle { stdin: stdin_arc, pending, number }
             }
-        }
-        if self.quitting.load(Ordering::SeqCst) {
-            return Err("DigUp is closing".to_string());
-        }
-        *running = Some(self.start_locked()?);
-        Self::write_request(&mut running, id, request)
+        };
+        self.write_to_handle(handle, id, request)
     }
 
-    fn start_locked(&self) -> Result<Searching, String> {
-        let launch = self.launch.lock().unwrap().clone();
-        let (child, stdin, stdout, guard) = launch.spawn()?;
-        let number = STARTED.fetch_add(1, Ordering::Relaxed);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
-        let (replies, on_event, slot) = (pending.clone(), self.on_event.clone(), self.running.clone());
-        std::thread::spawn(move || {
-            let mut saw_exit = false;
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-                match message.get("id").and_then(Value::as_u64) {
-                    Some(id) => {
-                        if let Some(sender) = replies.lock().unwrap().remove(&id) {
-                            let _ = sender.send(message);
-                        }
-                    }
-                    None => {
-                        if message.get("event").and_then(Value::as_str) == Some("exit") {
-                            saw_exit = true;
-                        }
-                        on_event(message);
-                    }
+    fn stop_if_number(&self, target: Option<u64>) {
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let taken = {
+            let mut running = self.running.lock().unwrap();
+            if running
+                .as_ref()
+                .is_some_and(|searching| target.map_or(true, |num| searching.number == num))
+            {
+                if let Some(searching) = running.as_ref() {
+                    searching.superseded.store(true, Ordering::SeqCst);
                 }
+                running.take()
+            } else {
+                None
             }
-            // Gone: its waiting requests fail (their senders drop here), and the next request starts another.
-            replies.lock().unwrap().clear();
-            let taken = {
-                let mut slot = slot.lock().unwrap();
-                if slot.as_ref().is_some_and(|searching| searching.number == number) {
-                    slot.take()
+        };
+        if let Some(searching) = taken {
+            searching.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let maybe_stdin = searching.stdin.try_lock().ok().and_then(|mut g| g.take());
+            if let Some((mut child, guard)) = searching
+                .child_and_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                if let Some(stdin) = maybe_stdin {
+                    stop(child, stdin, &json!({"op": "quit"}).to_string(), guard);
                 } else {
-                    None
+                    // A pipe writer is currently blocked on `stdin`: kill the child immediately so the broken pipe
+                    // unblocks the writer instead of deadlocking.
+                    kill_tree(&mut child, &guard);
+                    let _ = child.wait();
+                    drop(guard);
                 }
-            };
-            let was_current = taken.is_some();
-            if let Some(mut searching) = taken {
-                reap(&mut searching.child, &searching.guard);
-                drop(searching.guard);
             }
-            // Only emit a synthetic exit if this process was still the active helper and didn't already report exit,
-            // so a replaced helper can never wipe a newer helper's encoder telemetry.
-            if was_current && !saw_exit {
-                on_event(json!({"event": "exit"}));
-            }
-        });
-        Ok(Searching { child, stdin, guard, number, pending })
+            // Emit synthetic exit inside `lifecycle` BEFORE any replacement helper can start, resetting encoder state
+            // atomically without racing with a freshly respawned helper.
+            (self.on_event)(json!({"event": "exit"}));
+        }
     }
 
     fn stop_sync(&self) {
-        let _lifecycle = self.lifecycle.lock().unwrap();
-        let taken = self.running.lock().unwrap().take();
-        if let Some(searching) = taken {
-            stop(searching.child, searching.stdin, &json!({"op": "quit"}).to_string(), searching.guard);
-        }
+        self.stop_if_number(None);
     }
 }
 
@@ -573,7 +755,7 @@ impl SearchService {
                 running: Arc::default(),
                 next_id: AtomicU64::new(1),
                 quitting: AtomicBool::new(false),
-                consecutive_timeouts: AtomicU64::new(0),
+                timeout_strikes: Mutex::new((0, 0)),
                 on_event: Arc::new(on_event),
             }),
         }
@@ -596,7 +778,7 @@ impl SearchService {
 
     /// Current running `search-service` PID, if any.
     pub fn pid(&self) -> Option<u32> {
-        self.inner.running.lock().unwrap().as_ref().map(|searching| searching.child.id())
+        self.inner.running.lock().unwrap().as_ref().map(|searching| searching.pid)
     }
 
     /// Sends a request and waits for its reply, starting `search-service` if it isn't running.
@@ -607,17 +789,15 @@ impl SearchService {
         let timeout_dur = ask_timeout_for(&request);
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         request["id"] = json!(id);
-        let (reply, guard) = match self.inner.try_send_existing(id, &request)? {
-            Some(pair) => pair,
-            None => {
-                let inner = self.inner.clone();
-                let req = request.clone();
-                tokio::task::spawn_blocking(move || inner.start_and_send(id, &req))
-                    .await
-                    .map_err(|error| error.to_string())??
-            }
-        };
-        self.await_reply(reply, guard, timeout_dur).await
+        let inner = self.inner.clone();
+        let req = request.clone();
+        let (reply, guard, number) = tokio::task::spawn_blocking(move || match inner.try_send_existing(id, &req)? {
+            Some(triple) => Ok(triple),
+            None => inner.start_and_send(id, &req),
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        self.await_reply(reply, guard, number, timeout_dur).await
     }
 
     /// Sends a request ONLY if `search-service` is already running; returns `Ok(None)` without spawning if stopped.
@@ -628,22 +808,32 @@ impl SearchService {
         let timeout_dur = ask_timeout_for(&request);
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         request["id"] = json!(id);
-        let Some((reply, guard)) = self.inner.try_send_existing(id, &request)? else {
+        let inner = self.inner.clone();
+        let req = request.clone();
+        let Some((reply, guard, number)) =
+            tokio::task::spawn_blocking(move || inner.try_send_existing(id, &req))
+                .await
+                .map_err(|error| error.to_string())??
+        else {
             return Ok(None);
         };
-        self.await_reply(reply, guard, timeout_dur).await.map(Some)
+        self.await_reply(reply, guard, number, timeout_dur).await.map(Some)
     }
 
     async fn await_reply(
         &self,
         reply: oneshot::Receiver<Value>,
         mut guard: PendingGuard,
+        number: u64,
         timeout_dur: Duration,
     ) -> Result<Value, String> {
         match tokio::time::timeout(timeout_dur, reply).await {
             Ok(Ok(value)) => {
                 guard.disarm();
-                self.inner.consecutive_timeouts.store(0, Ordering::Relaxed);
+                let mut strikes = self.inner.timeout_strikes.lock().unwrap();
+                if strikes.0 == number {
+                    strikes.1 = 0;
+                }
                 match value.get("ok") {
                     Some(Value::Bool(false)) => Err(value["error"].as_str().unwrap_or("the helper failed").to_string()),
                     _ => Ok(value),
@@ -655,11 +845,24 @@ impl SearchService {
             }
             Err(_) => {
                 // `guard` drops here and removes `id` from `pending`.
-                let strikes = self.inner.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
-                if strikes >= 2 {
-                    self.inner.consecutive_timeouts.store(0, Ordering::Relaxed);
+                let should_stop = {
+                    let mut strikes = self.inner.timeout_strikes.lock().unwrap();
+                    if strikes.0 != number {
+                        *strikes = (number, 1);
+                        false
+                    } else {
+                        strikes.1 += 1;
+                        if strikes.1 >= 2 {
+                            strikes.1 = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if should_stop {
                     let inner = self.inner.clone();
-                    tokio::task::spawn_blocking(move || inner.stop_sync());
+                    tokio::task::spawn_blocking(move || inner.stop_if_number(Some(number)));
                 }
                 Err(format!("DigUp's helper timed out after {} s", timeout_dur.as_secs()))
             }
@@ -717,6 +920,7 @@ struct Indexing {
     canonical_args: Vec<String>,
     env: Vec<(String, String)>,
     number: u64,
+    superseded: Arc<AtomicBool>,
     /// Epoch seconds when a sync was last requested; cleared only when a sync with `started >= since` finishes.
     owed_since: Arc<Mutex<Option<f64>>>,
     owed_code_since: Arc<Mutex<Option<f64>>>,
@@ -784,6 +988,9 @@ impl IndexService {
                     // BrokenPipe / write failure as the helper exited: fall through to stop & spawn anew.
                 }
             }
+            if let Some(old_ref) = running.as_ref() {
+                old_ref.superseded.store(true, Ordering::SeqCst);
+            }
             running.take()
         };
         // Stop any previous helper outside `self.running` so reader EOF and `pid()` never stall.
@@ -792,6 +999,7 @@ impl IndexService {
         }
         let (child, stdin, stdout, guard) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
+        let superseded = Arc::new(AtomicBool::new(false));
         let owed_since: Arc<Mutex<Option<f64>>> = Arc::default();
         let owed_code_since: Arc<Mutex<Option<f64>>> = Arc::default();
         *self.running.lock().unwrap() = Some(Indexing {
@@ -801,6 +1009,7 @@ impl IndexService {
             canonical_args: canonical,
             env: launch.env.clone(),
             number,
+            superseded: superseded.clone(),
             owed_since: owed_since.clone(),
             owed_code_since: owed_code_since.clone(),
         });
@@ -810,6 +1019,11 @@ impl IndexService {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(mut event) = serde_json::from_str::<Value>(&line) else { continue };
+                let is_current = !superseded.load(Ordering::SeqCst)
+                    && slot.lock().unwrap().as_ref().is_some_and(|indexing| indexing.number == number);
+                if !is_current {
+                    continue;
+                }
                 let kind = event["event"].as_str().unwrap_or_default();
                 if kind == "sync" {
                     let started = event["started"].as_f64();
@@ -832,7 +1046,10 @@ impl IndexService {
             }
             let taken = {
                 let mut slot = slot.lock().unwrap();
-                if slot.as_ref().is_some_and(|indexing| indexing.number == number) {
+                if !superseded.load(Ordering::SeqCst)
+                    && slot.as_ref().is_some_and(|indexing| indexing.number == number)
+                {
+                    superseded.store(true, Ordering::SeqCst);
                     slot.take()
                 } else {
                     None
@@ -865,7 +1082,13 @@ impl IndexService {
         if !pred() {
             return false;
         }
-        let taken = self.running.lock().unwrap().take();
+        let taken = {
+            let mut running = self.running.lock().unwrap();
+            if let Some(old_ref) = running.as_ref() {
+                old_ref.superseded.store(true, Ordering::SeqCst);
+            }
+            running.take()
+        };
         if let Some(indexing) = taken {
             stop(indexing.child, indexing.stdin, "stop", indexing.guard);
         }
@@ -887,6 +1110,7 @@ struct Downloading {
     guard: ProcessGuard,
     env: Vec<(String, String)>,
     number: u64,
+    superseded: Arc<AtomicBool>,
 }
 
 impl ModelDownload {
@@ -908,6 +1132,9 @@ impl ModelDownload {
                     return Ok(());
                 }
             }
+            if let Some(old_ref) = running.as_ref() {
+                old_ref.superseded.store(true, Ordering::SeqCst);
+            }
             running.take()
         };
         if let Some(mut old) = old {
@@ -918,12 +1145,24 @@ impl ModelDownload {
         let (child, stdin, stdout, guard) = launch.spawn()?;
         drop(stdin);
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
-        *self.running.lock().unwrap() = Some(Downloading { child, guard, env: launch.env.clone(), number });
+        let superseded = Arc::new(AtomicBool::new(false));
+        *self.running.lock().unwrap() = Some(Downloading {
+            child,
+            guard,
+            env: launch.env.clone(),
+            number,
+            superseded: superseded.clone(),
+        });
         let (on_event, slot) = (self.on_event.clone(), self.running.clone());
         std::thread::spawn(move || {
             let mut ended = false;
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
+                let is_current = !superseded.load(Ordering::SeqCst)
+                    && slot.lock().unwrap().as_ref().is_some_and(|dl| dl.number == number);
+                if !is_current {
+                    continue;
+                }
                 if let Ok(event) = serde_json::from_str::<Value>(&line) {
                     ended |= event["event"] == "done" || event["event"] == "error";
                     on_event(event);
@@ -931,7 +1170,10 @@ impl ModelDownload {
             }
             let taken = {
                 let mut slot = slot.lock().unwrap();
-                if slot.as_ref().is_some_and(|dl| dl.number == number) {
+                if !superseded.load(Ordering::SeqCst)
+                    && slot.as_ref().is_some_and(|dl| dl.number == number)
+                {
+                    superseded.store(true, Ordering::SeqCst);
                     slot.take()
                 } else {
                     None
@@ -952,7 +1194,13 @@ impl ModelDownload {
 
     pub fn stop(&self) {
         let _lifecycle = self.lifecycle.lock().unwrap();
-        let taken = self.running.lock().unwrap().take();
+        let taken = {
+            let mut running = self.running.lock().unwrap();
+            if let Some(old_ref) = running.as_ref() {
+                old_ref.superseded.store(true, Ordering::SeqCst);
+            }
+            running.take()
+        };
         if let Some(mut dl) = taken {
             kill_tree(&mut dl.child, &dl.guard);
             let _ = dl.child.wait();
@@ -1188,5 +1436,52 @@ mod tests {
         cmd2.arg("10");
         let err2 = run_cancellable_with_timeout(cmd2, Duration::from_millis(120), || false, None).unwrap_err();
         assert!(err2.contains("timed out"), "{err2}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cancellable_with_timeout_kills_lingering_grandchild_holding_stdout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & printf 'hello\\n'"]);
+        let started = Instant::now();
+        let (status, out) = run_cancellable_with_timeout(cmd, Duration::from_secs(10), || false, None).unwrap();
+        assert!(status.success());
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
+        // Must NOT hang for the grandchild's 30 s sleep.
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_service_stop_if_number_ignores_newer_helper() {
+        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let events_cb = events.clone();
+        let launch = Launch {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "while IFS= read -r line; do id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p'); if [ -n \"$id\" ]; then printf '{\"id\":%s,\"ok\":true}\\n' \"$id\"; fi; done".into(),
+            ],
+            env: Vec::new(),
+            log: None,
+            background: false,
+        };
+        let service = SearchService::new(launch, move |ev| events_cb.lock().unwrap().push(ev));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let reply = service.ask(json!({"op": "status"})).await.unwrap();
+            assert_eq!(reply["ok"], true);
+            let pid1 = service.pid().unwrap();
+            let num1 = service.inner.running.lock().unwrap().as_ref().unwrap().number;
+
+            // Calling stop_if_number with a stale generation number must NOT stop the live helper.
+            service.inner.stop_if_number(Some(num1.saturating_sub(1)));
+            assert_eq!(service.pid(), Some(pid1));
+
+            // Stopping the matching generation terminates it and emits `"exit"`.
+            service.inner.stop_if_number(Some(num1));
+            assert_eq!(service.pid(), None);
+        });
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "exit"));
     }
 }

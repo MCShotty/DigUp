@@ -1,7 +1,7 @@
 #!/bin/bash
 # Linux and Windows: ffmpeg and ffprobe for DigUp's packages, built small: LGPL, static, decoding only what people keep
 # (common audio and video, and HEIC, WebP, TIFF and AVIF pictures), writing only what the engine asks for (16 kHz PCM,
-# JPEG frames, PPM pictures). AV1 and AVIF decode with dav1d, built here too, and zlib is linked in: those three are
+# JPEG frames, PAM and PPM pictures). AV1 and AVIF decode with dav1d, built here too, and zlib is linked in: those three are
 # all the licenses it carries (their texts land in Vendor/ffmpeg/licenses for the packages' notices). → Vendor/ffmpeg/bin
 # (out of git). Does nothing when the pinned versions are already built. Needs a C compiler, make, meson and ninja,
 # pkg-config, zlib's headers, and nasm on x86_64; on Windows, MSYS2's MINGW64 shell with its gcc, meson, ninja, nasm,
@@ -62,7 +62,7 @@ echo "dav1d $DAV1D_VERSION"
   ninja -C build install > "$T/dav1d-ninja.log" 2>&1)
 
 list() { local IFS=,; echo "$*"; }
-demuxers=(mov matroska avi mpegts mpegps flv ogg wav w64 aiff caf mp3 aac flac ac3 eac3 asf amr au wv ape tta dv
+demuxers=(mov matroska avi mpegts mpegps mpegvideo mxf flv ogg wav w64 aiff caf mp3 aac flac ac3 eac3 asf amr au wv ape tta dv
   image2 image2pipe webp_pipe tiff_pipe png_pipe jpeg_pipe bmp_pipe)
 decoders=(h264 hevc mpeg4 msmpeg4v1 msmpeg4v2 msmpeg4v3 mpeg1video mpeg2video mjpeg vp8 vp9 libdav1d theora wmv1 wmv2
   wmv3 vc1 h263 flv prores dvvideo rawvideo png bmp webp tiff
@@ -86,7 +86,7 @@ echo "ffmpeg $FFMPEG_VERSION"
     --enable-protocol=file,pipe \
     --enable-demuxer="$(list "${demuxers[@]}")" --enable-decoder="$(list "${decoders[@]}")" \
     --enable-parser="$(list "${parsers[@]}")" --enable-filter="$(list "${filters[@]}")" \
-    --enable-encoder=pcm_s16le,mjpeg,ppm,rawvideo --enable-muxer=pcm_s16le,image2,image2pipe,rawvideo,null \
+    --enable-encoder=pcm_s16le,mjpeg,pam,ppm,rawvideo --enable-muxer=pcm_s16le,image2,image2pipe,rawvideo,null \
     > "$T/configure.log" 2>&1 &&
   # configure only warns about a name that matches no component: a typo would leave a format out.
   if grep "did not match anything" "$T/configure.log" >&2; then

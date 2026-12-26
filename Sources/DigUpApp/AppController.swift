@@ -91,7 +91,7 @@ final class AppController {
         download.onReady = { [weak self] in self?.engine.modelArrived() }
         engine.start()
         let settings = model.settings
-        if !settings.onboarded, settings.roots.isEmpty {
+        if !settings.onboarded, !model.hasAnyFolders {
             showOnboarding()
         } else {
             // Set up already (the go-ahead came with onboarding), so a missing model just downloads.
@@ -209,7 +209,7 @@ final class AppController {
     }
 
     /// Asks for folders with the standard open panel (as a sheet when there's a window).
-    func pickFolders(for window: NSWindow?, prompt: String = "Add", then done: @escaping ([URL]) -> Void) {
+    func pickFolders(for window: NSWindow?, prompt: String = "Add Folders", then done: @escaping ([URL]) -> Void) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -230,7 +230,7 @@ final class AppController {
         settingsWindow.addFolders()
     }
 
-    /// Settings → Code with its folders' sheet open.
+    /// Settings → Code with its folders' window open.
     func chooseCodeFolders() {
         showSettings(.code)
         settingsWindow.addCodeFolders()
@@ -297,10 +297,10 @@ final class AppController {
         onboarding.show()
     }
 
-    /// Onboarding closed: by Done, or by its close button. Folders chosen by then count as set up.
+    /// Onboarding closed: by Start Searching, or by its close button. Folders chosen by then count as set up.
     func onboardingClosed() {
         hotkeyTester = nil
-        if model.hasFolders {
+        if model.hasAnyFolders {
             AppSettings.saveOnboarded()
             model.settings.onboarded = true
         }
@@ -316,10 +316,17 @@ final class AppController {
         window.makeKeyAndOrderFront(nil)
     }
 
+    /// True while any normal app window (Search, Settings, Onboarding, Add Folders, Sparkle, About) is open.
+    private var hasOpenNormalWindow: Bool {
+        NSApp.windows.contains { window in
+            !(window is SearchPanelWindow) && window.level == .normal
+                && (window.isVisible || window.isMiniaturized)
+        }
+    }
+
     /// True while the search panel or any window is visible.
     var hasVisibleUI: Bool {
-        [panel?.isVisible, searchWindow?.isVisible, settingsWindow?.isVisible, onboarding?.isVisible]
-            .contains { $0 == true }
+        panel?.isVisible == true || hasOpenNormalWindow
     }
 
     /// Drops preview and thumbnail caches once neither the panel nor any window is visible.
@@ -329,12 +336,10 @@ final class AppController {
         Previews.shared.clear()
     }
 
-    /// A window closed: the Dock icon goes once none is left.
+    /// A window closed: the Dock icon goes once no normal window (including Sparkle or About) is left.
     func windowClosed() {
         DispatchQueue.main.async { [self] in
-            let open = [searchWindow?.isVisible, settingsWindow?.isVisible, onboarding?.isVisible]
-                .contains { $0 == true }
-            if !open {
+            if !hasOpenNormalWindow {
                 NSApp.setActivationPolicy(.accessory)
                 clearCachesIfIdle()
             }

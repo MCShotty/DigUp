@@ -94,13 +94,14 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             shownPaused = paused
             shownUpdate = update
         }
-        button.toolTip = "DigUp — \(model.statusLine)"
+        button.toolTip = "DigUp: \(model.statusLine)"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let header = NSMenuItem()
-        let view = NSHostingView(rootView: MenuStatusView(model: model))
+        let view = AutoSizingMenuView(rootView: MenuStatusView(model: model))
+        view.sizingOptions = .intrinsicContentSize
         view.frame.size = view.fittingSize
         header.view = view
         menu.addItem(header)
@@ -110,7 +111,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        if !model.hasFolders {
+        if !model.hasAnyFolders {
             menu.addItem(ActionMenuItem("Choose Folders to Search…") { [weak self] in self?.onChooseFolders() })
         }
         let search = ActionMenuItem("Search…") { [weak self] in self?.onSearch() }
@@ -120,7 +121,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         }
         menu.addItem(search)
         menu.addItem(ActionMenuItem("Open DigUp") { [weak self] in self?.onOpenWindow() })
-        if model.hasFolders {
+        if model.hasAnyFolders {
             menu.addItem(.separator())
             let paused = model.status.paused
             menu.addItem(ActionMenuItem(paused ? "Resume Indexing" : "Pause Indexing") { [weak self] in
@@ -129,7 +130,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         }
         switch model.download.phase {
         case .failed, .needed:
-            menu.addItem(ActionMenuItem("Download the Model") { [weak self] in self?.model.download.start() })
+            menu.addItem(ActionMenuItem("Download Model") { [weak self] in self?.model.download.start() })
         default:
             break
         }
@@ -161,20 +162,46 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     }
 }
 
+/// Resizes its height whenever the hosted SwiftUI menu status grows or shrinks while the menu is open.
+private final class AutoSizingMenuView<Content: View>: NSHostingView<Content> {
+    override func layout() {
+        super.layout()
+        let fit = fittingSize
+        guard abs(frame.size.height - fit.height) > 0.5 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let latest = self.fittingSize
+            guard abs(self.frame.size.height - latest.height) > 0.5 else { return }
+            self.frame.size = NSSize(width: max(self.frame.size.width, latest.width), height: latest.height)
+            if let item = self.enclosingMenuItem {
+                item.menu?.itemChanged(item)
+            }
+        }
+    }
+}
+
 /// The top of the menu: the status line, a detail (where, or how long), and progress while there is some.
 struct MenuStatusView: View {
     let model: AppModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(model.statusLine)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                if model.hasError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: Typography.iconSmall))
+                        .foregroundStyle(.orange)
+                }
+                Text(model.statusLine)
+                    .font(Typography.bodySemibold)
+                    .lineLimit(1)
+            }
             if let detail {
                 Text(detail)
-                    .font(.system(size: 11))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let progress = model.progress {
                 ProgressView(value: progress)
@@ -183,14 +210,22 @@ struct MenuStatusView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 5)
+        .padding(.vertical, 6)
         .frame(width: 280, alignment: .leading)
     }
 
     private var detail: String? {
         if model.download.isActive { return model.download.progressText }
         if case .failed(let message) = model.download.phase { return message }
-        guard model.hasFolders else { return "Pick the folders it should search." }
+        guard model.hasAnyFolders else { return "Pick folders to search." }
+        if !model.hasFolders, model.hasCode {
+            let missing = Set(model.status.code.missingRoots), unreadable = Set(model.status.code.unreadableRoots)
+            let names = model.settings.codeRoots.map { root in
+                root.lastPathComponent + (missing.contains(root.path) ? " (not connected)"
+                                          : unreadable.contains(root.path) ? " (no access)" : "")
+            }
+            return "In " + names.joined(separator: ", ")
+        }
         let missing = Set(model.status.missingRoots), unreadable = Set(model.status.unreadableRoots)
         let names = model.settings.roots.map { root in
             root.lastPathComponent + (missing.contains(root.path) ? " (not connected)"

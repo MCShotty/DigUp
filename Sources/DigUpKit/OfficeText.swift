@@ -27,6 +27,52 @@ enum OfficeText {
         return out.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Structured extraction for spreadsheets and presentations: sheets emit `.sectionBreak` + `.table` (enabling
+    /// column-header carry in `embedPrefix` and zero cross-sheet overlap); slides emit per-slide `.sectionBreak`
+    /// keeping slide body and speaker notes together.
+    static func extract(of url: URL, type ext: String) throws -> ExtractedDocument {
+        if isCompoundFile(url) { throw ExtractError.locked }
+        let zip = try ZipArchive(url)
+        switch ext {
+        case "xlsx":
+            let title = xmlTitle(in: zip, part: "docProps/core.xml")
+            return ExtractedDocument(title: title, blocks: try extractWorkbook(zip))
+        case "pptx":
+            let title = xmlTitle(in: zip, part: "docProps/core.xml")
+            return ExtractedDocument(title: title, blocks: try extractPresentation(zip))
+        case "ods":
+            if try isEncryptedOpenDocument(zip) { throw ExtractError.locked }
+            let title = xmlTitle(in: zip, part: "meta.xml")
+            return ExtractedDocument(title: title, blocks: extractSpreadsheet(try zip.required("content.xml")))
+        default:   // odp
+            if try isEncryptedOpenDocument(zip) { throw ExtractError.locked }
+            let title = xmlTitle(in: zip, part: "meta.xml")
+            return ExtractedDocument(title: title, blocks: extractSlides(try zip.required("content.xml")))
+        }
+    }
+
+    /// Reads `<dc:title>` (or `<title>`) from OOXML `docProps/core.xml` or OpenDocument `meta.xml`.
+    static func xmlTitle(in zip: ZipArchive, part: String) -> String? {
+        guard let xml = try? zip.data(part) else { return nil }
+        var scan = XMLScanner(xml)
+        var inTitle = false
+        var title = ""
+        while let event = scan.next() {
+            switch event {
+            case .open(let name, _, let empty):
+                if scan.localEquals(name, "title"), title.isEmpty {
+                    inTitle = !empty
+                }
+            case .close(let name):
+                if scan.localEquals(name, "title") { inTitle = false }
+            case .text(let range, let raw):
+                if inTitle { title += scan.string(range, raw: raw) }
+            }
+        }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     /// Shared with the Word reader: encrypted docx, xlsx and pptx use the same OLE container.
     static func isCompoundFile(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
@@ -415,6 +461,418 @@ enum OfficeText {
             let text = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty, !out.full { out.line(text) }
         }
+    }
+
+    // MARK: Structured extraction (xlsx, pptx, ods, odp)
+
+    private static func makeTableBlock(from rows: [[String]]) -> DocBlock? {
+        guard !rows.isEmpty else { return nil }
+        if rows.count >= 2, rows[0].contains(where: { $0.unicodeScalars.contains(where: CharacterSet.letters.contains) }) {
+            return .table(headers: rows[0], rows: Array(rows.dropFirst()))
+        }
+        return .table(headers: [], rows: rows)
+    }
+
+    private static func slideSectionTitle(number: Int, paragraphs: [String]) -> String {
+        guard let first = paragraphs.first(where: { !$0.isEmpty }) else { return "Slide \(number)" }
+        let singleLine = first
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" })
+            .first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        guard !singleLine.isEmpty else { return "Slide \(number)" }
+        let clipped = singleLine.count > 80 ? String(singleLine.prefix(79)) + "…" : singleLine
+        return "Slide \(number): \(clipped)"
+    }
+
+    private static func extractWorkbook(_ zip: ZipArchive) throws -> [DocBlock] {
+        let book = try mainPart(zip, default: "xl/workbook.xml")
+        let links = try relationships(of: book, in: zip)
+        var shared: [String] = []
+        if let part = links.values.first(where: { $0.type.hasSuffix("/sharedStrings") })?.target,
+           let xml = try zip.data(part) {
+            shared = sharedStrings(xml)
+        }
+        var scan = XMLScanner(try zip.required(book))
+        var sheets: [(name: String, part: String)] = []
+        while let event = scan.next() {
+            if case .open(let name, let attributes, _) = event, scan.localEquals(name, "sheet"),
+               let id = scan.attribute(":id", in: attributes), let link = links[id], link.type.hasSuffix("/worksheet") {
+                sheets.append((scan.attribute("name", in: attributes) ?? "", link.target))
+            }
+        }
+        var blocks: [DocBlock] = []
+        var totalBytes = 0
+        for (index, sheet) in sheets.enumerated() where totalBytes < OfficeText.maxCharacters {
+            guard let xml = try zip.data(sheet.part) else { continue }
+            let rows = worksheetRows(xml, shared: shared, budgetRemaining: OfficeText.maxCharacters - totalBytes,
+                                     bytesUsed: &totalBytes)
+            guard let table = makeTableBlock(from: rows) else { continue }
+            let sheetName = sheet.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            blocks.append(.sectionBreak(title: sheetName.isEmpty ? "Sheet \(index + 1)" : sheetName))
+            blocks.append(table)
+        }
+        return blocks
+    }
+
+    private static func worksheetRows(_ xml: [UInt8], shared: [String], budgetRemaining: Int,
+                                      bytesUsed: inout Int) -> [[String]] {
+        var scan = XMLScanner(xml)
+        var rows: [[String]] = []
+        var row: [String] = []
+        var rowBytes = 0
+        var sheetBytes = 0
+        var type = "n", value = ""
+        var inValue = false, inline = false, inText = false, phonetic = 0
+        while sheetBytes + rowBytes < budgetRemaining, let event = scan.next() {
+            switch event {
+            case .open(let name, let attributes, let empty):
+                if scan.localEquals(name, "row") {
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "c") {
+                    (type, value) = (scan.attribute("t", in: attributes) ?? "n", "")
+                } else if scan.localEquals(name, "v") {
+                    inValue = !empty
+                } else if scan.localEquals(name, "is") {
+                    inline = !empty
+                } else if scan.localEquals(name, "t") {
+                    inText = !empty
+                } else if scan.localEquals(name, "rPh") {
+                    if !empty { phonetic += 1 }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "row") {
+                    if !row.isEmpty {
+                        rows.append(row)
+                        sheetBytes += rowBytes + 1
+                    }
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "c") {
+                    let shown: String
+                    switch type {
+                    case "s": shown = Int(value.trimmingCharacters(in: .whitespaces)).flatMap {
+                        shared.indices.contains($0) ? shared[$0] : nil
+                    } ?? ""
+                    case "b", "e": shown = ""
+                    default: shown = value
+                    }
+                    let cell = shown.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cell.isEmpty, rowBytes < Self.maxRowBytes {
+                        row.append(cell)
+                        rowBytes += cell.utf8.count + 1
+                    }
+                    value = ""
+                } else if scan.localEquals(name, "v") {
+                    inValue = false
+                } else if scan.localEquals(name, "is") {
+                    inline = false
+                } else if scan.localEquals(name, "t") {
+                    inText = false
+                } else if scan.localEquals(name, "rPh") {
+                    phonetic = max(0, phonetic - 1)
+                }
+            case .text(let range, let raw):
+                if (inValue || (inline && inText && phonetic == 0)),
+                   rowBytes + value.utf8.count < Self.maxRowBytes {
+                    value += scan.string(range, raw: raw)
+                }
+            }
+        }
+        if !row.isEmpty, sheetBytes < budgetRemaining {
+            rows.append(row)
+            sheetBytes += rowBytes + 1
+        }
+        bytesUsed += sheetBytes
+        return rows
+    }
+
+    private static func extractPresentation(_ zip: ZipArchive) throws -> [DocBlock] {
+        let deck = try mainPart(zip, default: "ppt/presentation.xml")
+        let links = try relationships(of: deck, in: zip)
+        var scan = XMLScanner(try zip.required(deck))
+        var slideParts: [String] = []
+        while let event = scan.next() {
+            if case .open(let name, let attributes, _) = event, scan.localEquals(name, "sldId"),
+               let id = scan.attribute(":id", in: attributes), let link = links[id], link.type.hasSuffix("/slide") {
+                slideParts.append(link.target)
+            }
+        }
+        var blocks: [DocBlock] = []
+        var totalBytes = 0
+        for (index, slidePart) in slideParts.enumerated() where totalBytes < OfficeText.maxCharacters {
+            guard let xml = try zip.data(slidePart) else { continue }
+            let bodyParagraphs = drawingParagraphs(xml, budgetRemaining: OfficeText.maxCharacters - totalBytes,
+                                                   bytesUsed: &totalBytes)
+            var notesParagraphs: [String] = []
+            if totalBytes < OfficeText.maxCharacters {
+                let slideLinks = try relationships(of: slidePart, in: zip)
+                if let notes = slideLinks.values.first(where: { $0.type.hasSuffix("/notesSlide") }),
+                   let notesXML = try zip.data(notes.target) {
+                    notesParagraphs = drawingParagraphs(notesXML, budgetRemaining: OfficeText.maxCharacters - totalBytes,
+                                                        bytesUsed: &totalBytes)
+                }
+            }
+            guard !bodyParagraphs.isEmpty || !notesParagraphs.isEmpty else { continue }
+            let titleSource = bodyParagraphs.isEmpty ? notesParagraphs : bodyParagraphs
+            blocks.append(.sectionBreak(title: slideSectionTitle(number: index + 1, paragraphs: titleSource)))
+            for p in bodyParagraphs { blocks.append(.paragraph(p)) }
+            for n in notesParagraphs { blocks.append(.paragraph(n)) }
+        }
+        return blocks
+    }
+
+    private static func drawingParagraphs(_ xml: [UInt8], budgetRemaining: Int, bytesUsed: inout Int) -> [String] {
+        var scan = XMLScanner(xml)
+        var out: [String] = []
+        var paragraph = ""
+        var used = 0
+        var inText = false, skipped = 0
+        while used + paragraph.utf8.count < budgetRemaining, let event = scan.next() {
+            switch event {
+            case .open(let name, _, let empty):
+                if scan.localEquals(name, "t") {
+                    inText = !empty
+                } else if scan.localEquals(name, "br") {
+                    if skipped == 0 { paragraph += "\n" }
+                } else if scan.localEquals(name, "fld") || scan.localEquals(name, "Fallback") {
+                    if !empty { skipped += 1 }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "t") {
+                    inText = false
+                } else if scan.localEquals(name, "fld") || scan.localEquals(name, "Fallback") {
+                    skipped = max(0, skipped - 1)
+                } else if scan.localEquals(name, "p") {
+                    let line = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !line.isEmpty {
+                        out.append(line)
+                        used += line.utf8.count + 1
+                    }
+                    paragraph = ""
+                }
+            case .text(let range, let raw):
+                if inText, skipped == 0 { paragraph += scan.string(range, raw: raw) }
+            }
+        }
+        let trailing = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trailing.isEmpty, used < budgetRemaining {
+            out.append(trailing)
+            used += trailing.utf8.count + 1
+        }
+        bytesUsed += used
+        return out
+    }
+
+    private static func extractSpreadsheet(_ xml: [UInt8]) -> [DocBlock] {
+        var scan = XMLScanner(xml)
+        var blocks: [DocBlock] = []
+        var totalBytes = 0
+        var sheetIndex = 0
+        var currentSheetName = ""
+        var currentRows: [[String]] = []
+        var row: [String] = []
+        var cell = ""
+        var rowBytes = 0
+        var stack: [String] = []
+        var bufferedBytes = 0
+        var inTable = false, inCell = false, boolean = false, skipped = 0
+
+        func finishSheet() {
+            if let table = makeTableBlock(from: currentRows) {
+                sheetIndex += 1
+                let trimmed = currentSheetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                blocks.append(.sectionBreak(title: trimmed.isEmpty ? "Sheet \(sheetIndex)" : trimmed))
+                blocks.append(table)
+            }
+            currentRows = []
+            currentSheetName = ""
+        }
+
+        while totalBytes + rowBytes + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
+            switch event {
+            case .open(let name, let attributes, let empty):
+                if scan.localEquals(name, "table") {
+                    if inTable { finishSheet() }
+                    inTable = !empty
+                    currentSheetName = scan.attribute(":name", in: attributes)
+                        ?? scan.attribute("name", in: attributes) ?? ""
+                    currentRows = []
+                } else if scan.localEquals(name, "table-row") {
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "table-cell") || scan.localEquals(name, "covered-table-cell") {
+                    let valueType = scan.attribute(":value-type", in: attributes)
+                        ?? scan.attribute("value-type", in: attributes)
+                    boolean = valueType == "boolean"
+                    (inCell, cell) = (!empty, "")
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if !empty { stack.append("") }
+                } else if scan.localEquals(name, "s") || scan.localEquals(name, "tab")
+                            || scan.localEquals(name, "line-break") {
+                    if !stack.isEmpty, skipped == 0, rowBytes + bufferedBytes < Self.maxRowBytes {
+                        stack[stack.count - 1] += " "
+                        bufferedBytes += 1
+                    }
+                } else if scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    if !empty { skipped += 1 }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "table") {
+                    if !row.isEmpty {
+                        currentRows.append(row)
+                        totalBytes += rowBytes + 1
+                        row = []
+                        rowBytes = 0
+                    }
+                    finishSheet()
+                    inTable = false
+                } else if scan.localEquals(name, "table-row") {
+                    if !row.isEmpty {
+                        currentRows.append(row)
+                        totalBytes += rowBytes + 1
+                    }
+                    row = []
+                    rowBytes = 0
+                } else if scan.localEquals(name, "table-cell") || scan.localEquals(name, "covered-table-cell") {
+                    let text = cell.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty, !boolean, rowBytes < Self.maxRowBytes {
+                        row.append(text)
+                        rowBytes += text.utf8.count + 1
+                    }
+                    cell = ""
+                    inCell = false
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if let finished = stack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
+                        let text = finished.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            if inCell {
+                                if cell.utf8.count < Self.maxRowBytes {
+                                    cell += (cell.isEmpty ? "" : " ") + text
+                                }
+                            } else {
+                                blocks.append(.paragraph(text))
+                                totalBytes += text.utf8.count + 1
+                            }
+                        }
+                    }
+                } else if scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    skipped = max(0, skipped - 1)
+                }
+            case .text(let range, let raw):
+                if !stack.isEmpty, skipped == 0, rowBytes + bufferedBytes < Self.maxRowBytes {
+                    let chunk = scan.string(range, raw: raw)
+                    stack[stack.count - 1] += chunk
+                    bufferedBytes += chunk.utf8.count
+                }
+            }
+        }
+        while let remaining = stack.popLast() {
+            let text = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, totalBytes < OfficeText.maxCharacters {
+                if inCell { cell += (cell.isEmpty ? "" : " ") + text } else { blocks.append(.paragraph(text)) }
+            }
+        }
+        if !cell.isEmpty, !boolean, rowBytes < Self.maxRowBytes {
+            row.append(cell.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if !row.isEmpty { currentRows.append(row) }
+        if !currentRows.isEmpty { finishSheet() }
+        return blocks
+    }
+
+    private static func extractSlides(_ xml: [UInt8]) -> [DocBlock] {
+        var scan = XMLScanner(xml)
+        var blocks: [DocBlock] = []
+        var totalBytes = 0
+        var slideIndex = 0
+        var bodyParagraphs: [String] = []
+        var notesParagraphs: [String] = []
+        var stack: [String] = []
+        var bufferedBytes = 0
+        var inPage = false, inNotes = 0, skipped = 0
+
+        func finishSlide() {
+            guard !bodyParagraphs.isEmpty || !notesParagraphs.isEmpty else { return }
+            slideIndex += 1
+            let titleSource = bodyParagraphs.isEmpty ? notesParagraphs : bodyParagraphs
+            blocks.append(.sectionBreak(title: slideSectionTitle(number: slideIndex, paragraphs: titleSource)))
+            for p in bodyParagraphs { blocks.append(.paragraph(p)) }
+            for n in notesParagraphs { blocks.append(.paragraph(n)) }
+            bodyParagraphs = []
+            notesParagraphs = []
+        }
+
+        while totalBytes + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
+            switch event {
+            case .open(let name, _, let empty):
+                if scan.localEquals(name, "page") {
+                    if inPage { finishSlide() }
+                    inPage = !empty
+                    bodyParagraphs = []
+                    notesParagraphs = []
+                } else if scan.localEquals(name, "notes") {
+                    if !empty { inNotes += 1 }
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if !empty { stack.append("") }
+                } else if scan.localEquals(name, "s") || scan.localEquals(name, "tab") {
+                    if !stack.isEmpty, skipped == 0 {
+                        stack[stack.count - 1] += " "
+                        bufferedBytes += 1
+                    }
+                } else if scan.localEquals(name, "line-break") {
+                    if !stack.isEmpty, skipped == 0 {
+                        stack[stack.count - 1] += "\n"
+                        bufferedBytes += 1
+                    }
+                } else if scan.localEquals(name, "page-number") || scan.localEquals(name, "date-time")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    if !empty { skipped += 1 }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "page") {
+                    finishSlide()
+                    inPage = false
+                } else if scan.localEquals(name, "notes") {
+                    inNotes = max(0, inNotes - 1)
+                } else if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if let finished = stack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.utf8.count)
+                        let text = finished.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            if inNotes > 0 { notesParagraphs.append(text) } else { bodyParagraphs.append(text) }
+                            totalBytes += text.utf8.count + 1
+                        }
+                    }
+                } else if scan.localEquals(name, "page-number") || scan.localEquals(name, "date-time")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "binary-data") {
+                    skipped = max(0, skipped - 1)
+                }
+            case .text(let range, let raw):
+                if !stack.isEmpty, skipped == 0 {
+                    let chunk = scan.string(range, raw: raw)
+                    stack[stack.count - 1] += chunk
+                    bufferedBytes += chunk.utf8.count
+                }
+            }
+        }
+        while let remaining = stack.popLast() {
+            let text = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, totalBytes < OfficeText.maxCharacters {
+                if inNotes > 0 { notesParagraphs.append(text) } else { bodyParagraphs.append(text) }
+            }
+        }
+        finishSlide()
+        return blocks
     }
 
     // MARK: Helpers

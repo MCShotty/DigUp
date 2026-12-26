@@ -69,23 +69,29 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         /// Unix epoch seconds (`Date().timeIntervalSince1970`).
         public var measuredAt: Double
         public var npu: DeviceBenchmark?
+        public var intelGpu: DeviceBenchmark?
         public var gpu: DeviceBenchmark?
         public var cpu: DeviceBenchmark?
         public var npuAgreement: Double?
+        public var intelGpuAgreement: Double?
         public var gpuAgreement: Double?
 
         private enum CodingKeys: String, CodingKey {
-            case measuredAt, npu, gpu, cpu, npuAgreement, gpuAgreement
+            case measuredAt, npu, intelGpu, gpu, cpu, npuAgreement, intelGpuAgreement, gpuAgreement
         }
 
         public init(measuredAt: Double = Date().timeIntervalSince1970,
-                    npu: DeviceBenchmark? = nil, gpu: DeviceBenchmark? = nil, cpu: DeviceBenchmark? = nil,
-                    npuAgreement: Double? = nil, gpuAgreement: Double? = nil) {
+                    npu: DeviceBenchmark? = nil, intelGpu: DeviceBenchmark? = nil,
+                    gpu: DeviceBenchmark? = nil, cpu: DeviceBenchmark? = nil,
+                    npuAgreement: Double? = nil, intelGpuAgreement: Double? = nil,
+                    gpuAgreement: Double? = nil) {
             self.measuredAt = measuredAt
             self.npu = npu
+            self.intelGpu = intelGpu
             self.gpu = gpu
             self.cpu = cpu
             self.npuAgreement = npuAgreement
+            self.intelGpuAgreement = intelGpuAgreement
             self.gpuAgreement = gpuAgreement
         }
 
@@ -94,9 +100,11 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
             let rawAt = try c.decodeIfPresent(Double.self, forKey: .measuredAt) ?? 0
             measuredAt = rawAt.isFinite ? rawAt : 0
             npu = try c.decodeIfPresent(DeviceBenchmark.self, forKey: .npu)
+            intelGpu = try c.decodeIfPresent(DeviceBenchmark.self, forKey: .intelGpu)
             gpu = try c.decodeIfPresent(DeviceBenchmark.self, forKey: .gpu)
             cpu = try c.decodeIfPresent(DeviceBenchmark.self, forKey: .cpu)
             npuAgreement = (try c.decodeIfPresent(Double.self, forKey: .npuAgreement)).flatMap { $0.isFinite ? $0 : nil }
+            intelGpuAgreement = (try c.decodeIfPresent(Double.self, forKey: .intelGpuAgreement)).flatMap { $0.isFinite ? $0 : nil }
             gpuAgreement = (try c.decodeIfPresent(Double.self, forKey: .gpuAgreement)).flatMap { $0.isFinite ? $0 : nil }
         }
     }
@@ -104,11 +112,11 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
     /// How this Mac compares to the M4 Pro behind `Costs`: 1 is as fast, 2 takes twice as long. `embedding` for the
     /// model's work (matrix multiplies on the GPU), `ocr` for Vision's text recognition. `kinds`, when there: each of
     /// `Costs`' fields as it compares, measured with the model itself (Linux and Windows, `digup speed --model`), in
-    /// place of the other two. `device`, where there's a GPU or Intel NPU: "npu", "gpu" or "cpu", whichever ran the
-    /// model faster here (a weak integrated GPU can be slower than the processor it sits in); the helpers then run on
-    /// it. `checks`: how many times the model was timed here; `doubtful`: the last time was at a bad moment (its best
-    /// try wasn't seen twice), so it's timed again at the next start; `forced`: true when `device` was picked by user
-    /// preference rather than a cross-device comparison.
+    /// place of the other two. `device`, where there's a GPU or Intel NPU/GPU: "npu", "intel-gpu", "gpu" or "cpu",
+    /// whichever ran the model faster here (a weak integrated GPU can be slower than the processor it sits in); the
+    /// helpers then run on it. `checks`: how many times the model was timed here; `doubtful`: the last time was at a
+    /// bad moment (its best try wasn't seen twice), so it's timed again at the next start; `forced`: true when
+    /// `device` was picked by user preference rather than a cross-device comparison.
     public struct Speed: Codable, Sendable, Equatable {
         public var embedding: Double
         public var ocr: Double
@@ -118,11 +126,15 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
         public var doubtful: Bool?
         public var npuChecked: Bool?
         public var npuRuntime: String?
+        public var intelGpuChecked: Bool?
+        public var intelGpuRuntime: String?
         public var benchmark: Benchmark?
         public var forced: Bool?
 
         private enum CodingKeys: String, CodingKey {
-            case embedding, ocr, kinds, device, checks, doubtful, npuChecked, npuRuntime, benchmark, forced
+            case embedding, ocr, kinds, device, checks, doubtful
+            case npuChecked, npuRuntime, intelGpuChecked, intelGpuRuntime
+            case benchmark, forced
         }
 
         public init(embedding: Double, ocr: Double, kinds: [String: Double]? = nil, device: String? = nil,
@@ -150,6 +162,8 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
             doubtful = try c.decodeIfPresent(Bool.self, forKey: .doubtful)
             npuChecked = try c.decodeIfPresent(Bool.self, forKey: .npuChecked)
             npuRuntime = try c.decodeIfPresent(String.self, forKey: .npuRuntime)
+            intelGpuChecked = try c.decodeIfPresent(Bool.self, forKey: .intelGpuChecked)
+            intelGpuRuntime = try c.decodeIfPresent(String.self, forKey: .intelGpuRuntime)
             benchmark = try c.decodeIfPresent(Benchmark.self, forKey: .benchmark)
             forced = try c.decodeIfPresent(Bool.self, forKey: .forced)
         }
@@ -286,6 +300,7 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
             if var b = s.benchmark {
                 if !b.measuredAt.isFinite { b.measuredAt = 0 }
                 if let a = b.npuAgreement, !a.isFinite { b.npuAgreement = nil }
+                if let a = b.intelGpuAgreement, !a.isFinite { b.intelGpuAgreement = nil }
                 if let a = b.gpuAgreement, !a.isFinite { b.gpuAgreement = nil }
                 func clean(_ d: DeviceBenchmark?) -> DeviceBenchmark? {
                     guard let d else { return nil }
@@ -294,6 +309,7 @@ public struct MeasuredCosts: Codable, Sendable, Equatable {
                                            screen: ok(d.screen), sound: ok(d.sound), load: ok(d.load))
                 }
                 b.npu = clean(b.npu)
+                b.intelGpu = clean(b.intelGpu)
                 b.gpu = clean(b.gpu)
                 b.cpu = clean(b.cpu)
                 s.benchmark = b

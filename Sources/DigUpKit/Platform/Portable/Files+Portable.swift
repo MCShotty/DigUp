@@ -227,6 +227,16 @@ enum FileSystem {
     static func walk(_ root: URL) -> DirectoryWalk? { DirectoryWalk(root) }
     #endif
 
+    /// Evaluates Windows `FindFirstFileExW` + `GetFileAttributesW` results for `canList`. Empty drive roots (`E:\`)
+    /// and empty UNC shares have no `.`/`..` entries so `FindFirstFileExW` returns `INVALID_HANDLE_VALUE` with
+    /// `ERROR_FILE_NOT_FOUND` (2) or `ERROR_NO_MORE_FILES` (18); treat those as listable directories when
+    /// `GetFileAttributesW` succeeds (`!= INVALID_FILE_ATTRIBUTES`) with `FILE_ATTRIBUTE_DIRECTORY`.
+    static func canListWindowsResult(findSucceeded: Bool, lastError: UInt32, attributes: UInt32) -> Bool {
+        if findSucceeded { return true }
+        guard lastError == 2 || lastError == 18 else { return false } // ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES
+        return attributes != UInt32.max && (attributes & 0x0000_0010) != 0 // != INVALID_FILE_ATTRIBUTES, FILE_ATTRIBUTE_DIRECTORY
+    }
+
     /// The folder opens for listing. Cheaper than listing it: a cloud folder's top level can hold thousands of entries.
     static func canList(_ path: String) -> Bool {
         #if os(Windows)
@@ -235,9 +245,15 @@ enum FileSystem {
         let search = pattern.withCString(encodedAs: UTF16.self) {
             FindFirstFileExW($0, FindExInfoBasic, &found, FindExSearchNameMatch, nil, 0)
         }
-        guard let search, search != INVALID_HANDLE_VALUE else { return false }
-        FindClose(search)
-        return true
+        if let search, search != INVALID_HANDLE_VALUE {
+            FindClose(search)
+            return true
+        }
+        let err = UInt32(GetLastError())
+        guard err == 2 || err == 18 else { return false }
+        let native = win32Path(path)
+        let attrs = native.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
+        return canListWindowsResult(findSucceeded: false, lastError: err, attributes: UInt32(attrs))
         #else
         guard let dir = opendir(path) else { return false }
         closedir(dir)

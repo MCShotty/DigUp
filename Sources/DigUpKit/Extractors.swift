@@ -68,6 +68,35 @@ enum DocExtractor {
         }
     }
 
+    /// Structured document extraction preserving document titles, headings, code blocks, tables, lists, and sheet /
+    /// slide / chapter section breaks for `TextChunker.chunk(_:)`.
+    static func extract(of url: URL) throws -> ExtractedDocument {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "md", "markdown":
+            return parseMarkdown(try readText(url))
+        case "typ":
+            return parseTypst(try readText(url))
+        case "html", "htm":
+            return extractHTML(try readText(url))
+        case "epub":
+            return try extractEPUB(of: url)
+        case "xlsx", "pptx", "ods", "odp":
+            return try OfficeText.extract(of: url, type: ext)
+        case "docx":
+            if OfficeText.isCompoundFile(url) { throw ExtractError.locked }
+            return try extractDOCX(of: url)
+        case "odt":
+            let zip = try ZipArchive(url)
+            if try OfficeText.isEncryptedOpenDocument(zip) { throw ExtractError.locked }
+            return try extractODT(zip)
+        case "doc", "rtf":
+            return TextChunker.plainDocument(from: try richText(of: url, type: ext))
+        default:
+            return TextChunker.plainDocument(from: try readText(url))
+        }
+    }
+
     /// Standard EPUB font obfuscation URIs (not DRM).
     private static let epubFontObfuscationAlgorithms: Set<String> = [
         "http://www.idpf.org/2008/embedding",
@@ -551,95 +580,1368 @@ enum DocExtractor {
         return out + rest
     }
 
-    /// Normalizes whitespace in a single pass (`\r\n`/`\r` → `\n`, runs of spaces/tabs/NBSP → one space, 3+ newlines
-    /// → `\n\n`, outer whitespace trimmed), stopping early once enough text for `limit` chunks has been collected.
-    private static func normalizeForChunks(_ text: String, maxScalars: Int?) -> String {
-        var out = String.UnicodeScalarView()
-        let reserve = maxScalars.map { min(text.unicodeScalars.count, $0) } ?? text.unicodeScalars.count
-        out.reserveCapacity(reserve)
-        var hasOutput = false
-        var newlineCount = 0
-        var pendingInlineSpace = false
-        var prevCR = false
-        var emitted = 0
-        for scalar in text.unicodeScalars {
-            if prevCR {
-                prevCR = false
-                if scalar == "\n" { continue }
-            }
-            if scalar == "\r" {
-                prevCR = true
-                if hasOutput { newlineCount += 1 }
-                pendingInlineSpace = false
-                continue
-            }
-            if scalar == "\n" {
-                if hasOutput { newlineCount += 1 }
-                pendingInlineSpace = false
-                continue
-            }
-            if scalar == " " || scalar == "\t" || scalar == "\u{00A0}" {
-                if hasOutput { pendingInlineSpace = true }
-                continue
-            }
-            if scalar.properties.isWhitespace {
-                if !hasOutput { continue }
-                if newlineCount > 0 { continue }
-                pendingInlineSpace = true
-                continue
-            }
-            if hasOutput {
-                if newlineCount >= 2 {
-                    out.append("\n")
-                    out.append("\n")
-                    emitted += 2
-                } else if newlineCount == 1 {
-                    out.append("\n")
-                    emitted += 1
-                    if pendingInlineSpace {
-                        out.append(" ")
-                        emitted += 1
-                    }
-                } else if pendingInlineSpace {
-                    out.append(" ")
-                    emitted += 1
-                }
-            }
-            newlineCount = 0
-            pendingInlineSpace = false
-            out.append(scalar)
-            emitted += 1
-            hasOutput = true
-            if let cap = maxScalars, emitted >= cap { break }
-        }
-        return String(out)
+    /// Splits text into ~`size`-character pieces (~220 tokens at default size) with semantic overlap and sentence/word
+    /// boundaries, delegating to `TextChunker`.
+    static func chunks(_ text: String, size: Int = TextChunker.defaultSize, overlap: Int = TextChunker.defaultOverlap,
+                       limit: Int) -> [String] {
+        guard limit > 0, size > 0 else { return [] }
+        return TextChunker.chunk(text, size: size, overlap: overlap, limit: limit).map(\.text)
     }
 
-    /// Splits text into ~`size`-character pieces (~450 tokens) that overlap a little, breaking at whitespace.
-    static func chunks(_ text: String, size: Int = 1800, overlap: Int = 200, limit: Int) -> [String] {
-        guard limit > 0, size > 0 else { return [] }
-        let effectiveOverlap = max(0, min(overlap, size - 1))
-        let scalarsPerChunk = size <= Int.max / 4 ? size * 4 : Int.max
-        let maxScalars: Int? = (limit < Int.max / max(1, scalarsPerChunk) - 2) ? (limit + 2) * scalarsPerChunk : nil
-        let clean = normalizeForChunks(text, maxScalars: maxScalars)
-        var chunks: [String] = []
-        var start = clean.startIndex
-        while start < clean.endIndex, chunks.count < limit {
-            var end = clean.index(start, offsetBy: size, limitedBy: clean.endIndex) ?? clean.endIndex
-            if end < clean.endIndex, let space = clean[start..<end].lastIndex(where: \.isWhitespace),
-               clean.distance(from: start, to: space) > size / 2 {
-                end = space
+    // MARK: Structured Markdown & Typst extraction
+
+    /// Parses Markdown into structured blocks: YAML frontmatter `title:`, ATX (`#`–`######`) and Setext (`===`/`---`)
+    /// headings, fenced code blocks (ignoring `#` inside fences), GFM pipe tables, lists, and paragraphs.
+    static func parseMarkdown(_ text: String) -> ExtractedDocument {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let count = lines.count
+        var index = 0
+        var frontmatterTitle: String? = nil
+
+        // 1. Optional YAML frontmatter at top of document.
+        if count >= 3, lines[0].trimmingCharacters(in: .whitespaces) == "---" {
+            let searchEnd = min(count, 100)
+            var closeIdx: Int? = nil
+            for j in 1..<searchEnd {
+                let trimmed = lines[j].trimmingCharacters(in: .whitespaces)
+                if trimmed == "---" || trimmed == "..." {
+                    closeIdx = j
+                    break
+                }
             }
-            let chunk = clean[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !chunk.isEmpty { chunks.append(chunk) }
-            guard end < clean.endIndex else { break }
-            var next = clean.index(end, offsetBy: -effectiveOverlap, limitedBy: start) ?? end
-            if next <= start { next = end }
-            // Start the next chunk on a word boundary.
-            while next < end, !clean[next].isWhitespace { next = clean.index(after: next) }
-            start = next < end ? next : end
+            if let closeIdx {
+                for j in 1..<closeIdx {
+                    let line = lines[j].trimmingCharacters(in: .whitespaces)
+                    if let colon = line.firstIndex(of: ":") {
+                        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        if key == "title" {
+                            var value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                            if (value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2)
+                                || (value.hasPrefix("'") && value.hasSuffix("'") && value.count >= 2) {
+                                value = String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                            }
+                            if !value.isEmpty { frontmatterTitle = value }
+                        }
+                    }
+                }
+                index = closeIdx + 1
+            }
         }
-        return chunks
+
+        var blocks: [DocBlock] = []
+        var paraLines: [String] = []
+
+        func flushParagraph() {
+            guard !paraLines.isEmpty else { return }
+            let joined = paraLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { blocks.append(.paragraph(joined)) }
+            paraLines.removeAll(keepingCapacity: true)
+        }
+
+        while index < count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Blank line ends paragraph.
+            if trimmed.isEmpty {
+                flushParagraph()
+                index += 1
+                continue
+            }
+
+            // Fenced code block (``` or ~~~ with up to 3 leading spaces).
+            if let fence = parseMarkdownFenceOpen(line) {
+                flushParagraph()
+                var codeLines: [String] = []
+                index += 1
+                while index < count {
+                    if isMarkdownFenceClose(lines[index], char: fence.char, minLength: fence.length) {
+                        index += 1
+                        break
+                    }
+                    codeLines.append(lines[index])
+                    index += 1
+                }
+                blocks.append(.codeBlock(language: fence.language, text: codeLines.joined(separator: "\n")))
+                continue
+            }
+
+            // ATX heading (# to ######).
+            if let heading = parseATXHeading(line) {
+                flushParagraph()
+                blocks.append(.heading(level: heading.level, text: heading.text))
+                index += 1
+                continue
+            }
+
+            // Horizontal rule (---, ***, ___), only when not immediately forming a Setext underline.
+            if paraLines.isEmpty, isHorizontalRule(trimmed) {
+                index += 1
+                continue
+            }
+
+            // GFM pipe table: header row + delimiter row (`| --- | --- |`).
+            if index + 1 < count,
+               isGFMTableDelimiterRow(lines[index + 1]),
+               let headers = parseGFMTableRow(line), !headers.isEmpty {
+                flushParagraph()
+                index += 2
+                var rows: [[String]] = []
+                while index < count {
+                    let rowLine = lines[index]
+                    let rowTrimmed = rowLine.trimmingCharacters(in: .whitespaces)
+                    if rowTrimmed.isEmpty || parseATXHeading(rowLine) != nil || parseMarkdownFenceOpen(rowLine) != nil {
+                        break
+                    }
+                    guard rowTrimmed.contains("|"), let cells = parseGFMTableRow(rowLine), !cells.isEmpty else { break }
+                    rows.append(cells)
+                    index += 1
+                }
+                blocks.append(.table(headers: headers, rows: rows))
+                continue
+            }
+
+            // List item (-, *, +, or 1. / 1)).
+            if isMarkdownListItem(line) {
+                flushParagraph()
+                var itemLines = [line]
+                index += 1
+                while index < count {
+                    let next = lines[index]
+                    let nextTrimmed = next.trimmingCharacters(in: .whitespaces)
+                    if nextTrimmed.isEmpty { break }
+                    if isMarkdownListItem(next) || parseATXHeading(next) != nil || parseMarkdownFenceOpen(next) != nil {
+                        break
+                    }
+                    // Indented continuation line belongs to this list item.
+                    if next.hasPrefix("  ") || next.hasPrefix("\t") {
+                        itemLines.append(next)
+                        index += 1
+                    } else {
+                        break
+                    }
+                }
+                blocks.append(.listItem(itemLines.joined(separator: "\n")))
+                continue
+            }
+
+            // Setext heading (single paragraph line followed by === or ---).
+            if paraLines.isEmpty, index + 1 < count, let setextLevel = parseSetextUnderline(lines[index + 1]) {
+                blocks.append(.heading(level: setextLevel, text: trimmed))
+                index += 2
+                continue
+            }
+
+            paraLines.append(line)
+            index += 1
+        }
+        flushParagraph()
+
+        let title: String?
+        if let frontmatterTitle {
+            title = frontmatterTitle
+        } else {
+            let h1s = blocks.compactMap { block -> String? in
+                if case .heading(let level, let text) = block, level == 1 { return text }
+                return nil
+            }
+            title = h1s.count == 1 ? h1s[0] : nil
+        }
+        return ExtractedDocument(title: title, blocks: blocks)
+    }
+
+    private static func parseMarkdownFenceOpen(_ line: String) -> (char: Character, length: Int, language: String?)? {
+        var i = line.startIndex
+        var leadingSpaces = 0
+        while i < line.endIndex, line[i] == " ", leadingSpaces < 4 {
+            leadingSpaces += 1
+            i = line.index(after: i)
+        }
+        guard leadingSpaces <= 3, i < line.endIndex else { return nil }
+        let fenceChar = line[i]
+        guard fenceChar == "`" || fenceChar == "~" else { return nil }
+        var len = 0
+        while i < line.endIndex, line[i] == fenceChar {
+            len += 1
+            i = line.index(after: i)
+        }
+        guard len >= 3 else { return nil }
+        let rest = String(line[i...]).trimmingCharacters(in: .whitespaces)
+        // CommonMark: backtick info strings cannot contain backticks.
+        if fenceChar == "`", rest.contains("`") { return nil }
+        let lang = rest.split(whereSeparator: \.isWhitespace).first.map(String.init)
+        return (fenceChar, len, lang?.isEmpty == false ? lang : nil)
+    }
+
+    private static func isMarkdownFenceClose(_ line: String, char: Character, minLength: Int) -> Bool {
+        var i = line.startIndex
+        var leadingSpaces = 0
+        while i < line.endIndex, line[i] == " ", leadingSpaces < 4 {
+            leadingSpaces += 1
+            i = line.index(after: i)
+        }
+        guard leadingSpaces <= 3 else { return false }
+        var len = 0
+        while i < line.endIndex, line[i] == char {
+            len += 1
+            i = line.index(after: i)
+        }
+        guard len >= minLength else { return false }
+        return line[i...].allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    private static func parseATXHeading(_ line: String) -> (level: Int, text: String)? {
+        var i = line.startIndex
+        var leadingSpaces = 0
+        while i < line.endIndex, line[i] == " ", leadingSpaces < 4 {
+            leadingSpaces += 1
+            i = line.index(after: i)
+        }
+        guard leadingSpaces <= 3, i < line.endIndex, line[i] == "#" else { return nil }
+        var level = 0
+        while i < line.endIndex, line[i] == "#", level < 7 {
+            level += 1
+            i = line.index(after: i)
+        }
+        guard level >= 1 && level <= 6 else { return nil }
+        guard i == line.endIndex || line[i] == " " || line[i] == "\t" else { return nil }
+        var body = String(line[i...]).trimmingCharacters(in: .whitespaces)
+        // Strip optional closing `###` sequence preceded by whitespace.
+        if body.hasSuffix("#") {
+            var end = body.endIndex
+            while end > body.startIndex, body[body.index(before: end)] == "#" {
+                end = body.index(before: end)
+            }
+            if end == body.startIndex {
+                body = ""
+            } else if body[body.index(before: end)] == " " || body[body.index(before: end)] == "\t" {
+                body = String(body[..<end]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        guard !body.isEmpty else { return nil }
+        return (level, body)
+    }
+
+    private static func parseSetextUnderline(_ line: String) -> Int? {
+        var i = line.startIndex
+        var leadingSpaces = 0
+        while i < line.endIndex, line[i] == " ", leadingSpaces < 4 {
+            leadingSpaces += 1
+            i = line.index(after: i)
+        }
+        guard leadingSpaces <= 3 else { return nil }
+        let trimmed = String(line[i...]).trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2 else { return nil }
+        if trimmed.allSatisfy({ $0 == "=" }) { return 1 }
+        if trimmed.count >= 3, trimmed.allSatisfy({ $0 == "-" }) { return 2 }
+        return nil
+    }
+
+    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+        let stripped = trimmed.filter { $0 != " " && $0 != "\t" }
+        guard stripped.count >= 3, let first = stripped.first, first == "-" || first == "*" || first == "_" else {
+            return false
+        }
+        return stripped.allSatisfy { $0 == first }
+    }
+
+    private static func isMarkdownListItem(_ line: String) -> Bool {
+        let trimmed = line.drop { $0 == " " || $0 == "\t" }
+        guard let first = trimmed.first else { return false }
+        if (first == "-" || first == "*" || first == "+") {
+            let after = trimmed.dropFirst()
+            return after.first == " " || after.first == "\t"
+        }
+        if first.isASCII && first.isNumber {
+            let digits = trimmed.prefix { $0.isASCII && $0.isNumber }
+            guard digits.count <= 6 else { return false }
+            let rest = trimmed.dropFirst(digits.count)
+            guard let delim = rest.first, delim == "." || delim == ")" else { return false }
+            let after = rest.dropFirst()
+            return after.first == " " || after.first == "\t"
+        }
+        return false
+    }
+
+    private static func isGFMTableDelimiterRow(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") && trimmed.contains("-") else { return false }
+        guard let cells = parseGFMTableRow(trimmed), !cells.isEmpty else { return false }
+        for cell in cells {
+            var s = cell[...]
+            if s.hasPrefix(":") { s = s.dropFirst() }
+            if s.hasSuffix(":") { s = s.dropLast() }
+            guard !s.isEmpty, s.allSatisfy({ $0 == "-" }) else { return false }
+        }
+        return true
+    }
+
+    private static func parseGFMTableRow(_ line: String) -> [String]? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") else { return nil }
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for ch in trimmed {
+            if escaped {
+                current.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        if trimmed.hasPrefix("|"), !cells.isEmpty { cells.removeFirst() }
+        if trimmed.hasSuffix("|"), !cells.isEmpty { cells.removeLast() }
+        return cells.isEmpty ? nil : cells
+    }
+
+    /// Parses Typst documents: `#set document(title: "...")`, `=`–`======` headings, fenced code blocks, and lists.
+    static func parseTypst(_ text: String) -> ExtractedDocument {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var docTitle: String? = nil
+        var blocks: [DocBlock] = []
+        var paraLines: [String] = []
+        var i = 0
+
+        func flushParagraph() {
+            guard !paraLines.isEmpty else { return }
+            let joined = paraLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { blocks.append(.paragraph(joined)) }
+            paraLines.removeAll(keepingCapacity: true)
+        }
+
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                i += 1
+                continue
+            }
+            if docTitle == nil, trimmed.hasPrefix("#set document("),
+               let titleRange = trimmed.range(of: "title:") {
+                let after = trimmed[titleRange.upperBound...].drop { $0 == " " || $0 == "\t" }
+                if after.first == "\"", let close = after.dropFirst().firstIndex(of: "\"") {
+                    let extracted = String(after[after.index(after: after.startIndex)..<close])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !extracted.isEmpty { docTitle = extracted }
+                }
+            }
+            if let fence = parseMarkdownFenceOpen(line) {
+                flushParagraph()
+                var codeLines: [String] = []
+                i += 1
+                while i < lines.count {
+                    if isMarkdownFenceClose(lines[i], char: fence.char, minLength: fence.length) {
+                        i += 1
+                        break
+                    }
+                    codeLines.append(lines[i])
+                    i += 1
+                }
+                blocks.append(.codeBlock(language: fence.language, text: codeLines.joined(separator: "\n")))
+                continue
+            }
+            if trimmed.hasPrefix("=") {
+                var level = 0
+                var idx = trimmed.startIndex
+                while idx < trimmed.endIndex, trimmed[idx] == "=", level < 7 {
+                    level += 1
+                    idx = trimmed.index(after: idx)
+                }
+                if level >= 1 && level <= 6, idx < trimmed.endIndex, trimmed[idx] == " " || trimmed[idx] == "\t" {
+                    let headingText = String(trimmed[idx...]).trimmingCharacters(in: .whitespaces)
+                    if !headingText.isEmpty {
+                        flushParagraph()
+                        blocks.append(.heading(level: level, text: headingText))
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("+ ") {
+                flushParagraph()
+                blocks.append(.listItem(line))
+                i += 1
+                continue
+            }
+            paraLines.append(line)
+            i += 1
+        }
+        flushParagraph()
+        return ExtractedDocument(title: docTitle, blocks: blocks)
+    }
+
+    // MARK: Structured HTML & EPUB extraction
+
+    /// Structured HTML extractor preserving `<title>`, `<h1>`–`<h6>`, `<pre>`, `<table>`/`<tr>`/`<th>`/`<td>`,
+    /// `<li>`, and `<p>` blocks while skipping `<script>`, `<style>`, `<noscript>`, `<template>`, and comments.
+    static func extractHTML(_ html: String) -> ExtractedDocument {
+        var copy = html
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { bytes in
+            scanStructuredHTML(bytes)
+        } ?? ExtractedDocument(title: nil, blocks: [])
+    }
+
+    private struct HTMLTableState {
+        var rows: [[String]] = []
+        var currentRow: [String] = []
+        var currentCell = ""
+        var inCell = false
+        var inThead = false
+        var firstRowHasTH = false
+        var currentRowHasTH = false
+
+        mutating func finishCell() {
+            guard inCell else { return }
+            let trimmed = currentCell.trimmingCharacters(in: .whitespacesAndNewlines)
+            currentRow.append(trimmed)
+            currentCell = ""
+            inCell = false
+        }
+
+        mutating func finishRow() {
+            finishCell()
+            if currentRow.contains(where: { !$0.isEmpty }) {
+                if rows.isEmpty, (inThead || currentRowHasTH) { firstRowHasTH = true }
+                rows.append(currentRow)
+            }
+            currentRow = []
+            currentRowHasTH = false
+        }
+    }
+
+    private static func scanStructuredHTML(_ bytes: UnsafeBufferPointer<UInt8>) -> ExtractedDocument {
+        let count = bytes.count
+        guard count > 0 else { return ExtractedDocument(title: nil, blocks: []) }
+
+        var docTitle: String? = nil
+        var blocks: [DocBlock] = []
+        var totalBytes = 0
+
+        var inTitle = false
+        var titleBuf = ""
+
+        var inPre = false
+        var preLang: String? = nil
+        var preBuf = ""
+
+        var headingLevel: Int? = nil
+        var inListItem = false
+
+        var textBuf = ""
+        var pendingSpace = false
+        var pendingNewline = false
+
+        var tableStack: [HTMLTableState] = []
+
+        func lowerASCII(_ b: UInt8) -> UInt8 { (b >= 0x41 && b <= 0x5A) ? b + 32 : b }
+        func isASCIILetter(_ b: UInt8) -> Bool { (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) }
+        func isTagNameByte(_ b: UInt8) -> Bool {
+            isASCIILetter(b) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x3A
+        }
+        func isSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D }
+        func matchesASCII(_ prefix: StaticString, at pos: Int) -> Bool {
+            let n = prefix.utf8CodeUnitCount
+            guard pos + n <= count else { return false }
+            return prefix.withUTF8Buffer { buf in
+                for k in 0..<n where bytes[pos + k] != buf[k] { return false }
+                return true
+            }
+        }
+        func tagEquals(_ start: Int, _ end: Int, _ target: StaticString) -> Bool {
+            let n = target.utf8CodeUnitCount
+            guard end - start == n else { return false }
+            return target.withUTF8Buffer { buf in
+                for k in 0..<n where lowerASCII(bytes[start + k]) != buf[k] { return false }
+                return true
+            }
+        }
+        func headingLevelForTag(_ start: Int, _ end: Int) -> Int? {
+            guard end - start == 2, lowerASCII(bytes[start]) == 0x68 else { return nil }   // 'h'
+            let d = bytes[start + 1]
+            guard d >= 0x31 && d <= 0x36 else { return nil }
+            return Int(d - 0x30)
+        }
+        func isParagraphBreakTag(_ start: Int, _ end: Int) -> Bool {
+            switch end - start {
+            case 1: return tagEquals(start, end, "p")
+            case 2: return tagEquals(start, end, "hr") || tagEquals(start, end, "dt") || tagEquals(start, end, "dd")
+                || tagEquals(start, end, "ul") || tagEquals(start, end, "ol")
+            case 3: return tagEquals(start, end, "div") || tagEquals(start, end, "nav")
+            case 4: return tagEquals(start, end, "main")
+            case 5: return tagEquals(start, end, "aside")
+            case 6: return tagEquals(start, end, "header") || tagEquals(start, end, "footer")
+                || tagEquals(start, end, "figure") || tagEquals(start, end, "option")
+            case 7: return tagEquals(start, end, "section") || tagEquals(start, end, "article")
+                || tagEquals(start, end, "caption") || tagEquals(start, end, "address")
+                || tagEquals(start, end, "details") || tagEquals(start, end, "summary")
+            case 10: return tagEquals(start, end, "blockquote") || tagEquals(start, end, "figcaption")
+            default: return false
+            }
+        }
+        func findClosingTag(_ tagStart: Int, _ tagEnd: Int, from start: Int) -> Int {
+            let tagLen = tagEnd - tagStart
+            var pos = start
+            while pos < count {
+                if bytes[pos] == 0x3C, pos + 2 + tagLen <= count, bytes[pos + 1] == 0x2F {
+                    var match = true
+                    for k in 0..<tagLen where lowerASCII(bytes[pos + 2 + k]) != lowerASCII(bytes[tagStart + k]) {
+                        match = false
+                        break
+                    }
+                    if match {
+                        var j = pos + 2 + tagLen
+                        while j < count, isSpace(bytes[j]) { j += 1 }
+                        if j < count, bytes[j] == 0x3E { return j + 1 }
+                    }
+                }
+                pos += 1
+            }
+            return count
+        }
+        func extractLangClass(from attrStart: Int, to attrEnd: Int) -> String? {
+            guard attrStart < attrEnd else { return nil }
+            let attrs = String(decoding: bytes[attrStart..<attrEnd], as: UTF8.self)
+            for prefix in ["language-", "lang-"] {
+                if let range = attrs.range(of: prefix, options: .caseInsensitive) {
+                    let tail = attrs[range.upperBound...]
+                    let token = tail.prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "+" || $0 == "#" }
+                    if !token.isEmpty { return String(token) }
+                }
+            }
+            return nil
+        }
+
+        func flushTextBuffer() {
+            let trimmed = textBuf.trimmingCharacters(in: .whitespacesAndNewlines)
+            textBuf = ""
+            pendingSpace = false
+            pendingNewline = false
+            guard !trimmed.isEmpty, totalBytes < OfficeText.maxCharacters else { return }
+            totalBytes += trimmed.utf8.count + 1
+            if let level = headingLevel {
+                blocks.append(.heading(level: level, text: trimmed))
+            } else if inListItem {
+                blocks.append(.listItem(trimmed))
+            } else {
+                blocks.append(.paragraph(trimmed))
+            }
+        }
+
+        func appendNormalizedText(_ raw: String) {
+            guard totalBytes + textBuf.utf8.count < OfficeText.maxCharacters else { return }
+            if inTitle {
+                titleBuf += raw
+                return
+            }
+            if inPre {
+                preBuf += raw
+                return
+            }
+            if !tableStack.isEmpty {
+                let top = tableStack.count - 1
+                if tableStack[top].inCell {
+                    for scalar in raw.unicodeScalars {
+                        if scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r"
+                            || scalar.properties.isWhitespace {
+                            if !tableStack[top].currentCell.isEmpty, !tableStack[top].currentCell.hasSuffix(" ") {
+                                tableStack[top].currentCell.append(" ")
+                            }
+                        } else {
+                            tableStack[top].currentCell.unicodeScalars.append(scalar)
+                        }
+                    }
+                }
+                return
+            }
+            for scalar in raw.unicodeScalars {
+                if scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r"
+                    || scalar.properties.isWhitespace {
+                    if !textBuf.isEmpty && !pendingNewline { pendingSpace = true }
+                } else {
+                    if pendingNewline {
+                        textBuf.append("\n")
+                        pendingNewline = false
+                        pendingSpace = false
+                    } else if pendingSpace {
+                        textBuf.append(" ")
+                        pendingSpace = false
+                    }
+                    textBuf.unicodeScalars.append(scalar)
+                }
+            }
+        }
+
+        var i = 0
+        while i < count, totalBytes < OfficeText.maxCharacters {
+            if bytes[i] == 0x3C {   // '<'
+                if matchesASCII("<!--", at: i) {
+                    var j = i + 4
+                    while j + 3 <= count, !matchesASCII("-->", at: j) { j += 1 }
+                    i = j + 3 <= count ? j + 3 : count
+                    continue
+                }
+                if matchesASCII("<![CDATA[", at: i) {
+                    let bodyStart = i + 9
+                    var j = bodyStart
+                    while j + 3 <= count, !matchesASCII("]]>", at: j) { j += 1 }
+                    let bodyEnd = j + 3 <= count ? j : count
+                    appendNormalizedText(String(decoding: bytes[bodyStart..<bodyEnd], as: UTF8.self))
+                    i = j + 3 <= count ? j + 3 : count
+                    continue
+                }
+                if i + 1 < count, bytes[i + 1] == 0x21 || bytes[i + 1] == 0x3F {
+                    let isDecl = bytes[i + 1] == 0x21
+                    var j = i + 2
+                    var bracketDepth = 0
+                    while j < count {
+                        let b = bytes[j]
+                        if isDecl, b == 0x5B { bracketDepth += 1 }
+                        else if isDecl, b == 0x5D { bracketDepth = max(0, bracketDepth - 1) }
+                        else if b == 0x3E, bracketDepth == 0 { break }
+                        j += 1
+                    }
+                    i = j < count ? j + 1 : count
+                    continue
+                }
+                let closing = i + 1 < count && bytes[i + 1] == 0x2F
+                let nameStart = i + (closing ? 2 : 1)
+                guard nameStart < count, isASCIILetter(bytes[nameStart]) else {
+                    appendNormalizedText("<")
+                    i += 1
+                    continue
+                }
+                var nameEnd = nameStart
+                while nameEnd < count, isTagNameByte(bytes[nameEnd]) { nameEnd += 1 }
+                var end = nameEnd
+                var firstGT: Int?
+                var quote: UInt8 = 0
+                let maxTagScan = min(count, nameEnd + 8192)
+                while end < maxTagScan {
+                    let b = bytes[end]
+                    if quote != 0 {
+                        if b == quote { quote = 0 }
+                        else if b == 0x3E, firstGT == nil { firstGT = end }
+                    } else if b == 0x22 || b == 0x27 {
+                        quote = b
+                    } else if b == 0x3E {
+                        break
+                    }
+                    end += 1
+                }
+                if end == maxTagScan || end == count {
+                    if let gt = firstGT {
+                        end = gt
+                    } else if end < count {
+                        appendNormalizedText("<")
+                        i += 1
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                let selfClosing = end > nameEnd && bytes[end - 1] == 0x2F
+                let attrEnd = selfClosing ? end - 1 : end
+                i = end + 1
+
+                if !closing, !selfClosing {
+                    if tagEquals(nameStart, nameEnd, "script") || tagEquals(nameStart, nameEnd, "style")
+                        || tagEquals(nameStart, nameEnd, "noscript") || tagEquals(nameStart, nameEnd, "template") {
+                        i = findClosingTag(nameStart, nameEnd, from: i)
+                        continue
+                    }
+                }
+
+                if tagEquals(nameStart, nameEnd, "title") {
+                    if closing {
+                        if inTitle {
+                            let clean = titleBuf.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if docTitle == nil, !clean.isEmpty { docTitle = clean }
+                            titleBuf = ""
+                            inTitle = false
+                        }
+                    } else if !selfClosing {
+                        inTitle = true
+                        titleBuf = ""
+                    }
+                    continue
+                }
+
+                if tagEquals(nameStart, nameEnd, "pre") {
+                    if closing {
+                        if inPre {
+                            let trimmed = preBuf.trimmingCharacters(in: .newlines)
+                            if !trimmed.isEmpty {
+                                blocks.append(.codeBlock(language: preLang, text: trimmed))
+                                totalBytes += trimmed.utf8.count + 1
+                            }
+                            preBuf = ""
+                            preLang = nil
+                            inPre = false
+                        }
+                    } else if !selfClosing {
+                        flushTextBuffer()
+                        headingLevel = nil
+                        inListItem = false
+                        inPre = true
+                        preBuf = ""
+                        preLang = extractLangClass(from: nameEnd, to: attrEnd)
+                    }
+                    continue
+                }
+
+                if inPre {
+                    if !closing, tagEquals(nameStart, nameEnd, "code"), preLang == nil {
+                        preLang = extractLangClass(from: nameEnd, to: attrEnd)
+                    } else if tagEquals(nameStart, nameEnd, "br") {
+                        preBuf.append("\n")
+                    }
+                    continue
+                }
+
+                // Table tags
+                if tagEquals(nameStart, nameEnd, "table") {
+                    if closing {
+                        if var finished = tableStack.popLast() {
+                            finished.finishRow()
+                            if !finished.rows.isEmpty {
+                                let headers = finished.firstRowHasTH ? finished.rows[0] : []
+                                let bodyRows = finished.firstRowHasTH ? Array(finished.rows.dropFirst()) : finished.rows
+                                blocks.append(.table(headers: headers, rows: bodyRows))
+                                for row in finished.rows {
+                                    totalBytes += row.reduce(0) { $0 + $1.utf8.count + 1 }
+                                }
+                            }
+                        }
+                    } else if !selfClosing {
+                        flushTextBuffer()
+                        headingLevel = nil
+                        inListItem = false
+                        tableStack.append(HTMLTableState())
+                    }
+                    continue
+                }
+
+                if !tableStack.isEmpty {
+                    let top = tableStack.count - 1
+                    if tagEquals(nameStart, nameEnd, "thead") {
+                        tableStack[top].inThead = !closing
+                    } else if tagEquals(nameStart, nameEnd, "tr") {
+                        tableStack[top].finishRow()
+                    } else if tagEquals(nameStart, nameEnd, "th") || tagEquals(nameStart, nameEnd, "td") {
+                        if closing {
+                            tableStack[top].finishCell()
+                        } else {
+                            tableStack[top].finishCell()
+                            tableStack[top].inCell = !selfClosing
+                            if tagEquals(nameStart, nameEnd, "th") {
+                                tableStack[top].currentRowHasTH = true
+                            }
+                        }
+                    } else if tagEquals(nameStart, nameEnd, "br") || tagEquals(nameStart, nameEnd, "p") {
+                        if tableStack[top].inCell, !tableStack[top].currentCell.isEmpty,
+                           !tableStack[top].currentCell.hasSuffix(" ") {
+                            tableStack[top].currentCell.append(" ")
+                        }
+                    }
+                    continue
+                }
+
+                if let level = headingLevelForTag(nameStart, nameEnd) {
+                    flushTextBuffer()
+                    if closing {
+                        headingLevel = nil
+                    } else if !selfClosing {
+                        inListItem = false
+                        headingLevel = level
+                    }
+                    continue
+                }
+
+                if tagEquals(nameStart, nameEnd, "li") {
+                    flushTextBuffer()
+                    if closing {
+                        inListItem = false
+                    } else if !selfClosing {
+                        headingLevel = nil
+                        inListItem = true
+                    }
+                    continue
+                }
+
+                if tagEquals(nameStart, nameEnd, "br") {
+                    if !textBuf.isEmpty { pendingNewline = true; pendingSpace = false }
+                    continue
+                }
+
+                if isParagraphBreakTag(nameStart, nameEnd) {
+                    flushTextBuffer()
+                    if closing, tagEquals(nameStart, nameEnd, "ul") || tagEquals(nameStart, nameEnd, "ol") {
+                        inListItem = false
+                    }
+                    continue
+                }
+                continue
+            }
+
+            let textStart = i
+            var hasAmp = false
+            while i < count, bytes[i] != 0x3C {
+                if bytes[i] == 0x26 { hasAmp = true }
+                i += 1
+            }
+            let decoded = String(decoding: bytes[textStart..<i], as: UTF8.self)
+            appendNormalizedText(hasAmp ? decodeHTMLEntities(decoded) : decoded)
+        }
+
+        if inPre {
+            let trimmed = preBuf.trimmingCharacters(in: .newlines)
+            if !trimmed.isEmpty { blocks.append(.codeBlock(language: preLang, text: trimmed)) }
+        }
+        while var finished = tableStack.popLast() {
+            finished.finishRow()
+            if !finished.rows.isEmpty {
+                let headers = finished.firstRowHasTH ? finished.rows[0] : []
+                let bodyRows = finished.firstRowHasTH ? Array(finished.rows.dropFirst()) : finished.rows
+                blocks.append(.table(headers: headers, rows: bodyRows))
+            }
+        }
+        flushTextBuffer()
+        return ExtractedDocument(title: docTitle, blocks: blocks)
+    }
+
+    /// Structured EPUB extraction: preserves `<dc:title>` as document title and emits a `.sectionBreak` per spine
+    /// chapter (with zero cross-chapter overlap) plus each chapter's headings, paragraphs, code blocks, and tables.
+    static func extractEPUB(of url: URL) throws -> ExtractedDocument {
+        let zip = try ZipArchive(url)
+        if try isEncryptedEPUB(zip) { throw ExtractError.locked }
+        let containerXML = try zip.required("META-INF/container.xml")
+        var containerScan = XMLScanner(containerXML)
+        var opfPath: String?
+        while let event = containerScan.next() {
+            if case .open(let name, let attributes, _) = event, containerScan.localEquals(name, "rootfile"),
+               let fullPath = containerScan.attribute("full-path", in: attributes), !fullPath.isEmpty {
+                opfPath = OfficeText.resolve(fullPath, from: "")
+                break
+            }
+        }
+        guard let opfPath, !opfPath.isEmpty else {
+            throw ExtractError.unreadable("no rootfile in EPUB container.xml")
+        }
+        let opfXML = try zip.required(opfPath)
+        let opfFolder = opfPath.split(separator: "/").dropLast().joined(separator: "/")
+        var opfScan = XMLScanner(opfXML)
+        var bookTitle = ""
+        var inMetadata = false, inTitle = false, inManifest = false, inSpine = false
+        var manifest: [String: (href: String, mediaType: String?)] = [:]
+        var spine: [String] = []
+        while let event = opfScan.next() {
+            switch event {
+            case .open(let name, let attributes, let empty):
+                if opfScan.localEquals(name, "metadata") {
+                    inMetadata = !empty
+                } else if inMetadata, opfScan.localEquals(name, "title"), bookTitle.isEmpty {
+                    inTitle = !empty
+                } else if opfScan.localEquals(name, "manifest") {
+                    inManifest = !empty
+                } else if inManifest, opfScan.localEquals(name, "item") {
+                    if let id = opfScan.attribute("id", in: attributes),
+                       let rawHref = opfScan.attribute("href", in: attributes) {
+                        let cleanHref = String(rawHref.split(separator: "#", maxSplits: 1).first ?? "")
+                        let resolved = OfficeText.resolve(cleanHref, from: opfFolder)
+                        let mediaType = opfScan.attribute("media-type", in: attributes)?.lowercased()
+                        manifest[id] = (resolved, mediaType)
+                    }
+                } else if opfScan.localEquals(name, "spine") {
+                    inSpine = !empty
+                } else if inSpine, opfScan.localEquals(name, "itemref") {
+                    if let idref = opfScan.attribute("idref", in: attributes) {
+                        spine.append(idref)
+                    }
+                }
+            case .close(let name):
+                if opfScan.localEquals(name, "metadata") { inMetadata = false; inTitle = false }
+                else if opfScan.localEquals(name, "title") { inTitle = false }
+                else if opfScan.localEquals(name, "manifest") { inManifest = false }
+                else if opfScan.localEquals(name, "spine") { inSpine = false }
+            case .text(let range, let raw):
+                if inTitle { bookTitle += opfScan.string(range, raw: raw) }
+            }
+        }
+        let trimmedBookTitle = bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        var blocks: [DocBlock] = []
+        var seen: Set<String> = []
+        var totalBytes = 0
+        var chapterNumber = 0
+        for idref in spine {
+            guard totalBytes < OfficeText.maxCharacters else { break }
+            guard let item = manifest[idref], !item.href.isEmpty, seen.insert(item.href).inserted else { continue }
+            if let media = item.mediaType, !media.contains("html"), !media.contains("xml") { continue }
+            guard let chapterBytes = try zip.data(item.href) else { continue }
+            let chapterHTML = decodeText(Data(chapterBytes))
+            let chapterDoc = extractHTML(chapterHTML)
+            guard !chapterDoc.blocks.isEmpty else { continue }
+            chapterNumber += 1
+            let firstHeading: String? = chapterDoc.blocks.compactMap { block in
+                if case .heading(_, let text) = block { return text }
+                return nil
+            }.first
+            let chapterTitle: String
+            if let firstHeading, !firstHeading.isEmpty {
+                chapterTitle = firstHeading
+            } else if let htmlTitle = chapterDoc.title, !htmlTitle.isEmpty, htmlTitle != trimmedBookTitle {
+                chapterTitle = htmlTitle
+            } else {
+                chapterTitle = "Chapter \(chapterNumber)"
+            }
+            blocks.append(.sectionBreak(title: chapterTitle))
+            for block in chapterDoc.blocks {
+                blocks.append(block)
+                totalBytes += estimatedBlockBytes(block)
+                if totalBytes >= OfficeText.maxCharacters { break }
+            }
+        }
+        return ExtractedDocument(title: trimmedBookTitle.isEmpty ? nil : trimmedBookTitle, blocks: blocks)
+    }
+
+    private static func estimatedBlockBytes(_ block: DocBlock) -> Int {
+        switch block {
+        case .heading(_, let text), .paragraph(let text), .codeBlock(_, let text), .listItem(let text),
+             .sectionBreak(let text):
+            return text.utf8.count + 1
+        case .table(let headers, let rows):
+            let headerBytes = headers.reduce(0) { $0 + $1.utf8.count + 1 }
+            let rowBytes = rows.reduce(0) { sum, row in sum + row.reduce(0) { $0 + $1.utf8.count + 1 } }
+            return headerBytes + rowBytes
+        }
+    }
+
+    // MARK: Cross-platform structured DOCX & ODT extraction
+
+    /// Cross-platform structured DOCX extraction via `ZipArchive`: preserves headings from `<w:outlineLvl>` and
+    /// `<w:pStyle>` (including localized style definitions in `word/styles.xml`), `<w:tbl>` tables, lists, document
+    /// title, and linked footnotes/endnotes/comments/headers/footers.
+    static func extractDOCX(of url: URL) throws -> ExtractedDocument {
+        let zip = try ZipArchive(url)
+        let main = try OfficeText.mainPart(zip, default: "word/document.xml")
+        let links = (try? OfficeText.relationships(of: main, in: zip)) ?? [:]
+        var styleHeadings: [String: Int] = [:]
+        if let stylesPart = links.values.first(where: { $0.type.hasSuffix("/styles") })?.target,
+           let stylesXML = try? zip.data(stylesPart) {
+            styleHeadings = parseDOCXStyleHeadings(stylesXML)
+        } else if let stylesXML = try? zip.data("word/styles.xml") {
+            styleHeadings = parseDOCXStyleHeadings(stylesXML)
+        }
+
+        var docTitle = OfficeText.xmlTitle(in: zip, part: "docProps/core.xml")
+        var totalBytes = 0
+        var blocks = parseDOCXBlocks(try zip.required(main), styleHeadings: styleHeadings,
+                                     detectedTitle: &docTitle, bytesUsed: &totalBytes)
+
+        let extraSuffixes = ["/footnotes", "/endnotes", "/comments", "/header", "/footer"]
+        let extras = links.values
+            .filter { link in extraSuffixes.contains(where: link.type.hasSuffix) }
+            .map(\.target)
+            .sorted()
+        var seen = Set<String>([main])
+        for part in extras where seen.insert(part).inserted && totalBytes < OfficeText.maxCharacters {
+            if let xml = try? zip.data(part) {
+                var ignoredTitle: String? = docTitle
+                let extraBlocks = parseDOCXBlocks(xml, styleHeadings: styleHeadings,
+                                                  detectedTitle: &ignoredTitle, bytesUsed: &totalBytes)
+                blocks.append(contentsOf: extraBlocks)
+            }
+        }
+        return ExtractedDocument(title: docTitle, blocks: blocks)
+    }
+
+    /// Parses `word/styles.xml` mapping `styleId` → heading level (1…6) via language-independent `<w:outlineLvl>`
+    /// or canonical `<w:name w:val="heading N"/>`.
+    static func parseDOCXStyleHeadings(_ xml: [UInt8]) -> [String: Int] {
+        var scan = XMLScanner(xml)
+        var map: [String: Int] = [:]
+        var currentID: String? = nil
+        var outlineLevel: Int? = nil
+        var nameLevel: Int? = nil
+        while let event = scan.next() {
+            switch event {
+            case .open(let name, let attributes, let empty):
+                if scan.localEquals(name, "style") {
+                    currentID = empty ? nil : (scan.attribute(":styleId", in: attributes) ?? scan.attribute("styleId", in: attributes))
+                    outlineLevel = nil
+                    nameLevel = nil
+                } else if currentID != nil, scan.localEquals(name, "outlineLvl") {
+                    if let val = scan.attribute(":val", in: attributes) ?? scan.attribute("val", in: attributes),
+                       let num = Int(val), (0...5).contains(num) {
+                        outlineLevel = num + 1
+                    }
+                } else if currentID != nil, scan.localEquals(name, "name") {
+                    if let val = scan.attribute(":val", in: attributes) ?? scan.attribute("val", in: attributes) {
+                        nameLevel = docxHeadingLevel(fromStyleName: val)
+                    }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "style") {
+                    if let id = currentID, let level = outlineLevel ?? nameLevel {
+                        map[id] = level
+                    }
+                    currentID = nil
+                    outlineLevel = nil
+                    nameLevel = nil
+                }
+            case .text:
+                break
+            }
+        }
+        return map
+    }
+
+    private static func docxHeadingLevel(fromStyleName raw: String) -> Int? {
+        let compact = raw.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
+        if compact.hasPrefix("heading"), let n = Int(compact.dropFirst("heading".count)), (1...6).contains(n) {
+            return n
+        }
+        if compact == "title" { return 1 }
+        if compact == "subtitle" { return 2 }
+        return nil
+    }
+
+    private struct DOCXParagraphState {
+        var text = ""
+        var inPPr = false
+        var outlineLevel: Int? = nil
+        var styleName: String? = nil
+        var isListItem = false
+    }
+
+    private struct DOCXTableState {
+        var rows: [[String]] = []
+        var currentRow: [String] = []
+        var currentCell = ""
+        var inCell = false
+        var inTrPr = false
+        var currentRowIsHeader = false
+        var firstRowIsHeader = false
+    }
+
+    static func parseDOCXBlocks(_ xml: [UInt8], styleHeadings: [String: Int] = [:],
+                                detectedTitle: inout String?, bytesUsed: inout Int) -> [DocBlock] {
+        var scan = XMLScanner(xml)
+        var blocks: [DocBlock] = []
+        var pStack: [DOCXParagraphState] = []
+        var tblStack: [DOCXTableState] = []
+        var bufferedBytes = 0
+        var inText = 0
+        var skipped = 0
+
+        func appendToParagraph(_ chunk: String) {
+            guard !chunk.isEmpty else { return }
+            if !pStack.isEmpty {
+                pStack[pStack.count - 1].text += chunk
+                bufferedBytes += chunk.utf8.count
+            }
+        }
+
+        func finishParagraph(_ p: DOCXParagraphState) {
+            let line = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return }
+            if !tblStack.isEmpty, tblStack[tblStack.count - 1].inCell {
+                let top = tblStack.count - 1
+                if tblStack[top].currentCell.utf8.count < (1 << 20) {
+                    tblStack[top].currentCell += (tblStack[top].currentCell.isEmpty ? "" : " ") + line
+                }
+                return
+            }
+            bytesUsed += line.utf8.count + 1
+            let styleLevel = p.styleName.flatMap { styleHeadings[$0] ?? docxHeadingLevel(fromStyleName: $0) }
+            if let style = p.styleName, style.lowercased() == "title", detectedTitle == nil {
+                detectedTitle = line
+            }
+            if let level = p.outlineLevel ?? styleLevel {
+                blocks.append(.heading(level: level, text: line))
+            } else if p.isListItem {
+                blocks.append(.listItem(line))
+            } else {
+                blocks.append(.paragraph(line))
+            }
+        }
+
+        while bytesUsed + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
+            switch event {
+            case .open(let name, let attributes, let empty):
+                if scan.localEquals(name, "tbl") {
+                    if !empty { tblStack.append(DOCXTableState()) }
+                } else if !tblStack.isEmpty, scan.localEquals(name, "tr") {
+                    if !empty {
+                        let top = tblStack.count - 1
+                        tblStack[top].currentRow = []
+                        tblStack[top].currentRowIsHeader = false
+                    }
+                } else if !tblStack.isEmpty, scan.localEquals(name, "trPr") {
+                    if !empty { tblStack[tblStack.count - 1].inTrPr = true }
+                } else if !tblStack.isEmpty, tblStack[tblStack.count - 1].inTrPr, scan.localEquals(name, "tblHeader") {
+                    tblStack[tblStack.count - 1].currentRowIsHeader = true
+                } else if !tblStack.isEmpty, scan.localEquals(name, "tc") {
+                    if !empty {
+                        let top = tblStack.count - 1
+                        tblStack[top].inCell = true
+                        tblStack[top].currentCell = ""
+                    }
+                } else if scan.localEquals(name, "p") {
+                    if !empty { pStack.append(DOCXParagraphState()) }
+                } else if !pStack.isEmpty, scan.localEquals(name, "pPr") {
+                    if !empty { pStack[pStack.count - 1].inPPr = true }
+                } else if !pStack.isEmpty, pStack[pStack.count - 1].inPPr, scan.localEquals(name, "outlineLvl") {
+                    if let val = scan.attribute(":val", in: attributes) ?? scan.attribute("val", in: attributes),
+                       let num = Int(val), (0...5).contains(num) {
+                        pStack[pStack.count - 1].outlineLevel = num + 1
+                    }
+                } else if !pStack.isEmpty, pStack[pStack.count - 1].inPPr, scan.localEquals(name, "pStyle") {
+                    if let val = scan.attribute(":val", in: attributes) ?? scan.attribute("val", in: attributes) {
+                        pStack[pStack.count - 1].styleName = val
+                    }
+                } else if !pStack.isEmpty, pStack[pStack.count - 1].inPPr, scan.localEquals(name, "numPr") {
+                    pStack[pStack.count - 1].isListItem = true
+                } else if scan.localEquals(name, "t") {
+                    if !empty { inText += 1 }
+                } else if scan.localEquals(name, "br") || scan.localEquals(name, "cr") {
+                    if skipped == 0 { appendToParagraph("\n") }
+                } else if scan.localEquals(name, "tab") {
+                    if skipped == 0 { appendToParagraph(" ") }
+                } else if scan.localEquals(name, "noBreakHyphen") {
+                    if skipped == 0 { appendToParagraph("-") }
+                } else if scan.localEquals(name, "instrText") || scan.localEquals(name, "delText")
+                            || scan.localEquals(name, "del") || scan.localEquals(name, "moveFrom")
+                            || scan.localEquals(name, "Fallback") {
+                    if !empty { skipped += 1 }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "p") {
+                    if let finished = pStack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.text.utf8.count)
+                        finishParagraph(finished)
+                    }
+                } else if !pStack.isEmpty, scan.localEquals(name, "pPr") {
+                    pStack[pStack.count - 1].inPPr = false
+                } else if !tblStack.isEmpty, scan.localEquals(name, "trPr") {
+                    tblStack[tblStack.count - 1].inTrPr = false
+                } else if !tblStack.isEmpty, scan.localEquals(name, "tc") {
+                    let top = tblStack.count - 1
+                    let cell = tblStack[top].currentCell.trimmingCharacters(in: .whitespacesAndNewlines)
+                    tblStack[top].currentRow.append(cell)
+                    tblStack[top].currentCell = ""
+                    tblStack[top].inCell = false
+                } else if !tblStack.isEmpty, scan.localEquals(name, "tr") {
+                    let top = tblStack.count - 1
+                    if tblStack[top].currentRow.contains(where: { !$0.isEmpty }) {
+                        if tblStack[top].rows.isEmpty, tblStack[top].currentRowIsHeader {
+                            tblStack[top].firstRowIsHeader = true
+                        }
+                        tblStack[top].rows.append(tblStack[top].currentRow)
+                    }
+                    tblStack[top].currentRow = []
+                    tblStack[top].currentRowIsHeader = false
+                } else if scan.localEquals(name, "tbl") {
+                    if let finished = tblStack.popLast(), !finished.rows.isEmpty {
+                        let hasHeader = finished.firstRowIsHeader
+                            || (finished.rows.count >= 2 && finished.rows[0].contains {
+                                $0.unicodeScalars.contains(where: CharacterSet.letters.contains)
+                            })
+                        let headers = hasHeader ? finished.rows[0] : []
+                        let bodyRows = hasHeader ? Array(finished.rows.dropFirst()) : finished.rows
+                        let block = DocBlock.table(headers: headers, rows: bodyRows)
+                        blocks.append(block)
+                        bytesUsed += estimatedBlockBytes(block)
+                    }
+                } else if scan.localEquals(name, "t") {
+                    inText = max(0, inText - 1)
+                } else if scan.localEquals(name, "instrText") || scan.localEquals(name, "delText")
+                            || scan.localEquals(name, "del") || scan.localEquals(name, "moveFrom")
+                            || scan.localEquals(name, "Fallback") {
+                    skipped = max(0, skipped - 1)
+                }
+            case .text(let range, let raw):
+                if inText > 0, skipped == 0 {
+                    appendToParagraph(scan.string(range, raw: raw))
+                }
+            }
+        }
+        while let remaining = pStack.popLast() { finishParagraph(remaining) }
+        while let finished = tblStack.popLast(), !finished.rows.isEmpty {
+            let hasHeader = finished.firstRowIsHeader
+                || (finished.rows.count >= 2 && finished.rows[0].contains {
+                    $0.unicodeScalars.contains(where: CharacterSet.letters.contains)
+                })
+            let headers = hasHeader ? finished.rows[0] : []
+            let bodyRows = hasHeader ? Array(finished.rows.dropFirst()) : finished.rows
+            blocks.append(.table(headers: headers, rows: bodyRows))
+        }
+        return blocks
+    }
+
+    private struct ODTTableState {
+        var rows: [[String]] = []
+        var currentRow: [String] = []
+        var currentCell = ""
+        var inCell = false
+        var inHeaderRows = false
+        var firstRowIsHeader = false
+    }
+
+    /// Cross-platform structured ODT extraction via `ZipArchive`: preserves `<text:h text:outline-level="N">`,
+    /// `<table:table>` tables, `<text:list-item>` lists, and `<dc:title>` from `meta.xml`.
+    static func extractODT(_ zip: ZipArchive) throws -> ExtractedDocument {
+        let docTitle = OfficeText.xmlTitle(in: zip, part: "meta.xml")
+        let blocks = parseODTBlocks(try zip.required("content.xml"))
+        return ExtractedDocument(title: docTitle, blocks: blocks)
+    }
+
+    static func parseODTBlocks(_ xml: [UInt8]) -> [DocBlock] {
+        var scan = XMLScanner(xml)
+        var blocks: [DocBlock] = []
+        var pStack: [(text: String, headingLevel: Int?)] = []
+        var tblStack: [ODTTableState] = []
+        var totalBytes = 0
+        var bufferedBytes = 0
+        var listItemDepth = 0
+        var skipped = 0
+
+        func appendText(_ chunk: String) {
+            guard !chunk.isEmpty, !pStack.isEmpty else { return }
+            pStack[pStack.count - 1].text += chunk
+            bufferedBytes += chunk.utf8.count
+        }
+
+        func finishParagraph(_ item: (text: String, headingLevel: Int?)) {
+            let line = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return }
+            if !tblStack.isEmpty, tblStack[tblStack.count - 1].inCell {
+                let top = tblStack.count - 1
+                if tblStack[top].currentCell.utf8.count < (1 << 20) {
+                    tblStack[top].currentCell += (tblStack[top].currentCell.isEmpty ? "" : " ") + line
+                }
+                return
+            }
+            totalBytes += line.utf8.count + 1
+            if let level = item.headingLevel {
+                blocks.append(.heading(level: level, text: line))
+            } else if listItemDepth > 0 {
+                blocks.append(.listItem(line))
+            } else {
+                blocks.append(.paragraph(line))
+            }
+        }
+
+        while totalBytes + bufferedBytes < OfficeText.maxCharacters, let event = scan.next() {
+            switch event {
+            case .open(let name, let attributes, let empty):
+                if scan.localEquals(name, "table") {
+                    if !empty { tblStack.append(ODTTableState()) }
+                } else if !tblStack.isEmpty, scan.localEquals(name, "table-header-rows") {
+                    if !empty { tblStack[tblStack.count - 1].inHeaderRows = true }
+                } else if !tblStack.isEmpty, scan.localEquals(name, "table-row") {
+                    if !empty { tblStack[tblStack.count - 1].currentRow = [] }
+                } else if !tblStack.isEmpty,
+                          (scan.localEquals(name, "table-cell") || scan.localEquals(name, "covered-table-cell")) {
+                    if !empty {
+                        let top = tblStack.count - 1
+                        tblStack[top].inCell = true
+                        tblStack[top].currentCell = ""
+                    }
+                } else if scan.localEquals(name, "list-item") {
+                    if !empty { listItemDepth += 1 }
+                } else if scan.localEquals(name, "h") {
+                    if !empty {
+                        let rawLevel = scan.attribute(":outline-level", in: attributes)
+                            ?? scan.attribute("outline-level", in: attributes)
+                        let level = rawLevel.flatMap(Int.init).map { min(6, max(1, $0)) } ?? 1
+                        pStack.append(("", level))
+                    }
+                } else if scan.localEquals(name, "p") {
+                    if !empty { pStack.append(("", nil)) }
+                } else if scan.localEquals(name, "s") || scan.localEquals(name, "tab") {
+                    if !pStack.isEmpty, skipped == 0 { appendText(" ") }
+                } else if scan.localEquals(name, "line-break") {
+                    if !pStack.isEmpty, skipped == 0 { appendText("\n") }
+                } else if scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "binary-data") {
+                    if !empty { skipped += 1 }
+                }
+            case .close(let name):
+                if scan.localEquals(name, "p") || scan.localEquals(name, "h") {
+                    if let finished = pStack.popLast() {
+                        bufferedBytes = max(0, bufferedBytes - finished.text.utf8.count)
+                        finishParagraph(finished)
+                    }
+                } else if scan.localEquals(name, "list-item") {
+                    listItemDepth = max(0, listItemDepth - 1)
+                } else if !tblStack.isEmpty, scan.localEquals(name, "table-header-rows") {
+                    tblStack[tblStack.count - 1].inHeaderRows = false
+                } else if !tblStack.isEmpty,
+                          (scan.localEquals(name, "table-cell") || scan.localEquals(name, "covered-table-cell")) {
+                    let top = tblStack.count - 1
+                    let cell = tblStack[top].currentCell.trimmingCharacters(in: .whitespacesAndNewlines)
+                    tblStack[top].currentRow.append(cell)
+                    tblStack[top].currentCell = ""
+                    tblStack[top].inCell = false
+                } else if !tblStack.isEmpty, scan.localEquals(name, "table-row") {
+                    let top = tblStack.count - 1
+                    if tblStack[top].currentRow.contains(where: { !$0.isEmpty }) {
+                        if tblStack[top].rows.isEmpty, tblStack[top].inHeaderRows {
+                            tblStack[top].firstRowIsHeader = true
+                        }
+                        tblStack[top].rows.append(tblStack[top].currentRow)
+                    }
+                    tblStack[top].currentRow = []
+                } else if scan.localEquals(name, "table") {
+                    if let finished = tblStack.popLast(), !finished.rows.isEmpty {
+                        let hasHeader = finished.firstRowIsHeader
+                            || (finished.rows.count >= 2 && finished.rows[0].contains {
+                                $0.unicodeScalars.contains(where: CharacterSet.letters.contains)
+                            })
+                        let headers = hasHeader ? finished.rows[0] : []
+                        let bodyRows = hasHeader ? Array(finished.rows.dropFirst()) : finished.rows
+                        let block = DocBlock.table(headers: headers, rows: bodyRows)
+                        blocks.append(block)
+                        totalBytes += estimatedBlockBytes(block)
+                    }
+                } else if scan.localEquals(name, "tracked-changes") || scan.localEquals(name, "deletion")
+                            || scan.localEquals(name, "creator") || scan.localEquals(name, "date")
+                            || scan.localEquals(name, "binary-data") {
+                    skipped = max(0, skipped - 1)
+                }
+            case .text(let range, let raw):
+                if !pStack.isEmpty, skipped == 0 {
+                    appendText(scan.string(range, raw: raw))
+                }
+            }
+        }
+        while let remaining = pStack.popLast() { finishParagraph(remaining) }
+        while let finished = tblStack.popLast(), !finished.rows.isEmpty {
+            let hasHeader = finished.firstRowIsHeader
+                || (finished.rows.count >= 2 && finished.rows[0].contains {
+                    $0.unicodeScalars.contains(where: CharacterSet.letters.contains)
+                })
+            let headers = hasHeader ? finished.rows[0] : []
+            let bodyRows = hasHeader ? Array(finished.rows.dropFirst()) : finished.rows
+            blocks.append(.table(headers: headers, rows: bodyRows))
+        }
+        return blocks
     }
 }
 

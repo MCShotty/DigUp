@@ -29,13 +29,13 @@ enum SettingsTab: String, CaseIterable {
 /// the index shows how far along it is, folder by folder.
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     let state: SettingsState
-    /// Folders → Add Folders…, a sheet on this window.
+    /// Folders → Add Folders…, opened as a non-modal window so picking folders never nests sheets.
     let addSheet: AddFoldersController
-    /// Code → Add Folders… (code search's folders), a sheet on this window.
+    /// Code → Add Folders… (code search's folders), opened as a non-modal window.
     let codeSheet: AddFoldersController
     private unowned let app: AppController
     private var window: NSWindow?
-    private var tabs: NSTabViewController?
+    private var tabs: SettingsTabController?
 
     init(app: AppController) {
         self.app = app
@@ -58,7 +58,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addSheet.begin(on: window)
     }
 
-    /// Opens the code folders' sheet on the Code tab.
+    /// Opens Add Code Folders on the Code tab.
     func addCodeFolders() {
         codeSheet.begin(on: window)
     }
@@ -76,9 +76,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     var selectedTab: SettingsTab { state.tab }
 
     private func makeWindow() -> NSWindow {
-        let tabs = NSTabViewController()
+        let tabs = SettingsTabController()
         tabs.tabStyle = .toolbar
         tabs.transitionOptions = [.allowUserInteraction]
+        tabs.onSelect = { [weak self] tab in
+            self?.state.tab = tab
+        }
         for tab in SettingsTab.allCases {
             let controller = NSHostingController(rootView: SettingsPane(tab: tab, state: state))
             controller.sizingOptions = .preferredContentSize
@@ -97,8 +100,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.center()
         self.tabs = tabs
         self.window = window
+        state.hostWindow = { [weak self] in self?.window }
         state.selectTab = { [weak self] tab in
-            self?.tabs?.selectedTabViewItemIndex = SettingsTab.allCases.firstIndex(of: tab) ?? 0
+            guard let self else { return }
+            self.state.tab = tab
+            self.tabs?.selectedTabViewItemIndex = SettingsTab.allCases.firstIndex(of: tab) ?? 0
         }
         return window
     }
@@ -107,6 +113,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addSheet.end()
         codeSheet.end()
         state.cancelRefresh()
+        state.hostWindow = { nil }
         window?.contentViewController = nil
         window = nil
         tabs = nil
@@ -118,17 +125,30 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+/// Tracks user-initiated toolbar tab switches so `SettingsState.tab` stays in sync.
+private final class SettingsTabController: NSTabViewController {
+    var onSelect: (SettingsTab) -> Void = { _ in }
+
+    override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        super.tabView(tabView, didSelect: tabViewItem)
+        if let raw = tabViewItem?.identifier as? String, let tab = SettingsTab(rawValue: raw) {
+            onSelect(tab)
+        }
+    }
+}
+
 @Observable
 final class SettingsState {
     var tab = SettingsTab.general
     private(set) var summaries: [Engine.RootSummary]?
-    private(set) var codeSummaries: [Engine.RootSummary] = []
+    private(set) var codeSummaries: [Engine.RootSummary]?
     private(set) var indexSize: Int64 = 0
     private(set) var codeIndexSize: Int64 = 0
     var launchAtLogin = false
     var loginProblem: String?
     var checksForUpdates = false
     @ObservationIgnored let app: AppController
+    @ObservationIgnored var hostWindow: () -> NSWindow? = { nil }
     @ObservationIgnored var selectTab: (SettingsTab) -> Void = { _ in }
     @ObservationIgnored var addFolders: () -> Void = {}
     @ObservationIgnored var addCodeFolders: () -> Void = {}
@@ -140,17 +160,23 @@ final class SettingsState {
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var refreshPending = false
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshGeneration = 0
 
     var model: AppModel { app.model }
 
     func refresh() async {
+        refreshGeneration += 1
+        let current = refreshGeneration
         lastRefresh = Date()
         launchAtLogin = app.launchesAtLogin
         checksForUpdates = app.updates.automaticallyChecks
         indexSize = app.engine.indexSize
         codeIndexSize = app.engine.codeIndexSize
-        codeSummaries = await app.engine.rootSummaries(code: true)
-        summaries = await app.engine.rootSummaries()
+        let code = await app.engine.rootSummaries(code: true)
+        let main = await app.engine.rootSummaries()
+        guard current == refreshGeneration else { return }
+        codeSummaries = code
+        summaries = main
     }
 
     /// The index changed: refresh the folder counts, at most every 2 s while files are being indexed.
@@ -167,6 +193,7 @@ final class SettingsState {
     }
 
     func cancelRefresh() {
+        refreshGeneration += 1
         refreshTask?.cancel()
         refreshTask = nil
         refreshPending = false
@@ -199,7 +226,7 @@ private struct SettingsPane: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 580, height: height.map { min($0, Self.tallest) })
+        .frame(width: 580, height: min(height ?? 420, Self.tallest))
     }
 
     /// The screen's room below the menu bar, less the window's title bar and tabs and a margin.
@@ -214,48 +241,31 @@ private struct GeneralSettings: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent {
+                LabeledContent("Search shortcut") {
                     ShortcutRecorder(combo: state.model.hotkey, apply: { state.app.setHotkey($0) },
-                                     listening: { state.app.hotkeyRecording($0) }, capSize: 13)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Search shortcut")
-                        Text("Opens the search panel from any app.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
+                                     listening: { state.app.hotkeyRecording($0) }, capSize: Typography.bodySize)
                 }
             }
             Section {
-                Toggle(isOn: Binding(get: { state.launchAtLogin }, set: { on in
-                    state.loginProblem = state.app.setLaunchAtLogin(on)
-                    state.launchAtLogin = state.app.launchesAtLogin
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Open DigUp when you log in")
-                        Text(state.loginProblem ?? "So the shortcut always works.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(state.loginProblem == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
-                    }
-                }
+                SettingToggleRow(title: "Open DigUp when you log in",
+                                 detail: state.loginProblem,
+                                 detailIsError: state.loginProblem != nil,
+                                 isOn: Binding(get: { state.launchAtLogin }, set: { on in
+                                     state.loginProblem = state.app.setLaunchAtLogin(on)
+                                     state.launchAtLogin = state.app.launchesAtLogin
+                                 }),
+                                 inForm: true)
             }
             Section {
-                Toggle(isOn: Binding(get: { state.checksForUpdates }, set: { on in
-                    state.app.updates.automaticallyChecks = on
-                    state.checksForUpdates = on
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Check for updates automatically")
-                        Text("Once a day DigUp asks GitHub for its newest version; nothing about your files is sent. "
-                             + "Updates install with one click.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                SettingToggleRow(title: "Check for updates automatically",
+                                 isOn: Binding(get: { state.checksForUpdates }, set: { on in
+                                     state.app.updates.automaticallyChecks = on
+                                     state.checksForUpdates = on
+                                 }),
+                                 inForm: true)
                 LabeledContent {
-                    Button("Check Now") { state.app.updates.checkNow() }
-                        .disabled(!state.app.updates.canCheck)
+                    Button("Check for Updates") { state.app.updates.checkNow() }
+                        .disabled(!state.model.canCheckForUpdates)
                 } label: {
                     Text(state.model.updateAvailable.map { "DigUp \($0) is available" }
                          ?? "DigUp \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
@@ -279,7 +289,7 @@ private struct FolderSettings: View {
             Section {
                 if let summaries = state.summaries {
                     if summaries.isEmpty {
-                        Text("No folders yet. Add the ones DigUp should search.")
+                        Text("No folders yet. Add folders for DigUp to search.")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(summaries) { summary in
@@ -288,7 +298,8 @@ private struct FolderSettings: View {
                                         loadFailed: { await state.app.engine.failedFiles(under: summary.path, code: false) })
                     }
                 } else {
-                    ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                    FolderRowSkeleton()
+                    FolderRowSkeleton()
                 }
             } header: {
                 Text("Folders to search")
@@ -302,23 +313,12 @@ private struct FolderSettings: View {
             }
             Section {
                 ForEach(state.model.settings.excludedFolders, id: \.path) { folder in
-                    HStack {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: folder.path))
-                            .resizable()
-                            .frame(width: 18, height: 18)
-                        Text(tildePath(folder.path)).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Button {
-                            state.app.setExcluded(state.model.settings.excludedFolders.filter { $0 != folder })
-                        } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Search this folder again")
+                    SkippedFolderRow(path: folder.path, help: "Search this folder again") {
+                        state.app.setExcluded(state.model.settings.excludedFolders.filter { $0 != folder })
                     }
                 }
                 if state.model.settings.excludedFolders.isEmpty {
-                    Text("None. Code projects, app bundles and caches are skipped anyway (code has its own tab).")
+                    Text("None. Code projects, app bundles, and caches are skipped automatically.")
                         .foregroundStyle(.secondary)
                 }
             } header: {
@@ -326,7 +326,7 @@ private struct FolderSettings: View {
             } footer: {
                 HStack {
                     Button {
-                        state.app.pickFolders(for: NSApp.keyWindow, prompt: "Skip") { folders in
+                        state.app.pickFolders(for: state.hostWindow(), prompt: "Skip Folders") { folders in
                             guard !folders.isEmpty else { return }
                             state.app.setExcluded(state.model.settings.excludedFolders
                                 + folders.filter { !state.model.settings.excludedFolders.contains($0) })
@@ -342,35 +342,23 @@ private struct FolderSettings: View {
             } header: {
                 Text("Skip these file types")
             } footer: {
-                Text("DigUp only reads pictures, PDFs, documents (txt, md, typ, rtf, doc, docx, odt, xlsx, pptx, ods, odp, epub, html), audio and video here; "
-                     + "code is read only in the code folders (the Code tab). Keys, certificates and password files are "
-                     + "never read, nor are hidden folders like ~/.ssh.")
-                    .font(.system(size: 11))
+                Text("Indexes images, PDFs, documents, audio, and video. Code, hidden folders, keys, and passwords are always skipped.")
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {
-                Toggle(isOn: Binding(get: { state.model.settings.indexOnBattery },
-                                     set: { state.app.setIndexOnBattery($0) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(AppSettings.batteryTitle)
-                        Text(AppSettings.batteryDetail)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Toggle(isOn: Binding(get: { state.model.settings.indexHoursOn }, set: { on in
-                    state.app.setIndexHours(on: on, hours: state.model.settings.indexHours)
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Index only at set hours")
-                        Text("Files are read only between these times, and what changed meanwhile is picked up when "
-                             + "they begin. Search works all day.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                SettingToggleRow(title: AppSettings.batteryTitle,
+                                 detail: AppSettings.batteryDetail,
+                                 isOn: Binding(get: { state.model.settings.indexOnBattery },
+                                               set: { state.app.setIndexOnBattery($0) }),
+                                 inForm: true)
+                SettingToggleRow(title: "Index only at set hours",
+                                 detail: "Search stays available at all times.",
+                                 isOn: Binding(get: { state.model.settings.indexHoursOn }, set: { on in
+                                     state.app.setIndexHours(on: on, hours: state.model.settings.indexHours)
+                                 }),
+                                 inForm: true)
                 if state.model.settings.indexHoursOn {
                     LabeledContent("From") {
                         HStack(spacing: 6) {
@@ -387,16 +375,15 @@ private struct FolderSettings: View {
         .formStyle(.grouped)
         .scrollDisabled(true)
         .onChange(of: state.model.status) { state.statusChanged() }
-        .confirmationDialog(removalTitle, isPresented: Binding(get: { removing != nil },
-                                                               set: { if !$0 { removing = nil } })) {
-            Button("Remove", role: .destructive) {
-                guard let removing else { return }
-                state.app.removeFolder(URL(fileURLWithPath: removing.path))
+        .confirmationDialog(removalTitle,
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            presenting: removing) { target in
+            Button("Remove Folder", role: .destructive) {
+                state.app.removeFolder(URL(fileURLWithPath: target.path))
                 Task { await state.refresh() }
             }
-        } message: {
-            Text("Its \(removing?.files.formatted() ?? "") files leave the index. Adding it back later indexes them "
-                 + "again.")
+        } message: { target in
+            Text("Its \(target.files.formatted()) files leave the index. Adding it back later indexes them again.")
         }
     }
 
@@ -419,7 +406,7 @@ private struct FolderSettings: View {
     }
 }
 
-/// Extensions typed as "heic, txt": applied on Return or when the field loses focus.
+/// Extensions typed as "heic, txt": applied on Return, focus loss, or disappearing.
 private struct TypeExclusions: View {
     let types: [String]
     let apply: (String) -> Void
@@ -433,11 +420,12 @@ private struct TypeExclusions: View {
             .onSubmit { apply(text) }
             .onChange(of: focused) { _, now in if !now { apply(text) } }
             .onAppear { text = types.joined(separator: ", ") }
+            .onDisappear { apply(text) }
             .onChange(of: types) { _, now in text = now.joined(separator: ", ") }
     }
 }
 
-/// What the index is doing, with Pause/Resume.
+/// What the index is doing, with Pause Indexing / Resume Indexing.
 private struct IndexProgress: View {
     let model: AppModel
     let togglePause: () -> Void
@@ -445,31 +433,37 @@ private struct IndexProgress: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(model.statusLine).font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 6) {
+                    if model.hasError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Text(model.statusLine).font(Typography.bodySemibold)
+                }
                 if let progress = model.progress {
                     ProgressView(value: progress).controlSize(.small)
                 }
                 Text(detail)
-                    .font(.system(size: 11))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if model.hasFolders {
-                Button(model.status.paused ? "Resume" : "Pause", action: togglePause)
+            if model.hasAnyFolders {
+                Button(model.status.paused ? "Resume Indexing" : "Pause Indexing", action: togglePause)
             }
         }
     }
 
-    /// "357 of 365 files searchable · 8 waiting · 2 long files to finish"
+    /// "357 of 365 files searchable, 8 waiting, 2 long files to finish"
     private var detail: String {
         let status = model.status
-        var text = "\(status.searchable.formatted()) of \(status.files.formatted()) files searchable"
-        if status.pending > 0 { text += " · \(status.pending.formatted()) waiting" }
+        var parts = ["\(status.searchable.formatted()) of \(status.files.formatted()) files searchable"]
+        if status.pending > 0 { parts.append("\(status.pending.formatted()) waiting") }
         if status.unfinished > 0 {
-            text += " · \(status.unfinished.formatted()) long \(status.unfinished == 1 ? "file" : "files") to finish"
+            parts.append("\(status.unfinished.formatted()) long \(status.unfinished == 1 ? "file" : "files") to finish")
         }
-        if model.download.isActive { text += " · model \(model.download.progressText)" }
-        return text
+        if model.download.isActive { parts.append("model \(model.download.progressText)") }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -489,10 +483,10 @@ private struct FolderStatusRow: View {
                 .opacity(summary.missing ? 0.5 : 1)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text((summary.path as NSString).lastPathComponent).font(.system(size: 13, weight: .semibold))
+                    Text((summary.path as NSString).lastPathComponent).font(Typography.bodySemibold)
                     if summary.missing || summary.unreadable {
                         Text(summary.missing ? "Not connected" : "No access")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(Typography.captionSemibold)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(Color.orange.opacity(0.2)))
@@ -500,11 +494,11 @@ private struct FolderStatusRow: View {
                     if summary.unreadable {
                         Button("Allow in Settings…", action: openFolderPrivacySettings)
                             .buttonStyle(.link)
-                            .font(.system(size: 11))
+                            .font(Typography.caption)
                     }
                 }
                 Text(tildePath(summary.path))
-                    .font(.system(size: 11))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -514,19 +508,20 @@ private struct FolderStatusRow: View {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(summary.missing || summary.unreadable ? "Kept for when it's back"
+                Text(summary.missing ? "Disconnected (index kept)"
+                     : summary.unreadable ? "No access (index kept)"
                      : "\(summary.indexed.formatted()) of \(summary.files.formatted()) indexed")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .font(Typography.captionMedium.monospacedDigit())
                 if !states.isEmpty {
                     if reasons.isEmpty && summary.failed == 0 {
-                        Text(states).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(states).font(Typography.caption).foregroundStyle(.secondary)
                     } else {
                         Button { showingReasons.toggle() } label: {
                             HStack(spacing: 3) {
                                 Text(states)
                                 Image(systemName: "info.circle")
                             }
-                            .font(.system(size: 11))
+                            .font(Typography.caption)
                             .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
@@ -541,49 +536,61 @@ private struct FolderStatusRow: View {
                                 if summary.failed > 0 {
                                     if !reasons.isEmpty { Divider().padding(.vertical, 2) }
                                     Text("Couldn't be read")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(Typography.captionSemibold)
                                         .foregroundStyle(.secondary)
                                     if !loadedFailed {
-                                        ProgressView().controlSize(.small)
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            SkeletonBar(width: 180, height: 11)
+                                            SkeletonBar(width: 220, height: 10)
+                                            SkeletonBar(width: 160, height: 11)
+                                        }
+                                        .padding(.vertical, 4)
                                     } else if failedFiles.isEmpty {
                                         Text("\(summary.failed.formatted()) \(summary.failed == 1 ? "file" : "files") couldn't be read.")
                                             .foregroundStyle(.secondary)
                                     } else {
                                         ScrollView {
-                                            VStack(alignment: .leading, spacing: 6) {
+                                            VStack(alignment: .leading, spacing: 4) {
                                                 ForEach(failedFiles) { item in
-                                                    VStack(alignment: .leading, spacing: 1) {
-                                                        Button {
-                                                            NSWorkspace.shared.activateFileViewerSelecting([
-                                                                URL(fileURLWithPath: item.path),
-                                                            ])
-                                                        } label: {
+                                                    Button {
+                                                        NSWorkspace.shared.activateFileViewerSelecting([
+                                                            URL(fileURLWithPath: item.path),
+                                                        ])
+                                                    } label: {
+                                                        VStack(alignment: .leading, spacing: 1) {
                                                             Text((item.path as NSString).lastPathComponent)
-                                                                .font(.system(size: 11.5, weight: .medium))
+                                                                .font(Typography.captionMedium)
+                                                                .foregroundStyle(.primary)
                                                                 .lineLimit(1)
                                                                 .truncationMode(.middle)
+                                                            if let detail = item.detail, !detail.isEmpty {
+                                                                Text(detail)
+                                                                    .font(Typography.caption)
+                                                                    .foregroundStyle(.secondary)
+                                                                    .lineLimit(2)
+                                                            }
                                                         }
-                                                        .buttonStyle(.plain)
-                                                        .help("Show \(tildePath(item.path)) in Finder")
-                                                        if let detail = item.detail, !detail.isEmpty {
-                                                            Text(detail)
-                                                                .font(.system(size: 11))
-                                                                .foregroundStyle(.secondary)
-                                                                .lineLimit(2)
-                                                        }
+                                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 4)
+                                                        .rowHover(cornerRadius: 6)
                                                     }
+                                                    .buttonStyle(.plain)
+                                                    .help("Show \(tildePath(item.path)) in Finder")
                                                 }
                                             }
+                                            .padding(.trailing, 10)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                         }
                                         .frame(maxHeight: 220)
                                     }
                                 }
                             }
-                            .font(.system(size: 12))
+                            .font(Typography.caption)
                             .padding(12)
                             .frame(maxWidth: 360, alignment: .leading)
-                            .task {
+                            .task(id: summary.failed) {
+                                failedFiles = []
                                 guard summary.failed > 0, let loadFailed else {
                                     loadedFailed = true
                                     return
@@ -599,7 +606,11 @@ private struct FolderStatusRow: View {
                 }
             }
             Button(action: remove) {
-                Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: Typography.iconMedium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Stop searching this folder")
@@ -615,7 +626,7 @@ private struct FolderStatusRow: View {
          summary.skipped > 0 ? "\(summary.skipped.formatted()) skipped" : nil,
          summary.failed > 0 ? "\(summary.failed.formatted()) couldn't be read" : nil,
          summary.leftOutCount > 0 ? "\(summary.leftOutCount.formatted()) not read" : nil].compactMap { $0 }
-            .joined(separator: " · ")
+            .joined(separator: ", ")
     }
 
     /// One line per reason: what the crawl never queued from this folder, then what was skipped once read.
@@ -649,15 +660,15 @@ private struct StorageSettings: View {
         Form {
             Section {
                 LabeledContent("EmbeddingGemma 2") {
-                    Text("Google · Apache 2.0 · 865 MB")
+                    Text("Google, Apache 2.0, \(bytes(ModelFiles.totalBytes))")
                 }
                 LabeledContent("Status") {
                     HStack(spacing: 8) {
                         Text(state.model.download.isReady ? "Downloaded" : state.model.download.progressText)
                         switch state.model.download.phase {
                         case .needed, .failed:
-                            Button("Download") { state.model.download.start() }.controlSize(.small)
-                            Button("Use Files…") { state.model.download.chooseFiles(for: NSApp.keyWindow) }
+                            Button("Download Model") { state.model.download.start() }.controlSize(.small)
+                            Button("Select Model Files…") { state.model.download.chooseFiles(for: state.hostWindow()) }
                                 .controlSize(.small)
                         default:
                             EmptyView()
@@ -672,18 +683,17 @@ private struct StorageSettings: View {
             } footer: {
                 if !state.model.download.isReady {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("If your network blocks Hugging Face, download the two files on another network and "
-                             + "click Use Files… to choose them. DigUp checks them before it uses them.")
-                            .font(.system(size: 11))
+                        Text("On restricted networks, download the model files elsewhere and select them here.")
+                            .font(Typography.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button("Copy Links") {
+                        Button("Copy Download Links") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(ModelDownload.links, forType: .string)
                         }
                         .controlSize(.small)
-                        .help("Copies the addresses of the two files")
+                        .help("Copy the URLs of the two model files")
                     }
                 }
             }
@@ -697,16 +707,14 @@ private struct StorageSettings: View {
                 }
             }
             Section("Privacy") {
-                Text("DigUp reads the folders you choose and keeps what it learns in its index, on this Mac. "
-                     + "It goes online only to download its model, once, and to check for updates (General), "
-                     + "which sends nothing about your files.")
+                Text("Indexing and search run locally on this Mac. Network access is used only for the initial model download and optional update checks.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {
-                Text("DigUp \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") · "
-                     + "EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).")
-                    .font(.system(size: 11))
+                Text("DigUp \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""), "
+                     + "EmbeddingGemma 2 by Google (Apache 2.0), llama.cpp (MIT).")
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
             }
         }
@@ -717,48 +725,52 @@ private struct StorageSettings: View {
 
 /// Code search: its folders and how far along their index is, the editor results open in, and turning it off.
 private struct CodeSettings: View {
+    private enum CodeDialog: Identifiable {
+        case turnOff
+        case remove(Engine.RootSummary)
+
+        var id: String {
+            switch self {
+            case .turnOff: "turnOff"
+            case .remove(let summary): summary.path
+            }
+        }
+    }
+
     @Bindable var state: SettingsState
-    @State private var turningOff = false
-    @State private var removing: Engine.RootSummary?
-    @State private var installedEditors: [CodeEditor] = []
-    @State private var chosenEditorID = CodeEditor.defaultApp.id
+    @State private var dialog: CodeDialog?
 
     var body: some View {
         Form {
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Search your code").font(.system(size: 13, weight: .semibold))
-                    Text("Find code by what it does, or by a name in it: type code: in the search panel, as in "
-                         + "“code: retry with backoff”. Code has an index of its own, and it never shows up in "
-                         + "other searches.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if state.model.hasCode {
+            if state.model.hasCode {
+                Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(state.model.codeStatusLine).font(.system(size: 12, weight: .medium))
+                            Text(state.model.codeStatusLine).font(Typography.bodyMedium)
                             if let indexing = state.model.status.code.indexing, indexing.total > 0 {
                                 ProgressView(value: Double(indexing.done) / Double(indexing.total)).controlSize(.small)
                             }
                         }
                         Spacer()
                         Text(bytes(state.codeIndexSize))
-                            .font(.system(size: 11).monospacedDigit())
+                            .font(Typography.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
             }
             Section {
-                if state.codeSummaries.isEmpty {
-                    Text("No code folders yet. Add the folders that hold your projects.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(state.codeSummaries) { summary in
-                    FolderStatusRow(summary: summary,
-                                    remove: { removing = summary },
-                                    loadFailed: { await state.app.engine.failedFiles(under: summary.path, code: true) })
+                if let codeSummaries = state.codeSummaries {
+                    if codeSummaries.isEmpty {
+                        Text("No code folders yet. Add project folders to search code with code:.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(codeSummaries) { summary in
+                        FolderStatusRow(summary: summary,
+                                        remove: { dialog = .remove(summary) },
+                                        loadFailed: { await state.app.engine.failedFiles(under: summary.path, code: true) })
+                    }
+                } else {
+                    FolderRowSkeleton()
                 }
             } header: {
                 Text("Code folders")
@@ -773,24 +785,13 @@ private struct CodeSettings: View {
             if state.model.hasCode {
                 Section {
                     ForEach(state.model.settings.codeExcluded, id: \.path) { folder in
-                        HStack {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: folder.path))
-                                .resizable()
-                                .frame(width: 18, height: 18)
-                            Text(tildePath(folder.path)).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Button {
-                                state.app.applyCodeFolders(state.model.settings.codeRoots,
-                                                           excluded: state.model.settings.codeExcluded.filter { $0 != folder })
-                            } label: {
-                                Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Search this folder's code again")
+                        SkippedFolderRow(path: folder.path, help: "Search this folder's code again") {
+                            state.app.applyCodeFolders(state.model.settings.codeRoots,
+                                                       excluded: state.model.settings.codeExcluded.filter { $0 != folder })
                         }
                     }
                     if state.model.settings.codeExcluded.isEmpty {
-                        Text("None. What git ignores, vendored and generated code are skipped anyway.")
+                        Text("None. Gitignored, vendored, and generated code are skipped automatically.")
                             .foregroundStyle(.secondary)
                     }
                 } header: {
@@ -798,7 +799,7 @@ private struct CodeSettings: View {
                 } footer: {
                     HStack {
                         Button {
-                            state.app.pickFolders(for: NSApp.keyWindow, prompt: "Skip") { folders in
+                            state.app.pickFolders(for: state.hostWindow(), prompt: "Skip Folders") { folders in
                                 guard !folders.isEmpty else { return }
                                 let excluded = state.model.settings.codeExcluded
                                 state.app.applyCodeFolders(state.model.settings.codeRoots,
@@ -812,62 +813,63 @@ private struct CodeSettings: View {
                 }
             }
             Section {
-                Picker("Open code in", selection: Binding(get: { chosenEditorID },
-                                                          set: {
-                                                              chosenEditorID = $0
-                                                              state.app.setCodeEditor($0)
-                                                          })) {
-                    ForEach(installedEditors) { editor in Text(editor.name).tag(editor.id) }
-                    Text(CodeEditor.defaultApp.name).tag(CodeEditor.defaultApp.id)
+                CodeEditorPicker(selectedID: state.model.settings.codeEditor, inForm: true) {
+                    state.app.setCodeEditor($0)
                 }
             } footer: {
-                Text("A result opens there at the line that matched. Space shows the whole file in Quick Look.")
-                    .font(.system(size: 11))
+                Text("Opens results at the matching line.")
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
             }
             Section {
-                Text("The code index keeps your code's text on this Mac, as the main index keeps your documents'. "
-                     + "It skips what git ignores, vendored and generated code, data files, and anything that looks "
-                     + "like a key or a password.")
-                    .font(.system(size: 11))
+                Text("Skips gitignored, vendored, generated, data, and secret files.")
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if state.model.hasCode {
                     HStack {
                         Spacer()
-                        Button("Turn Off Code Search…", role: .destructive) { turningOff = true }
+                        Button("Turn Off Code Search…", role: .destructive) { dialog = .turnOff }
                     }
                 }
             }
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
-        .onAppear {
-            let editors = CodeEditor.installed
-            installedEditors = editors
-            chosenEditorID = CodeEditor.chosen(state.model.settings.codeEditor, from: editors).id
-        }
-        .onChange(of: state.model.settings.codeEditor) { _, newValue in
-            chosenEditorID = CodeEditor.chosen(newValue, from: installedEditors).id
-        }
         .onChange(of: state.model.status) { state.statusChanged() }
-        .confirmationDialog("Turn off code search?", isPresented: $turningOff) {
-            Button("Turn Off", role: .destructive) {
-                state.app.applyCodeFolders([], excluded: [])
-                Task { await state.refresh() }
+        .confirmationDialog(dialogTitle,
+                            isPresented: Binding(get: { dialog != nil }, set: { if !$0 { dialog = nil } }),
+                            presenting: dialog) { item in
+            switch item {
+            case .turnOff:
+                Button("Delete Code Index", role: .destructive) {
+                    state.app.applyCodeFolders([], excluded: [])
+                    Task { await state.refresh() }
+                }
+            case .remove(let target):
+                Button("Remove Code Folder", role: .destructive) {
+                    state.app.removeCodeFolder(URL(fileURLWithPath: target.path))
+                    Task { await state.refresh() }
+                }
             }
-        } message: {
-            Text("The code index (\(bytes(state.codeIndexSize))) is deleted. Turning it on again reads the code again.")
+        } message: { item in
+            switch item {
+            case .turnOff:
+                Text("The code index (\(bytes(state.codeIndexSize))) is deleted. Turning it on again re-indexes your code.")
+            case .remove(let target):
+                Text("Its \(target.files.formatted()) code files leave the code index.")
+            }
         }
-        .confirmationDialog("Stop searching the code in “\(removing.map { ($0.path as NSString).lastPathComponent } ?? "")”?",
-                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Remove", role: .destructive) {
-                guard let removing else { return }
-                state.app.removeCodeFolder(URL(fileURLWithPath: removing.path))
-                Task { await state.refresh() }
-            }
-        } message: {
-            Text("Its \(removing?.files.formatted() ?? "") code files leave the code index.")
+    }
+
+    private var dialogTitle: String {
+        switch dialog {
+        case .turnOff:
+            return "Turn off code search?"
+        case .remove(let target):
+            return "Stop searching code in “\((target.path as NSString).lastPathComponent)”?"
+        case nil:
+            return ""
         }
     }
 }
@@ -884,6 +886,9 @@ private struct PathButton: View {
                 Text(tildePath(url.path)).lineLimit(1).truncationMode(.middle)
                 Image(systemName: "arrow.right.circle.fill").foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .rowHover(cornerRadius: 6)
         }
         .buttonStyle(.plain)
         .help("Show in Finder")

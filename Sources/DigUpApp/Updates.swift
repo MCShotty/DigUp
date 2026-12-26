@@ -11,6 +11,7 @@ import Sparkle
 final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
     private let model: AppModel
     private var controller: SPUStandardUpdaterController!
+    private var canCheckObservation: NSKeyValueObservation?
     /// Sparkle's window closed: the Dock icon goes unless one of DigUp's windows is open.
     var onSessionEnded: () -> Void = {}
 
@@ -18,6 +19,16 @@ final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
         self.model = model
         super.init()
         controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
+        model.canCheckForUpdates = controller.updater.canCheckForUpdates
+        canCheckObservation = controller.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) {
+            [weak self] _, change in
+            guard let canCheck = change.newValue else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.model.canCheckForUpdates = canCheck
+                }
+            }
+        }
     }
 
     /// Dev and test runs (their own defaults suite) don't check: Sparkle keeps its state in the app's real defaults.

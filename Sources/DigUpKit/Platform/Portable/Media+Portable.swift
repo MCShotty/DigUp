@@ -42,11 +42,35 @@ enum FFmpeg {
     private final class ActiveProcess: @unchecked Sendable {
         let process: Process
         let pid: Int32
+        #if os(Windows)
+        private let job: IntelNPU.ProcessJob
+        private let jobLock = NSLock()
+        private var exited = false
+        #endif
         var reaped = false
         init(_ process: Process) {
             self.process = process
             self.pid = process.processIdentifier
+            #if os(Windows)
+            self.job = IntelNPU.ProcessJob(pid: process.processIdentifier)
+            #endif
         }
+
+        #if os(Windows)
+        func terminateJob() {
+            jobLock.withLock {
+                guard !exited else { return }
+                job.terminate()
+            }
+        }
+
+        func finishJob() {
+            jobLock.withLock {
+                exited = true
+                job.close()
+            }
+        }
+        #endif
     }
 
     private static let activeLock = NSLock()
@@ -60,8 +84,8 @@ enum FFmpeg {
             terminationGeneration &+= 1
             return activeProcesses.filter { !$0.reaped }
         }
-        for entry in running where entry.process.isRunning {
-            entry.process.terminate()
+        for entry in running {
+            entry.terminateJob()
         }
         #else
         let pids: [pid_t] = activeLock.withLock {
@@ -93,7 +117,7 @@ enum FFmpeg {
 
     private static func stopChild(_ entry: ActiveProcess, force: Bool) {
         #if os(Windows)
-        if entry.process.isRunning { entry.process.terminate() }
+        entry.terminateJob()
         #else
         if entry.pid > 0 {
             _ = kill(pid_t(entry.pid), force ? SIGKILL : SIGTERM)
@@ -155,6 +179,9 @@ enum FFmpeg {
                 process.waitUntilExit()
                 #endif
             }
+            #if os(Windows)
+            entry.finishJob()
+            #endif
             activeLock.withLock {
                 entry.reaped = true
                 activeProcesses.removeAll { $0 === entry }
@@ -170,6 +197,9 @@ enum FFmpeg {
         try? reader.close()
         process.waitUntilExit()
         reaped = true
+        #if os(Windows)
+        entry.finishJob()
+        #endif
         activeLock.withLock {
             entry.reaped = true
             activeProcesses.removeAll { $0 === entry }
@@ -365,7 +395,7 @@ extension AudioExtractor {
         var pieces: [MediaPiece] = []
         func emit(_ count: Int) throws {
             let slice = buffer[0..<count]
-            guard rms(slice) > 0.003 else { return }   // ≈ −50 dBFS: silence isn't worth a vector
+            guard hasAudibleEnergy(slice) else { return }   // silence or DC bias isn't worth a vector
             let out = folder.appendingPathComponent(UUID().uuidString + ".wav")
             try writeWAV(slice, to: out)
             pieces.append(MediaPiece(path: out.path, start: Double(offset) / sampleRate,

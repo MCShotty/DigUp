@@ -246,7 +246,12 @@ fn walk_watchable_dirs(roots: &[PathBuf], filter: &WatchFilter, is_root_entry: b
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
 
     while let Some((dir, is_root)) = stack.pop() {
-        if !dir.is_dir() || !filter.should_descend_dir(&dir, is_root) {
+        let is_watchable_dir = if is_root {
+            dir.is_dir()
+        } else {
+            std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir())
+        };
+        if !is_watchable_dir || !filter.should_descend_dir(&dir, is_root) {
             continue;
         }
         #[cfg(unix)]
@@ -345,7 +350,7 @@ impl FolderWatcher {
                 if cb_filter.should_watch_path(path) {
                     matched = true;
                     #[cfg(target_os = "linux")]
-                    if may_add_dir && path.is_dir() {
+                    if may_add_dir && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()) {
                         let _ = dir_tx.send(path.clone());
                     }
                 }
@@ -449,16 +454,23 @@ fn run_debounce_loop(
     }
 }
 
-/// Normalizes slashes, optional Windows `\\?\` prefix, trailing slashes (keeping `/` and `C:/`), and case when
-/// `case_insensitive` is true.
+/// Normalizes slashes, optional Windows `\\?\` / `\\?\UNC\` prefix, trailing slashes (keeping `/`, `//`, and `C:/`),
+/// and case when `case_insensitive` is true.
 fn normalize_str(path: &str, case_insensitive: bool) -> String {
     let mut s = path.replace('\\', "/");
     if let Some(rest) = s.strip_prefix("//?/") {
-        s = rest.to_string();
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc/") {
+            s = format!("//{}", &rest[4..]);
+        } else {
+            s = rest.to_string();
+        }
     }
     while s.len() > 1 && s.ends_with('/') {
         let bytes = s.as_bytes();
         if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        if s == "//" {
             break;
         }
         s.pop();
@@ -698,5 +710,50 @@ mod tests {
         drop(tx);
         handle.join().unwrap();
         assert!(fires.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn windows_verbatim_unc_paths_normalize_case_insensitively() {
+        assert_eq!(normalize_str(r"\\?\UNC\Server\Share\Docs\", true), "//server/share/docs");
+        assert_eq!(normalize_str(r"\\?\unc\SERVER\Share\Docs", true), "//server/share/docs");
+        assert_eq!(normalize_str(r"\\server\share\docs", true), "//server/share/docs");
+        assert!(same_path_with(r"\\?\UNC\FileSrv\Team\Reports\", r"\\filesrv\team\reports", true));
+        assert!(path_is_under_with(r"\\?\UNC\FileSrv\Team\Reports\q1.pdf", r"\\filesrv\team", true));
+        assert_eq!(normalize_str(r"\\?\C:\Users\Alice\", true), "c:/users/alice");
+        assert_eq!(normalize_str(r"\\?\D:\", true), "d:/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_watchable_dirs_does_not_follow_non_root_directory_symlinks() {
+        let base = std::env::temp_dir().join(format!("digup-watch-nonsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let outside_sub = outside.join("nested");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        let link_inside = root.join("link_out");
+        std::os::unix::fs::symlink(&outside, &link_inside).unwrap();
+
+        let filter = WatchFilter::new(&[root.clone()], &[], &[], &[], false, false);
+        // Queuing a newly created directory symlink as a non-root entry must NOT watch it or its target.
+        let dirs = walk_watchable_dirs(&[link_inside.clone()], &filter, false);
+        assert!(dirs.is_empty(), "non-root directory symlink should not be followed: {dirs:?}");
+
+        // Root walk also skips the child symlink.
+        let root_dirs = walk_watchable_dirs(&[root.clone()], &filter, true);
+        assert!(root_dirs.contains(&root));
+        assert!(!root_dirs.contains(&link_inside));
+        assert!(!root_dirs.contains(&outside));
+
+        // A symlinked root itself (is_root = true) IS still watched.
+        let root_link = base.join("root_link");
+        std::os::unix::fs::symlink(&root, &root_link).unwrap();
+        let sym_filter = WatchFilter::new(&[root_link.clone()], &[], &[], &[], false, false);
+        let sym_dirs = walk_watchable_dirs(&[root_link.clone()], &sym_filter, true);
+        assert!(sym_dirs.contains(&root_link));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

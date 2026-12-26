@@ -52,13 +52,13 @@ public enum IntelNPUBootstrap {
         }
     }
 
-    /// Python packages installed into the isolated Intel NPU worker environment.
+    /// Python packages installed into the isolated Intel NPU/GPU OpenVINO worker environment.
     public static var packages: [String] {
         [
-            "openvino>=2026.4.0",
-            "tokenizers>=0.20",
-            "numpy>=2.0",
-            "pillow>=10.0",
+            "openvino>=2026.4.0,<2028.0",
+            "tokenizers>=0.20,<1.0",
+            "numpy>=2.0,<3.0",
+            "pillow>=10.4,<15.0",
         ]
     }
 
@@ -274,7 +274,7 @@ public enum IntelNPUBootstrap {
         defer { _ = UnlockFileEx(handle, 0, 1, 0, &overlapped) }
         return try body()
         #else
-        let fd = open(lockFile.path, O_CREAT | O_RDWR, mode_t(0o644))
+        let fd = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o644))
         guard fd >= 0 else {
             throw BootstrapError("can't open bootstrap lock \(lockFile.path)")
         }

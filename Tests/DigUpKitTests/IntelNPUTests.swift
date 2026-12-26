@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 @testable import DigUpKit
 
@@ -471,6 +474,399 @@ import Testing
             try IntelNPUBootstrap.withBootstrapLock(in: lockDir, timeout: 0.25, onWaiting: { waited = true }) {}
         }
         #expect(waited == true)
+    }
+
+    @Test func fileLockSetsCloseOnExecSoChildrenDoNotHoldLock() throws {
+        let lockFile = folder.appendingPathComponent("cloexec.lock")
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        sleeper.arguments = ["-c", "exec sleep 5"]
+        sleeper.standardInput = FileHandle.nullDevice
+        sleeper.standardOutput = FileHandle.nullDevice
+        sleeper.standardError = FileHandle.nullDevice
+
+        try FileLock.withLock(at: lockFile) {
+            try sleeper.run()
+        }
+        defer {
+            if sleeper.isRunning {
+                sleeper.terminate()
+                sleeper.waitUntilExit()
+            }
+        }
+
+        // If O_CLOEXEC is set, the running child process did NOT inherit the lock fd,
+        // so a non-blocking exclusive flock must succeed immediately.
+        let fd = open(lockFile.path, O_RDWR | O_CLOEXEC)
+        #expect(fd >= 0)
+        defer {
+            _ = flock(fd, LOCK_UN)
+            _ = close(fd)
+        }
+        #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+    }
+    #endif
+
+    @Test func environmentOverridesIntelGPUDetection() {
+        #expect(IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "0"]) == nil)
+        #expect(IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "false"]) == nil)
+        #expect(IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "off"]) == nil)
+        #expect(IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "no"]) == nil)
+        #expect(IntelNPU.gpuAccessError(environment: ["DIGUP_INTEL_GPU": "0"]) == nil)
+
+        let generic = IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "1"])
+        #expect(generic == IntelNPU.DetectedGPU(name: "Intel GPU", pciID: nil, isDiscrete: false))
+
+        let discrete = IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "arc"])
+        #expect(discrete?.isDiscrete == true)
+
+        let namedArc = IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "Intel(R) Arc(TM) A770 Graphics"])
+        #expect(namedArc?.name == "Intel(R) Arc(TM) A770 Graphics")
+        #expect(namedArc?.isDiscrete == true)
+
+        let namedIGPU = IntelNPU.detectGPU(environment: ["DIGUP_INTEL_GPU": "Intel(R) Iris(R) Xe Graphics"])
+        #expect(namedIGPU?.name == "Intel(R) Iris(R) Xe Graphics")
+        #expect(namedIGPU?.isDiscrete == false)
+    }
+
+    #if !os(Windows)
+    @Test func linuxGPUDetectionAccessErrorAndVulkanHardwareCheck() throws {
+        let sysPCI = folder.appendingPathComponent("sys-pci-gpu")
+        let devDRI = folder.appendingPathComponent("dev-dri")
+        try FileManager.default.createDirectory(at: devDRI, withIntermediateDirectories: true)
+
+        // Intel non-display PCI devices (network, NPU) must be ignored.
+        let intelNet = sysPCI.appendingPathComponent("0000:00:14.3")
+        try FileManager.default.createDirectory(at: intelNet, withIntermediateDirectories: true)
+        try Data("0x8086\n".utf8).write(to: intelNet.appendingPathComponent("vendor"))
+        try Data("0x028000\n".utf8).write(to: intelNet.appendingPathComponent("class"))
+        try Data("0x7e40\n".utf8).write(to: intelNet.appendingPathComponent("device"))
+        #expect(IntelNPU.detectGPULinux(sysPCIRoot: sysPCI, devDRIRoot: devDRI, hasReadWriteAccess: { _ in true }) == nil)
+        #expect(IntelNPU.detectVulkanGPUHardwareLinux(sysPCIRoot: sysPCI) == false)
+
+        // Integrated Intel GPU at 0000:00:02.0 with renderD128.
+        let intelIGPU = sysPCI.appendingPathComponent("0000:00:02.0")
+        try FileManager.default.createDirectory(at: intelIGPU.appendingPathComponent("drm/renderD128"), withIntermediateDirectories: true)
+        try Data("0x8086\n".utf8).write(to: intelIGPU.appendingPathComponent("vendor"))
+        try Data("0x030000\n".utf8).write(to: intelIGPU.appendingPathComponent("class"))
+        try Data("0x7d55\n".utf8).write(to: intelIGPU.appendingPathComponent("device"))
+        try Data().write(to: devDRI.appendingPathComponent("renderD128"))
+
+        // Without R/W access: detectGPULinux returns nil, linuxGPUAccessError explains render group.
+        #expect(IntelNPU.detectGPULinux(sysPCIRoot: sysPCI, devDRIRoot: devDRI, hasReadWriteAccess: { _ in false }) == nil)
+        let err = IntelNPU.linuxGPUAccessError(sysPCIRoot: sysPCI, devDRIRoot: devDRI, hasReadWriteAccess: { _ in false })
+        #expect(err?.contains("renderD128") == true)
+        #expect(err?.contains("render") == true)
+
+        // With R/W access: detects iGPU and has no access error.
+        let igpu = IntelNPU.detectGPULinux(sysPCIRoot: sysPCI, devDRIRoot: devDRI, hasReadWriteAccess: { _ in true })
+        #expect(igpu?.pciID == "0x7d55")
+        #expect(igpu?.isDiscrete == false)
+        #expect(IntelNPU.linuxGPUAccessError(sysPCIRoot: sysPCI, devDRIRoot: devDRI, hasReadWriteAccess: { _ in true }) == nil)
+        // Intel GPU alone is NOT a Vulkan (NVIDIA/AMD) GPU.
+        #expect(IntelNPU.detectVulkanGPUHardwareLinux(sysPCIRoot: sysPCI) == false)
+
+        // Adding a discrete Intel Arc GPU at 0000:03:00.0 prefers discrete over iGPU.
+        let intelDGPU = sysPCI.appendingPathComponent("0000:03:00.0")
+        try FileManager.default.createDirectory(at: intelDGPU.appendingPathComponent("drm/renderD129"), withIntermediateDirectories: true)
+        try Data("0x8086\n".utf8).write(to: intelDGPU.appendingPathComponent("vendor"))
+        try Data("0x030000\n".utf8).write(to: intelDGPU.appendingPathComponent("class"))
+        try Data("0x56a0\n".utf8).write(to: intelDGPU.appendingPathComponent("device"))
+        try Data().write(to: devDRI.appendingPathComponent("renderD129"))
+
+        let dgpu = IntelNPU.detectGPULinux(sysPCIRoot: sysPCI, devDRIRoot: devDRI, hasReadWriteAccess: { _ in true })
+        #expect(dgpu?.pciID == "0x56a0")
+        #expect(dgpu?.isDiscrete == true)
+
+        // Adding an AMD audio function (class 0x040300) must NOT count as Vulkan GPU hardware.
+        let amdAudio = sysPCI.appendingPathComponent("0000:06:00.1")
+        try FileManager.default.createDirectory(at: amdAudio, withIntermediateDirectories: true)
+        try Data("0x1002\n".utf8).write(to: amdAudio.appendingPathComponent("vendor"))
+        try Data("0x040300\n".utf8).write(to: amdAudio.appendingPathComponent("class"))
+        #expect(IntelNPU.detectVulkanGPUHardwareLinux(sysPCIRoot: sysPCI) == false)
+
+        // Adding an NVIDIA Display-class device (class 0x030000) sets hasVulkanGPUHardware to true.
+        let nvGPU = sysPCI.appendingPathComponent("0000:01:00.0")
+        try FileManager.default.createDirectory(at: nvGPU, withIntermediateDirectories: true)
+        try Data("0x10de\n".utf8).write(to: nvGPU.appendingPathComponent("vendor"))
+        try Data("0x030000\n".utf8).write(to: nvGPU.appendingPathComponent("class"))
+        #expect(IntelNPU.detectVulkanGPUHardwareLinux(sysPCIRoot: sysPCI) == true)
+
+        // Swapping NVIDIA for AMD 3D controller (class 0x030200) also sets hasVulkanGPUHardware to true.
+        try FileManager.default.removeItem(at: nvGPU)
+        let amdGPU = sysPCI.appendingPathComponent("0000:06:00.0")
+        try FileManager.default.createDirectory(at: amdGPU, withIntermediateDirectories: true)
+        try Data("0x1002\n".utf8).write(to: amdGPU.appendingPathComponent("vendor"))
+        try Data("0x030200\n".utf8).write(to: amdGPU.appendingPathComponent("class"))
+        #expect(IntelNPU.detectVulkanGPUHardwareLinux(sysPCIRoot: sysPCI) == true)
+    }
+    #endif
+
+    @Test func parsesWindowsPCIVendorDeviceDescriptionsAndBusLookup() {
+        let intel = IntelNPU.parseWindowsPCIVendorAndDevice("PCI\\VEN_8086&DEV_7D55&SUBSYS_00008086&REV_08\\3&11583659&0&10")
+        #expect(intel?.vendor == "8086")
+        #expect(intel?.device == "7d55")
+        let nv = IntelNPU.parseWindowsPCIVendorAndDevice("PCI\\VEN_10DE&DEV_2684&SUBSYS_12345678\\4&1")
+        #expect(nv?.vendor == "10de")
+        #expect(nv?.device == "2684")
+        let amd = IntelNPU.parseWindowsPCIVendorAndDevice("VEN_1002&DEV_744C")
+        #expect(amd?.vendor == "1002")
+        #expect(amd?.device == "744c")
+        #expect(IntelNPU.parseWindowsPCIVendorAndDevice("PCI\\VEN_ZZZZ&DEV_1234") == nil)
+
+        #expect(IntelNPU.cleanWindowsDeviceDescription("@oem12.inf,%desc%;Intel(R) Arc(TM) Graphics") == "Intel(R) Arc(TM) Graphics")
+        #expect(IntelNPU.cleanWindowsDeviceDescription("Intel(R) UHD Graphics 770") == "Intel(R) UHD Graphics 770")
+
+        #expect(IntelNPU.isLikelyDiscreteIntelGPUDescription("Intel(R) Arc(TM) A770 Graphics") == true)
+        #expect(IntelNPU.isLikelyDiscreteIntelGPUDescription("Intel(R) Arc(TM) B580 Graphics") == true)
+        #expect(IntelNPU.isLikelyDiscreteIntelGPUDescription("Intel(R) Arc(TM) Graphics") == false)
+        #expect(IntelNPU.isLikelyDiscreteIntelGPUDescription("Intel(R) UHD Graphics 770") == false)
+
+        // Windows bus lookup drops colliding multi-domain keys with different vendors.
+        let lookup = IntelNPU.buildWindowsPCIVendorLookup(entries: [
+            (bus: 0, device: 2, function: 0, vendor: "8086"),
+            (bus: 1, device: 0, function: 0, vendor: "10de"),
+            (bus: 5, device: 0, function: 0, vendor: "1002"),
+            (bus: 5, device: 0, function: 0, vendor: "8086"), // conflict -> removed
+        ])
+        #expect(lookup["00:02.0"] == "0x8086")
+        #expect(lookup["01:00.0"] == "0x10de")
+        #expect(lookup["05:00.0"] == nil)
+    }
+
+    @Test func workerConfigIntelNPUAppendsDeviceArgumentWhenProvided() throws {
+        let workerDir = folder.appendingPathComponent("npu-worker-device")
+        #if os(Windows)
+        let binDir = workerDir.appendingPathComponent(".venv/Scripts")
+        let pythonName = "python.exe"
+        #else
+        let binDir = workerDir.appendingPathComponent(".venv/bin")
+        let pythonName = "python"
+        #endif
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let python = binDir.appendingPathComponent(pythonName)
+        try Data("#!/bin/sh\n".utf8).write(to: python)
+        #if !os(Windows)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+        #endif
+        let script = workerDir.appendingPathComponent("digup_npu_worker.py")
+        try Data("print('ok')\n".utf8).write(to: script)
+        let model = folder.appendingPathComponent("intel-npu")
+        let cache = folder.appendingPathComponent("cache")
+
+        let gpuConfig = try WorkerConfig.intelNPU(workerDir, model: model, cacheDir: cache, device: "GPU")
+        #expect(gpuConfig.arguments == ["-I", "-u", script.path, "--model", model.path, "--cache-dir", cache.path, "--device", "GPU"])
+
+        let blankDeviceConfig = try WorkerConfig.intelNPU(workerDir, model: model, cacheDir: cache, device: "   ")
+        #expect(blankDeviceConfig.arguments == ["-I", "-u", script.path, "--model", model.path, "--cache-dir", cache.path])
+    }
+
+    @Test func cachedStagesSupportsGPUClCacheAndNumberedFoldersWhileKeepingNPUStrict() throws {
+        let indexDir = folder.appendingPathComponent("cache-gpu-test")
+        let cacheDir = IntelNPU.cacheDirectory(in: indexDir)
+        let rev = String(ModelFiles.IntelNPU.revision.prefix(12))
+
+        // GPU stages: .cl_cache in GPU, .blob in GPU_0, .cl_cache in GPU_1, empty file in GPU-audio_text_250.
+        let gpuQ32 = cacheDir.appendingPathComponent("\(rev)-GPU-text_q32")
+        let gpu0Vis = cacheDir.appendingPathComponent("\(rev)-GPU_0-vision_140")
+        let gpu1Aud = cacheDir.appendingPathComponent("\(rev)-GPU_1-audio_10s")
+        let gpuEmpty = cacheDir.appendingPathComponent("\(rev)-GPU-audio_text_250")
+        // NPU stages: .blob in NPU_0 (valid), .cl_cache ONLY in NPU (must NOT count for NPU!).
+        let npu0D256 = cacheDir.appendingPathComponent("\(rev)-NPU_0-text_d256")
+        let npuClOnly = cacheDir.appendingPathComponent("\(rev)-NPU-audio_10s")
+
+        for dir in [gpuQ32, gpu0Vis, gpu1Aud, gpuEmpty, npu0D256, npuClOnly] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data(repeating: 0x11, count: 512).write(to: gpuQ32.appendingPathComponent("kernel.cl_cache"))
+        try Data(repeating: 0x22, count: 1024).write(to: gpu0Vis.appendingPathComponent("compiled.blob"))
+        try Data(repeating: 0x33, count: 256).write(to: gpu1Aud.appendingPathComponent("kernel.cl_cache"))
+        try Data().write(to: gpuEmpty.appendingPathComponent("empty.cl_cache"))
+        try Data(repeating: 0x44, count: 2048).write(to: npu0D256.appendingPathComponent("graph.blob"))
+        try Data(repeating: 0x55, count: 128).write(to: npuClOnly.appendingPathComponent("kernel.cl_cache"))
+
+        let allGPU = IntelNPU.cachedStages(in: indexDir, device: "GPU")
+        #expect(allGPU.stages == ["text_q32", "vision_140", "audio_10s"])
+        #expect(allGPU.bytes == 512 + 1024 + 256)
+
+        // Explicit indexed GPU.0 matches only GPU_0, not GPU or GPU_1.
+        let gpu0Only = IntelNPU.cachedStages(in: indexDir, device: "GPU.0")
+        #expect(gpu0Only.stages == ["vision_140"])
+        #expect(gpu0Only.bytes == 1024)
+
+        // NPU recognizes NPU_0 .blob, but strictly rejects .cl_cache-only directories.
+        let npuResult = IntelNPU.cachedStages(in: indexDir, device: "NPU")
+        #expect(npuResult.stages == ["text_d256"])
+        #expect(npuResult.bytes == 2048 + 128)
+    }
+
+    @Test func probeResultDecodesDualFieldsAndLegacyJSON() throws {
+        let dualJSON = Data("""
+            {
+              "available": true,
+              "devices": ["CPU", "GPU.0", "NPU"],
+              "npu_available": false,
+              "npu_name": null,
+              "npu_arch": null,
+              "gpu_available": true,
+              "gpu_device": "GPU.0",
+              "gpu_name": "Intel(R) Arc(TM) Graphics (iGPU)",
+              "gpu_arch": "GPU:vendor=0x8086 arch=12.71.4",
+              "gpu_type": "INTEGRATED",
+              "gpu_total_mem_bytes": 17179869184,
+              "gpu_error": null,
+              "openvino_version": "2026.4.0",
+              "error": "NPU not present"
+            }
+            """.utf8)
+        let dual = try JSONDecoder().decode(IntelNPU.ProbeResult.self, from: dualJSON)
+        #expect(dual.available == true)
+        #expect(dual.npuAvailable == false)
+        #expect(dual.gpuAvailable == true)
+        #expect(dual.gpuDevice == "GPU.0")
+        #expect(dual.gpuName == "Intel(R) Arc(TM) Graphics (iGPU)")
+        #expect(dual.gpuArch == "GPU:vendor=0x8086 arch=12.71.4")
+        #expect(dual.gpuType == "INTEGRATED")
+        #expect(dual.gpuTotalMemBytes == 17_179_869_184)
+        #expect(dual.gpuError == nil)
+        #expect(dual.openvinoVersion == "2026.4.0")
+
+        // Legacy worker JSON without npu_available/gpu_available stays backwards-compatible.
+        let legacyJSON = Data("""
+            {"available": true, "devices": ["NPU"], "npu_name": "Intel AI Boost"}
+            """.utf8)
+        let legacy = try JSONDecoder().decode(IntelNPU.ProbeResult.self, from: legacyJSON)
+        #expect(legacy.available == true)
+        #expect(legacy.npuAvailable == true)
+        #expect(legacy.gpuAvailable == false)
+        #expect(legacy.gpuDevice == nil)
+    }
+
+    #if !os(Windows)
+    @Test func probeForwardsDeviceArgumentToWorker() throws {
+        let probeDir = folder.appendingPathComponent("probe-device-arg")
+        let binDir = probeDir.appendingPathComponent(".venv/bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try Data("# stub\n".utf8).write(to: probeDir.appendingPathComponent("digup_npu_worker.py"))
+        let stubPython = binDir.appendingPathComponent("python")
+        try Data("""
+            #!/bin/sh
+            seen=""
+            prev=""
+            for arg in "$@"; do
+              if [ "$prev" = "--device" ]; then seen="$arg"; fi
+              prev="$arg"
+            done
+            printf '{"available":true,"devices":["GPU"],"npu_available":false,"gpu_available":true,"gpu_device":"%s","gpu_name":"Intel Arc"}\n' "$seen"
+            """.utf8).write(to: stubPython)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubPython.path)
+
+        let res = IntelNPU.probe(workerDir: probeDir, environment: [:], timeout: 5.0, device: "AUTO")
+        #expect(res.available == true)
+        #expect(res.gpuAvailable == true)
+        #expect(res.npuAvailable == false)
+        #expect(res.gpuDevice == "AUTO")
+    }
+    #endif
+
+    @Test func measuredCostsPersistsIntelGpuBenchmarkAndSanitizesNonFinite() throws {
+        let costDir = folder.appendingPathComponent("intel-gpu-costs")
+        var speed = MeasuredCosts.Speed(embedding: 1, ocr: 1, kinds: ["image": 0.5], device: "intel-gpu")
+        speed.intelGpuChecked = true
+        speed.intelGpuRuntime = IntelNPU.modelInfo.runtime
+        speed.benchmark = MeasuredCosts.Benchmark(
+            measuredAt: 1_760_000_000,
+            intelGpu: .init(text: 0.042, picture: 0.310, frame: 0.175, screen: 0.650, sound: 0.210, load: 1.9),
+            cpu: .init(text: 0.500, picture: 2.100, frame: 1.200, screen: 4.500, sound: 3.100, load: 4.0),
+            intelGpuAgreement: 0.996
+        )
+        MeasuredCosts.setSpeed(speed, in: costDir, forgetTallies: true)
+
+        let loaded = MeasuredCosts.load(from: costDir)
+        #expect(loaded.speed?.device == "intel-gpu")
+        #expect(loaded.speed?.intelGpuChecked == true)
+        #expect(loaded.speed?.intelGpuRuntime == IntelNPU.modelInfo.runtime)
+        #expect(loaded.speed?.benchmark?.intelGpu?.picture == 0.310)
+        #expect(loaded.speed?.benchmark?.intelGpuAgreement == 0.996)
+
+        // Non-finite intelGpu values are sanitized on encode so JSONEncoder never fails.
+        var dirty = speed
+        dirty.benchmark = MeasuredCosts.Benchmark(
+            measuredAt: 1_760_000_000,
+            intelGpu: .init(text: .nan, picture: .infinity, frame: -1, screen: 0.5, sound: 0.2, load: 1.0),
+            intelGpuAgreement: .nan
+        )
+        MeasuredCosts.setSpeed(dirty, in: costDir)
+        let cleaned = MeasuredCosts.load(from: costDir)
+        #expect(cleaned.speed?.benchmark?.intelGpu?.text == 0)
+        #expect(cleaned.speed?.benchmark?.intelGpu?.picture == 0)
+        #expect(cleaned.speed?.benchmark?.intelGpu?.frame == 0)
+        #expect(cleaned.speed?.benchmark?.intelGpu?.screen == 0.5)
+        #expect(cleaned.speed?.benchmark?.intelGpuAgreement == nil)
+    }
+
+    @Test func bootstrapPackageBoundsMatchPyproject() {
+        #expect(IntelNPUBootstrap.packages == [
+            "openvino>=2026.4.0,<2028.0",
+            "tokenizers>=0.20,<1.0",
+            "numpy>=2.0,<3.0",
+            "pillow>=10.4,<15.0",
+        ])
+    }
+
+    #if canImport(FoundationNetworking)
+    @Test func sharedSessionRouterDeniesRedirectWhenHandlerMissingAndCleansUpOnComplete() throws {
+        let router = SharedSessionRouter.shared
+        let url = URL(string: "https://example.invalid/model.bin")!
+        let dummyTask = router.session.dataTask(with: URLRequest(url: url))
+        let response = try #require(HTTPURLResponse(
+            url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "https://cdn.example.invalid/model.bin"]
+        ))
+        let newReq = URLRequest(url: URL(string: "https://cdn.example.invalid/model.bin")!)
+
+        // Unregistered task redirect MUST return nil (never follow redirect for an unknown/cancelled task).
+        var redirectedRequest: URLRequest? = newReq
+        router.urlSession(router.session, task: dummyTask, willPerformHTTPRedirection: response, newRequest: newReq) { req in
+            redirectedRequest = req
+        }
+        #expect(redirectedRequest == nil)
+
+        // Registered fetcher that is cancelled remains registered until didCompleteWithError cleans up.
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+        let doneCalled = Flag()
+        let file = ModelFiles.File(
+            name: "cancel-test.bin",
+            bytes: 128,
+            sha256: String(repeating: "0", count: 64),
+            directURL: url
+        )
+        let fetcher = FileFetcher(
+            file: file,
+            folder: folder,
+            progress: { _ in },
+            waiting: {},
+            done: { _ in doneCalled.set() }
+        )
+        router.register(fetcher, for: dummyTask)
+        fetcher.cancel()
+        #expect(router.hasHandler(for: dummyTask) == true)
+
+        // Redirect on cancelled registered fetcher also returns nil.
+        redirectedRequest = newReq
+        router.urlSession(router.session, task: dummyTask, willPerformHTTPRedirection: response, newRequest: newReq) { req in
+            redirectedRequest = req
+        }
+        #expect(redirectedRequest == nil)
+
+        // didCompleteWithError unregisters the handler, runs cleanup, and suppresses `done`.
+        router.urlSession(router.session, task: dummyTask, didCompleteWithError: URLError(.cancelled))
+        #expect(router.hasHandler(for: dummyTask) == false)
+        #expect(doneCalled.get() == false)
     }
     #endif
 }

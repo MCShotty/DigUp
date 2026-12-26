@@ -56,7 +56,7 @@ enum ProtocolOutput {
                 _ = SetStdHandle(STD_OUTPUT_HANDLE, currentErr)
             }
             #else
-            let dupFD = dup(STDOUT_FILENO)
+            let dupFD = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0)
             if dupFD >= 0 {
                 _ = dup2(STDERR_FILENO, STDOUT_FILENO)
                 savedStdoutFD = dupFD
@@ -114,7 +114,7 @@ enum ProtocolOutput {
         writeData(data + [0x0A])
     }
 
-    /// Lock-free emergency output for `Watchdog.stop()` so a wedged thread holding `emitLock` or `ProtocolOutput.lock`
+    /// Lock-free emergency output for `Watchdog.stop()` so a wedged thread holding `ProtocolOutput.lock`
     /// cannot block termination.
     static func writeUnblockedError(message: String) {
         let errBytes = Data("error: \(message)\n".utf8)

@@ -58,7 +58,7 @@ public final class IndexStore {
     }
 
     static func pathRangeClause(under roots: [String], column: String = "path") -> (sql: String, values: [SQLValue]) {
-        let ranges = roots.flatMap(pathRanges(under:))
+        let ranges = mergedPathRanges(under: roots)
         guard !ranges.isEmpty else { return (" AND 0", []) }
         #if os(Windows)
         let expr = "LOWER(replace(\(column), '\\', '/'))"
@@ -70,6 +70,32 @@ public final class IndexStore {
         let values = ranges.flatMap { [SQLValue.text($0.from), .text($0.to)] }
         return (sql, values)
         #endif
+    }
+
+    /// Collects `pathRanges(under:)` across all `roots`, deduplicating exact matches and dropping ranges strictly
+    /// covered by a parent prefix (in SQLite's exact UTF-8 byte order on POSIX, or ASCII-lowercased on Windows).
+    /// Preserves symlinked sub-roots whose `realPath` points outside their lexical parent root.
+    static func mergedPathRanges(under roots: [String]) -> [(from: String, to: String)] {
+        var unique: [(bytes: [UInt8], range: (from: String, to: String))] = []
+        var seenKeys = Set<[UInt8]>()
+        for root in roots {
+            for range in pathRanges(under: root) {
+                #if os(Windows)
+                let bytes = Array(asciiLowercased(range.from).utf8)
+                #else
+                let bytes = Array(range.from.utf8)
+                #endif
+                if seenKeys.insert(bytes).inserted {
+                    unique.append((bytes, range))
+                }
+            }
+        }
+        return unique.compactMap { entry in
+            let covered = unique.contains { other in
+                other.bytes.count < entry.bytes.count && entry.bytes.starts(with: other.bytes)
+            }
+            return covered ? nil : entry.range
+        }
     }
 
     /// The ranges of the UNIQUE path index that hold the files under `folder`. Paths are stored as a walk reports them,
@@ -106,6 +132,26 @@ public final class IndexStore {
         if !readOnly {
             try migrate()
             try ensureIndexes()
+        } else {
+            try validateReadOnly()
+        }
+    }
+
+    /// Forces SQLite to read page 1 and verifies the DigUp schema is present so corrupt, truncated, or non-SQLite
+    /// files fail immediately on read-only open instead of appearing as an empty index.
+    private func validateReadOnly() throws {
+        var version: Int64 = 0
+        try db.query("PRAGMA user_version") { version = $0.int(0) }
+        guard version <= Self.schemaVersion else {
+            throw Database.Failure(message: "this index was made by a newer DigUp (schema \(version))")
+        }
+        var tables = 0
+        try db.query("""
+            SELECT COUNT(*) FROM sqlite_master
+            WHERE type = 'table' AND name IN ('meta', 'files', 'segments', 'fts')
+            """) { tables = Int($0.int(0)) }
+        guard version >= 1, tables == 4 else {
+            throw Database.Failure(message: "index database is corrupt or uninitialized (schema \(version), tables \(tables)/4)")
         }
     }
 
@@ -237,6 +283,7 @@ public final class IndexStore {
             CREATE INDEX segments_counts ON segments(file, kind, modality);
             CREATE INDEX segments_kind_modality ON segments(kind, modality);
             CREATE VIRTUAL TABLE fts USING fts5(\(Self.ftsColumns));
+            INSERT INTO meta(key, value) VALUES('chunking_v2', '1');
             PRAGMA user_version = \(Self.schemaVersion);
             """)
     }
@@ -338,25 +385,22 @@ public final class IndexStore {
     public func files(under roots: [String]) throws -> [FileRecord] {
         var out: [FileRecord] = []
         var seen = Set<Int64>()   // each file once, also where two spellings of a folder meet
-        // A folder inside another one listed is already covered.
-        for root in roots where !roots.contains(where: { FolderSelection.isInside(root, $0) }) {
-            for range in Self.pathRanges(under: root) {
-                #if os(Windows)
-                try db.query("""
-                    SELECT \(Self.fileColumns) FROM files
-                    WHERE LOWER(replace(path, '\\', '/')) >= ? AND LOWER(replace(path, '\\', '/')) < ?
-                    """, [.text(Self.asciiLowercased(range.from)), .text(Self.asciiLowercased(range.to))]) { row in
-                    let record = Self.record(row)
-                    if seen.insert(record.id).inserted { out.append(record) }
-                }
-                #else
-                try db.query("SELECT \(Self.fileColumns) FROM files WHERE path >= ? AND path < ?",
-                             [.text(range.from), .text(range.to)]) { row in
-                    let record = Self.record(row)
-                    if seen.insert(record.id).inserted { out.append(record) }
-                }
-                #endif
+        for range in Self.mergedPathRanges(under: roots) {
+            #if os(Windows)
+            try db.query("""
+                SELECT \(Self.fileColumns) FROM files
+                WHERE LOWER(replace(path, '\\', '/')) >= ? AND LOWER(replace(path, '\\', '/')) < ?
+                """, [.text(Self.asciiLowercased(range.from)), .text(Self.asciiLowercased(range.to))]) { row in
+                let record = Self.record(row)
+                if seen.insert(record.id).inserted { out.append(record) }
             }
+            #else
+            try db.query("SELECT \(Self.fileColumns) FROM files WHERE path >= ? AND path < ?",
+                         [.text(range.from), .text(range.to)]) { row in
+                let record = Self.record(row)
+                if seen.insert(record.id).inserted { out.append(record) }
+            }
+            #endif
         }
         return out
     }
@@ -535,13 +579,15 @@ public final class IndexStore {
 
     /// Files read once more because DigUp reads them better now, each kind once per index (the schema stays as it was,
     /// so an older DigUp still opens the index): PDFs with pages read as pictures, whose words come from OCR now
-    /// (`meta` "scans_ocr"), and pictures that couldn't be read at all, like SVGs, which AppKit draws now
-    /// ("pictures_drawn"). Only where this machine does either. Returns how many files.
+    /// (`meta` "scans_ocr"), pictures that couldn't be read at all, like SVGs, which AppKit draws now
+    /// ("pictures_drawn"), and docs/dense PDFs upgraded to structure- and token-aware chunking ("chunking_v2").
+    /// Only where this machine does each. Returns how many files.
     @discardableResult
     public func readAgainOnce() throws -> Int {
         let needScans = try (OCR.isAvailable && meta("scans_ocr") == nil)
         let needPictures = try (ImageExtractor.drawsVectorPictures && meta("pictures_drawn") == nil)
-        guard needScans || needPictures else { return 0 }
+        let needChunkingV2 = try meta("chunking_v2") == nil
+        guard needScans || needPictures || needChunkingV2 else { return 0 }
         return try db.transaction {
             var files = Set<Int64>(), flags: [String] = []
             if OCR.isAvailable, try meta("scans_ocr") == nil {
@@ -552,6 +598,26 @@ public final class IndexStore {
                 try db.query("SELECT id FROM files WHERE kind = 'image' AND state = 'skipped' AND detail = ?",
                              [.text(ExtractError.tooSmall(0, 0).description)]) { files.insert($0.int(0)) }
                 flags.append("pictures_drawn")
+            }
+            if try meta("chunking_v2") == nil {
+                try db.query("SELECT id FROM files WHERE kind = 'doc' AND state IN ('done', 'partial')") {
+                    files.insert($0.int(0))
+                }
+                let vectorSource = try meta("vector_source") ?? ""
+                let denseThreshold = vectorSource.contains("openvino-intel-npu") ? 900 : 1400
+                try db.query("""
+                    SELECT DISTINCT f.id
+                    FROM files f
+                    JOIN segments s ON s.file = f.id
+                    JOIN fts ON fts.rowid = s.id
+                    WHERE f.kind = 'pdf'
+                      AND f.state IN ('done', 'partial')
+                      AND s.kind = 'page'
+                      AND length(COALESCE(fts.original, fts.body)) > ?
+                    """, [.int(Int64(denseThreshold))]) {
+                    files.insert($0.int(0))
+                }
+                flags.append("chunking_v2")
             }
             guard !flags.isEmpty else { return 0 }
             for file in files { try requeue(file) }
@@ -1103,28 +1169,37 @@ public final class IndexStore {
 
     /// Optimizes FTS5, checkpoints the WAL, optionally runs `VACUUM`, and updates SQLite planner statistics.
     public func compact(vacuum: Bool = true, optimizeFTS: Bool = true) throws -> CompactReport {
+        try compact(vacuum: vacuum, optimizeFTS: optimizeFTS, busyTimeoutMs: 60000)
+    }
+
+    func compact(vacuum: Bool, optimizeFTS: Bool, busyTimeoutMs: Int32?) throws -> CompactReport {
         let started = Date()
         let before = try storageStats()
         let bytesBefore = before.dbBytes + before.walBytes + before.shmBytes
         var ftsOptimized = false
         var walCheckpointed = false
         var vacuumed = false
-        try db.withBusyTimeout(60000) {
+        let work = {
             if optimizeFTS {
-                try db.execute("INSERT INTO fts(fts) VALUES('optimize');")
+                try self.db.execute("INSERT INTO fts(fts) VALUES('optimize');")
                 ftsOptimized = true
             }
             var busy: Int64 = 1
-            try db.query("PRAGMA wal_checkpoint(TRUNCATE)") { busy = $0.int(0) }
+            try self.db.query("PRAGMA wal_checkpoint(TRUNCATE)") { busy = $0.int(0) }
             if busy == 0 { walCheckpointed = true }
             if vacuum {
-                try db.execute("VACUUM;")
+                try self.db.execute("VACUUM;")
                 vacuumed = true
             }
-            try db.execute("PRAGMA optimize;")
+            try self.db.execute("PRAGMA optimize;")
             busy = 1
-            try db.query("PRAGMA wal_checkpoint(TRUNCATE)") { busy = $0.int(0) }
-            if busy == 0 { walCheckpointed = true }
+            try self.db.query("PRAGMA wal_checkpoint(TRUNCATE)") { busy = $0.int(0) }
+            walCheckpointed = (busy == 0)
+        }
+        if let busyTimeoutMs {
+            try db.withBusyTimeout(busyTimeoutMs, work)
+        } else {
+            try work()
         }
         let after = try storageStats()
         let bytesAfter = after.dbBytes + after.walBytes + after.shmBytes

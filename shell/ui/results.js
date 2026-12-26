@@ -12,6 +12,8 @@ const isMac = /Mac/.test(navigator.platform || "");
 const isWindows = /Win/.test(navigator.platform || "");
 const isLinux = /Linux/.test(navigator.platform || "");
 const MOD = isMac ? "⌘" : "Ctrl+";
+const MOD_SHIFT = isMac ? "⇧⌘" : "Ctrl+Shift+";
+const ENTER_KEY = isMac ? "↩" : "Enter";
 const FILE_MANAGER = isMac ? "Finder" : isWindows ? "Explorer" : "Files";
 // Pictures every web view shows as they are; anything else (HEIC, TIFF, RAW…) comes as JPEG from the helper.
 const SHOWN_AS_IS = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]);
@@ -19,6 +21,34 @@ const GROUP_OF = { app: "Apps", setting: "Windows Settings", screenshot: "Screen
                    pdf: "Documents", doc: "Documents", video: "Video", audio: "Audio", code: "Code" };
 const KIND_TITLE = { app: "App", setting: "Windows Setting", screenshot: "Screenshot", image: "Image", pdf: "PDF",
                      doc: "Document", audio: "Audio", video: "Video", code: "Code" };
+
+/// Splits a hotkey label ("Ctrl+Shift+Space", "Ctrl++", "⇧⌘Space", "⇧⌘+") into keycap parts
+/// without dropping a literal "+" key.
+function splitHotkey(hotkey) {
+  const raw = String(hotkey || "").trim();
+  if (!raw) return [];
+  if (/^[⌃⌥⇧⌘]/.test(raw)) {
+    const signs = [...raw.replace(/[^⌃⌥⇧⌘]/g, "")];
+    const key = raw.replace(/[⌃⌥⇧⌘]/g, "");
+    return [...signs, ...(key ? [key] : [])];
+  }
+  if (!raw.includes("+")) return [raw];
+  if (raw === "+") return ["+"];
+  const trailingPlus = /\+\s*\+$/.test(raw);
+  const body = trailingPlus ? raw.replace(/\+\s*\+$/, "") : raw;
+  const parts = body.split("+").map((part) => part.trim()).filter(Boolean);
+  if (trailingPlus) parts.push("+");
+  return parts;
+}
+
+/// Action-naming label for opening a search result (keeps "Open p. N" for scrubbed/matched PDF pages > 1).
+function openLabelOf(hit, pdfPage = 1) {
+  if (!hit) return "Open file";
+  if (hit.kind === "pdf" && pdfPage > 1) return `Open p. ${pdfPage}`;
+  if (hit.kind === "app") return "Open app";
+  if (hit.kind === "setting") return "Open setting";
+  return "Open file";
+}
 
 /// The home folder, for "~/Pictures" (filled in as the page starts).
 let homeFolder = "";
@@ -34,17 +64,17 @@ if (tauri?.path?.homeDir) {
   }).catch(() => {});
 }
 
-/// The page or moment that matched, as a badge: "p. 3", "0:06", "♪ 0:25" (a video's sound), "L12–40" (code).
+/// The page or moment that matched, as a badge: "p. 3", "0:06", "Audio 0:25" (a video's sound), "L12-40" (code).
 function placeOf(hit) {
   if (hit.loc == null) return null;
   switch (hit.segment) {
     case "page":
     case "page_image": return `p. ${Math.trunc(hit.loc)}`;
     case "frame": return clock(hit.loc);
-    case "audio": return hit.kind === "video" ? `♪ ${clock(hit.loc)}` : clock(hit.loc);
+    case "audio": return hit.kind === "video" ? `Audio ${clock(hit.loc)}` : clock(hit.loc);
     case "lines": {
       const first = Math.trunc(hit.loc), last = Math.trunc(hit.loc_end ?? hit.loc);
-      return first === last ? `L${first}` : `L${first}–${last}`;
+      return first === last ? `L${first}` : `L${first}-${last}`;
     }
     case "cells": return span(hit);
     default: return null;
@@ -127,12 +157,12 @@ function codeLine(hit) {
   return hit.segment === "lines" ? Math.max(1, Math.trunc(hit.focus ?? hit.loc ?? 1)) : 1;
 }
 
-/// The lines (or a notebook's cells) of code that matched: "lines 12–40", "cell 3".
+/// The lines (or a notebook's cells) of code that matched: "lines 12-40", "cell 3".
 function span(hit) {
   if (hit.loc == null) return null;
   const first = Math.trunc(hit.loc), last = Math.trunc(hit.loc_end ?? hit.loc);
   const what = hit.segment === "cells" ? ["cell", "cells"] : ["line", "lines"];
-  return first === last ? `${what[0]} ${first}` : `${what[1]} ${first}–${last}`;
+  return first === last ? `${what[0]} ${first}` : `${what[1]} ${first}-${last}`;
 }
 
 /// It matched by meaning (not only its words or name).
@@ -732,7 +762,7 @@ function operatorSuggestions(value, cursorPos, roots = [], hasCode = false) {
       { value: "newest", detail: "Most recently modified" },
       { value: "oldest", detail: "Oldest modified" },
       { value: "largest", detail: "Largest file size" },
-      { value: "name", detail: "Alphabetical (A–Z)" },
+      { value: "name", detail: "Alphabetical (A-Z)" },
     ];
   } else {
     return null;
@@ -771,7 +801,7 @@ function formatPausedCountdown(pausedUntilSecs, nowMs = Date.now()) {
   const target = Number(pausedUntilSecs);
   if (!Number.isFinite(target) || target <= 0) return null;
   const remainingSecs = Math.max(0, Math.round(target - nowMs / 1000));
-  if (remainingSecs <= 0) return "Resuming…";
+  if (remainingSecs <= 0) return "Resuming";
   const mins = Math.max(1, Math.ceil(remainingSecs / 60));
   if (mins < 60) return `Paused · resumes in ${mins}m`;
   const at = new Date(target * 1000);
@@ -780,27 +810,35 @@ function formatPausedCountdown(pausedUntilSecs, nowMs = Date.now()) {
   return `Paused · resumes at ${hh}:${mm}`;
 }
 
+const SVG_STROKE = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+
 const ICONS = {
-  chevron: '<svg class="chevron" viewBox="0 0 16 16" width="12" height="12"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  chevronLeft: '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M10 3.5 L5.5 8 L10 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  chevronRight: '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  play: '<svg viewBox="0 0 20 20"><path d="M5 3 L17 10 L5 17 Z"/></svg>',
-  pause: '<svg viewBox="0 0 20 20"><path d="M5 3 H8.5 V17 H5 Z M11.5 3 H15 V17 H11.5 Z"/></svg>',
-  found: '<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15 L20.5 20.5 M10 7 V13 M7 10 H13"/></svg>',
-  words: '<svg viewBox="0 0 24 24"><path d="M4 18 L9 5 L14 18 M5.8 13.5 H12.2 M15.5 11.5 C16.4 10.3 19.8 10 20 12.5 V18 M20 14.5 C17 14 15 15 15.4 16.8 C15.9 18.6 19.2 18.2 20 16"/></svg>',
-  doc: '<svg viewBox="0 0 24 24"><path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 12 H16 M9 15 H16 M9 18 H13"/></svg>',
-  pdf: '<svg viewBox="0 0 24 24"><path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 13 H16 M9 16 H14"/></svg>',
-  code: '<svg viewBox="0 0 24 24"><path d="M9 7 L4 12 L9 17 M15 7 L20 12 L15 17"/></svg>',
-  audio: '<svg viewBox="0 0 24 24"><path d="M3 12 H5 M7 8 V16 M10 5 V19 M13 9 V15 M16 6 V18 M19 10 V14 M21 12 H22"/></svg>',
-  video: '<svg viewBox="0 0 24 24"><path d="M4 6 H15 V18 H4 Z M15 10 L20 7 V17 L15 14"/></svg>',
-  image: '<svg viewBox="0 0 24 24"><path d="M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"/></svg>',
-  screenshot: '<svg viewBox="0 0 24 24"><path d="M4 8 V4 H8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M9 12 A3 3 0 1 0 15 12 A3 3 0 1 0 9 12"/></svg>',
-  app: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>',
-  setting: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3 V5.5 M12 18.5 V21 M3 12 H5.5 M18.5 12 H21 M5.6 5.6 L7.4 7.4 M16.6 16.6 L18.4 18.4 M18.4 5.6 L16.6 7.4 M7.4 16.6 L5.6 18.4"/></svg>',
-  star: '<svg viewBox="0 0 24 24"><path d="M12 3.5 L14.7 8.9 L20.6 9.8 L16.3 14 L17.3 19.9 L12 17.1 L6.7 19.9 L7.7 14 L3.4 9.8 L9.3 8.9 Z"/></svg>',
-  starFilled: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 3.5 L14.7 8.9 L20.6 9.8 L16.3 14 L17.3 19.9 L12 17.1 L6.7 19.9 L7.7 14 L3.4 9.8 L9.3 8.9 Z"/></svg>',
-  similar: '<svg viewBox="0 0 24 24"><circle cx="9.5" cy="9.5" r="5"/><circle cx="15.5" cy="15.5" r="5"/></svg>',
-  copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15 H4 A2 2 0 0 1 2 13 V4 A2 2 0 0 1 4 2 H13 A2 2 0 0 1 15 4 V5"/></svg>',
-  clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5 V12 L15 14"/></svg>',
-  close: '<svg viewBox="0 0 20 20"><path d="M6 6 L14 14 M14 6 L6 14"/></svg>',
+  chevron: `<svg class="chevron" ${SVG_STROKE}><path d="M9 6 L15 12 L9 18"/></svg>`,
+  chevronLeft: `<svg ${SVG_STROKE}><path d="M15 6 L9 12 L15 18"/></svg>`,
+  chevronRight: `<svg ${SVG_STROKE}><path d="M9 6 L15 12 L9 18"/></svg>`,
+  chevronDown: `<svg ${SVG_STROKE}><path d="M6 9 L12 15 L18 9"/></svg>`,
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M7 5 L19 12 L7 19 Z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M6.5 5 H10 V19 H6.5 Z M14 5 H17.5 V19 H14 Z"/></svg>',
+  search: `<svg ${SVG_STROKE}><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 L20.5 20.5"/></svg>`,
+  found: `<svg ${SVG_STROKE}><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 L20.5 20.5 M10.5 7.5 V13.5 M7.5 10.5 H13.5"/></svg>`,
+  words: `<svg ${SVG_STROKE}><path d="M4 18 L9 5 L14 18 M5.8 13.5 H12.2 M15.5 11.5 C16.4 10.3 19.8 10 20 12.5 V18 M20 14.5 C17 14 15 15 15.4 16.8 C15.9 18.6 19.2 18.2 20 16"/></svg>`,
+  doc: `<svg ${SVG_STROKE}><path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 12 H16 M9 15 H16 M9 18 H13"/></svg>`,
+  pdf: `<svg ${SVG_STROKE}><path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 13 H16 M9 16 H14"/></svg>`,
+  code: `<svg ${SVG_STROKE}><path d="M9 7 L4 12 L9 17 M15 7 L20 12 L15 17"/></svg>`,
+  audio: `<svg ${SVG_STROKE}><path d="M3 12 H5 M7 8 V16 M10 5 V19 M13 9 V15 M16 6 V18 M19 10 V14 M21 12 H22"/></svg>`,
+  video: `<svg ${SVG_STROKE}><path d="M4 6 H15 V18 H4 Z M15 10 L20 7 V17 L15 14"/></svg>`,
+  image: `<svg ${SVG_STROKE}><path d="M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"/></svg>`,
+  screenshot: `<svg ${SVG_STROKE}><path d="M4 8 V4 H8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M9 12 A3 3 0 1 0 15 12 A3 3 0 1 0 9 12"/></svg>`,
+  app: `<svg ${SVG_STROKE}><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>`,
+  setting: `<svg ${SVG_STROKE}><circle cx="12" cy="12" r="3.2"/><path d="M12 3 V5.5 M12 18.5 V21 M3 12 H5.5 M18.5 12 H21 M5.6 5.6 L7.4 7.4 M16.6 16.6 L18.4 18.4 M18.4 5.6 L16.6 7.4 M7.4 16.6 L5.6 18.4"/></svg>`,
+  star: `<svg ${SVG_STROKE}><path d="M12 3.5 L14.7 8.9 L20.6 9.8 L16.3 14 L17.3 19.9 L12 17.1 L6.7 19.9 L7.7 14 L3.4 9.8 L9.3 8.9 Z"/></svg>`,
+  starFilled: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 L14.7 8.9 L20.6 9.8 L16.3 14 L17.3 19.9 L12 17.1 L6.7 19.9 L7.7 14 L3.4 9.8 L9.3 8.9 Z"/></svg>',
+  similar: `<svg ${SVG_STROKE}><circle cx="9.5" cy="9.5" r="5"/><circle cx="15.5" cy="15.5" r="5"/></svg>`,
+  copy: `<svg ${SVG_STROKE}><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15 H4 A2 2 0 0 1 2 13 V4 A2 2 0 0 1 4 2 H13 A2 2 0 0 1 15 4 V5"/></svg>`,
+  clock: `<svg ${SVG_STROKE}><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5 V12 L15 14"/></svg>`,
+  close: `<svg ${SVG_STROKE}><path d="M6 6 L18 18 M18 6 L6 18"/></svg>`,
+  help: `<svg ${SVG_STROKE}><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5 A2.5 2.5 0 0 1 14.5 9.5 C14.5 11.2 12 11.5 12 13.5"/><circle cx="12" cy="16.8" r="0.6" fill="currentColor" stroke="none"/></svg>`,
+  minus: `<svg ${SVG_STROKE}><path d="M6 12 H18"/></svg>`,
+  warning: `<svg ${SVG_STROKE}><circle cx="12" cy="12" r="9"/><path d="M12 8 V12.5"/><circle cx="12" cy="16" r="0.6" fill="currentColor" stroke="none"/></svg>`,
+  download: `<svg ${SVG_STROKE}><path d="M12 4 V15 M7.5 11 L12 15.5 L16.5 11 M5 19 H19"/></svg>`,
 };

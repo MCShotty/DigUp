@@ -626,8 +626,9 @@ function renderWarning() {
   if (!showWarn) return;
   $warningBanner.replaceChildren();
   $warningBanner.append(element("span", "warning-text", state.warning));
-  const dismiss = element("button", "", "×");
+  const dismiss = element("button");
   dismiss.type = "button";
+  dismiss.innerHTML = iconSvg("close");
   dismiss.setAttribute("aria-label", "Dismiss warning");
   dismiss.onmousedown = (e) => e.preventDefault();
   dismiss.onclick = () => {
@@ -655,6 +656,45 @@ function render() {
   renderFooter();
 }
 
+function renderListSkeleton() {
+  const wrap = element("div", "skeleton-list");
+  wrap.setAttribute("role", "status");
+  wrap.setAttribute("aria-label", "Searching");
+  const widths = [
+    ["66%", "42%"],
+    ["58%", "52%"],
+    ["74%", "38%"],
+    ["62%", "48%"],
+    ["54%", "40%"],
+  ];
+  for (const [wTitle, wSub] of widths) {
+    const skRow = element("div", "skeleton-row");
+    const thumb = element("div", "skeleton skeleton-thumb");
+    const lines = element("div", "skeleton-lines");
+    const line1 = element("div", "skeleton skeleton-line-title");
+    line1.style.width = wTitle;
+    const line2 = element("div", "skeleton skeleton-line-sub");
+    line2.style.width = wSub;
+    lines.append(line1, line2);
+    skRow.append(thumb, lines);
+    wrap.append(skRow);
+  }
+  return wrap;
+}
+
+function renderPreviewSkeleton() {
+  const wrap = element("div", "skeleton-preview");
+  wrap.setAttribute("aria-hidden", "true");
+  const media = element("div", "skeleton skeleton-media");
+  const factsSk = element("div", "skeleton-facts");
+  factsSk.append(
+    element("div", "skeleton skeleton-fact-title"),
+    element("div", "skeleton skeleton-fact-line"),
+  );
+  wrap.append(media, factsSk);
+  return wrap;
+}
+
 function renderLaunchpadList() {
   $list.replaceChildren();
   optionSeq = 0;
@@ -668,7 +708,7 @@ function renderLaunchpadList() {
   if (pinned.length) {
     const grp = element("div");
     grp.setAttribute("role", "group");
-    const hdr = element("div", "group-title", "Pinned Files");
+    const hdr = element("div", "group-title", "Pinned files");
     hdr.id = "panel-grp-pinned";
     hdr.setAttribute("role", "presentation");
     grp.setAttribute("aria-labelledby", hdr.id);
@@ -702,7 +742,7 @@ function renderLaunchpadList() {
   if (recent.length) {
     const grp = element("div");
     grp.setAttribute("role", "group");
-    const hdr = element("div", "group-title", "Recent Searches");
+    const hdr = element("div", "group-title", "Recent searches");
     hdr.id = "panel-grp-recent";
     hdr.setAttribute("role", "presentation");
     grp.setAttribute("aria-labelledby", hdr.id);
@@ -725,7 +765,7 @@ function renderLaunchpadList() {
       title.append(name);
       if (rec.code) title.append(element("span", "badge", "code"));
       else if (rec.filter) title.append(element("span", "badge", rec.filter));
-      text.append(title, element("div", "row-sub", "Press Return to search"));
+      text.append(title);
       item.append(text);
       item.onmousedown = (e) => e.preventDefault();
       item.onclick = () => { state.navigated = true; select(id); };
@@ -748,11 +788,17 @@ function renderList() {
   $list.replaceChildren();
   optionSeq = 0;
   const nothing = !state.strong.length && !state.weaker.length;
-  $list.hidden = nothing;
   if (nothing) {
     $query.removeAttribute("aria-activedescendant");
+    if (state.phase === "words") {
+      $list.hidden = false;
+      $list.append(renderListSkeleton());
+    } else {
+      $list.hidden = true;
+    }
     return;
   }
+  $list.hidden = false;
   state.groups.forEach((group, groupIdx) => {
     const grp = element("div");
     grp.setAttribute("role", "group");
@@ -766,10 +812,10 @@ function renderList() {
     if (group.total > group.rows.length && FILTER_OF[group.title]) {
       const moreWrap = element("div");
       moreWrap.setAttribute("role", "presentation");
-      const more = element("button", "more", `Show all ${group.total} ${group.title.toLowerCase()}…`);
+      const more = element("button", "more", `Show all ${group.total} ${group.title.toLowerCase()}`);
       more.type = "button";
       more.tabIndex = -1;
-      more.title = `Open them in the DigUp window (${MOD}O shows everything)`;
+      more.title = `Open in DigUp window (${MOD}O)`;
       more.onmousedown = (event) => event.preventDefault();
       more.onclick = () => openInWindow(FILTER_OF[group.title]);
       moreWrap.append(more);
@@ -852,21 +898,23 @@ function row(hit) {
 /// kind's icon. All come small from the helper (a full-size photo per row would cost the web view hundreds of MB).
 function thumbnail(hit) {
   if (hit.kind === "app" && hit.info?.icon) {
-    const image = element("img", "thumb app-icon");
+    const image = element("img", "thumb app-icon is-loading");
     image.alt = "";
     image.decoding = "async";
     image.loading = "lazy";
-    image.src = fileURL(hit.info.icon);
+    image.onload = () => image.classList.remove("is-loading");
     image.onerror = () => image.replaceWith(kindIcon("app"));
+    image.src = fileURL(hit.info.icon);
     return image;
   }
   const pixels = Math.round(36 * (window.devicePixelRatio || 1));
   const what = renderOf(hit);
   if (!what) return kindIcon(hit.kind);
-  const image = element("img", "thumb");
+  const image = element("img", "thumb is-loading");
   image.alt = "";
   image.decoding = "async";
   image.loading = "lazy";
+  image.onload = () => image.classList.remove("is-loading");
   image.onerror = () => { if (image.isConnected) image.replaceWith(kindIcon(hit.kind)); };
   rendered(hit.path, what[0], what[1], pixels, hit.modified)
     .then((path) => { if (image.isConnected) image.src = fileURL(path); })
@@ -946,7 +994,7 @@ function renderPreview({ debounceHeavy = false } = {}) {
   if (state.launchpad) {
     const recent = selectedRecent();
     if (recent) {
-      $preview.append(message(recent.query, "Recent search. Press Return to run it again."));
+      $preview.append(message(recent.query, "Recent search"));
       return;
     }
     const pinHit = selectedHit();
@@ -954,47 +1002,42 @@ function renderPreview({ debounceHeavy = false } = {}) {
       $preview.append(picture(pinHit, { debounceHeavy }), facts(pinHit));
       return;
     }
-    $preview.append(message("Pinned & Recent", "Pick a pinned file or recent search to jump straight back in."));
+    $preview.append(message("Pinned and recent", "Select an item to open or search."));
     return;
   }
   if (!state.strong.length && !state.weaker.length) {
     if (state.phase === "error" || state.error) {
       const box = element("div", "message");
       box.append(
-        element("strong", "", "Couldn't search right now"),
-        element("span", "error-detail", state.error || "DigUp's search helper didn't respond."),
+        element("strong", "", "Search failed"),
+        element("span", "error-detail", state.error || "The search service did not respond."),
       );
-      const retry = element("button", "primary", "Try Again");
+      const retry = element("button", "primary", "Retry search");
       retry.type = "button";
       retry.onmousedown = (e) => e.preventDefault();
       retry.onclick = retrySearch;
       box.append(retry);
       $preview.append(box);
     } else if (state.isCode && !state.hasCode) {
-      $preview.append(message("Code search is off", "Choose folders with code in Settings → Code, and DigUp finds "
-        + "code by what it does."));
+      $preview.append(message("Code search is off", "Choose code folders in Settings to search code."));
     } else if (state.phase === "codeHint") {
-      $preview.append(message("Search your code", "Say what the code does, or type a name that's in it."));
+      $preview.append(message("Search code", "Describe what the code does or type a symbol name."));
     } else if (state.phase === "words") {
-      // The words are in and the meaning results on their way (as on the Mac): no verdict yet.
-      const box = element("div", "message");
-      box.append(element("span", "", "Searching…"));
-      $preview.append(box);
+      $preview.append(renderPreviewSkeleton());
     } else if (state.indexing) {
       const { done, total } = state.indexing;
-      $preview.append(message("Nothing yet", `Still indexing (${done} of ${total} files). Until a file is read, `
-        + "DigUp finds it only by its name."));
+      $preview.append(message("No matches", `Still indexing (${done} of ${total} files).`));
     } else if (state.isCode) {
-      $preview.append(message("No good matches in your code", "Try saying what the code does, or a name that's in it."));
+      $preview.append(message("No matches", "Try describing what the code does or a symbol name."));
     } else {
-      $preview.append(message("No good matches", "Try what you'd see or hear in it, or words you remember from it."));
+      $preview.append(message("No matches", "Try different words or describe what is in the file."));
     }
     return;
   }
   if (state.selection === WEAKER) {
     const count = state.weaker.length;
     $preview.append(message(state.showWeaker ? "Weaker matches" : `${count} weaker ${count === 1 ? "match" : "matches"}`,
-      "They match much less well than the results above. Press Return to " + (state.showWeaker ? "fold them away." : "show them.")));
+      "Lower relevance than the matches above."));
     return;
   }
   const hit = selectedHit();
@@ -1025,16 +1068,17 @@ function scheduleHeavy(debounce, fn, forBig = false) {
 /// at the moment, or the passage that matched.
 function picture(hit, { full = false, debounceHeavy = false } = {}) {
   const frame = element("div", "picture");
-  const image = element("img");
+  const image = element("img", "is-loading");
   image.alt = "";
   image.decoding = "async";
+  image.onload = () => image.classList.remove("is-loading");
   frame.append(image);
   switch (hit.kind) {
     case "app": {
       if (hit.info?.icon) {
-        image.className = "app-icon";
-        image.src = fileURL(hit.info.icon);
+        image.classList.add("app-icon");
         image.onerror = () => { if (frame.isConnected) frame.replaceChildren(kindPlaceholder("app")); };
+        image.src = fileURL(hit.info.icon);
         return frame;
       }
       frame.replaceChildren(kindPlaceholder("app"));
@@ -1079,12 +1123,17 @@ function picture(hit, { full = false, debounceHeavy = false } = {}) {
       return frame;
     }
     case "video": {
-      // The frame at the moment, its time on it; a click plays the video from there.
+      // The frame at the moment, its time on it; activating plays the video from there.
       // Use hit.loc ?? 0.5 for thumbnail render (matches renderOf cache key & avoids black frame 0), hit.loc ?? 0 for playback.
       const thumbAt = hit.loc ?? 0.5;
       const playAt = hit.loc ?? 0;
-      const moment = element("div", "moment");
-      const play = element("div", "play");
+      const moment = element("button", "moment");
+      moment.type = "button";
+      moment.title = `Play from ${clock(playAt)}`;
+      moment.setAttribute("aria-label", moment.title);
+      moment.onmousedown = (e) => e.preventDefault();
+      const play = element("span", "play");
+      play.setAttribute("aria-hidden", "true");
       play.innerHTML = iconSvg("play");
       const showFallback = () => {
         if (!moment.isConnected) return;
@@ -1167,8 +1216,7 @@ function facts(hit) {
   }
   const buttons = element("div", "buttons");
   const pdfPage = hit.kind === "pdf" ? activePdfPage(hit) : 1;
-  const openLabel = hit.kind === "pdf" && pdfPage > 1 ? `Open p. ${pdfPage}` : "Open";
-  const open = element("button", "primary", openLabel);
+  const open = element("button", "primary", openLabelOf(hit, pdfPage));
   open.type = "button";
   open.onmousedown = (e) => e.preventDefault();
   open.onclick = openSelected;
@@ -1183,7 +1231,7 @@ function facts(hit) {
     const copyPathBtn = element("button", "icon-btn");
     copyPathBtn.type = "button";
     copyPathBtn.innerHTML = iconSvg("copy");
-    copyPathBtn.title = `Copy Path (${MOD}⇧C)`;
+    copyPathBtn.title = `Copy path (${MOD_SHIFT}C)`;
     copyPathBtn.setAttribute("aria-label", "Copy path");
     copyPathBtn.onmousedown = (e) => e.preventDefault();
     copyPathBtn.onclick = copySelectedPath;
@@ -1191,7 +1239,7 @@ function facts(hit) {
 
     const hasCopyableText = hit.kind === "doc" || hit.kind === "code" || hit.segment === "ocr" || Boolean(hit.excerpt);
     if (hasCopyableText) {
-      const copyTextBtn = element("button", "", "Copy Text");
+      const copyTextBtn = element("button", "", "Copy text");
       copyTextBtn.type = "button";
       copyTextBtn.title = "Copy matched text";
       copyTextBtn.onmousedown = (e) => e.preventDefault();
@@ -1203,7 +1251,7 @@ function facts(hit) {
       const similarBtn = element("button", "icon-btn");
       similarBtn.type = "button";
       similarBtn.innerHTML = iconSvg("similar");
-      similarBtn.title = `Find Similar (${MOD}⇧S)`;
+      similarBtn.title = `Find similar (${MOD_SHIFT}S)`;
       similarBtn.setAttribute("aria-label", "Find similar files");
       similarBtn.onmousedown = (e) => e.preventDefault();
       similarBtn.onclick = findSimilarSelected;
@@ -1235,23 +1283,22 @@ function renderFooter() {
     $summary.textContent = copyFeedback.text;
     $summary.classList.add(copyFeedback.ok ? "copied" : "error");
   } else if (state.error) {
-    $summary.textContent = `DigUp's helper: ${state.error}`;
+    $summary.textContent = `Search error: ${state.error}`;
     $summary.classList.add("error");
   } else if (state.launchpad) {
     const total = state.history.pinned.length + state.history.recent.length;
     $summary.textContent = `${total} saved ${total === 1 ? "item" : "items"}`;
   } else if (state.phase === "words") {
-    const mode = element("span", "mode-pill warming");
-    mode.append(element("span", "dot"), "Keywords");
+    const mode = element("span", "badge-warn warming");
+    mode.append(element("span", "live-dot"), "Keywords only");
     const txt = element("span", "summary-text",
-      state.encoder === "starting" ? "Matching words; meaning search is warming up…" : "Matching words…");
+      state.encoder === "starting" ? "Warming up semantic search" : "Running semantic search");
     $summary.append(mode, txt);
   } else if (state.phase === "wordsOnly") {
-    const mode = element("span", "mode-pill");
-    mode.append(element("span", "dot"), "Keywords");
-    $summary.append(mode, element("span", "summary-text", "Words only: meaning search isn't available"));
+    const mode = element("span", "badge-warn", "Keywords only");
+    $summary.append(mode, element("span", "summary-text", "Semantic search unavailable"));
   } else if (state.phase === "codeHint") {
-    $summary.textContent = "Searching your code";
+    $summary.textContent = "Search code";
   } else {
     const countPart = state.totalMatches != null && state.totalMatches > strong
       ? `${strong} of ${state.totalMatches.toLocaleString()}`
@@ -1262,14 +1309,8 @@ function renderFooter() {
       $summary.title = state.lastMs.tooltip;
     }
     $summary.append(element("span", "summary-text", parts.join(" · ")));
-    if (state.phase === "meaning") {
-      const mode = element("span", "mode-pill semantic");
-      mode.append(element("span", "dot"), "Semantic");
-      if (state.lastMs) mode.title = state.lastMs.tooltip;
-      $summary.append(mode);
-    }
     if (state.caveat && !state.isCode) {
-      const cav = element("span", "caveat-pill", state.caveat);
+      const cav = element("span", "badge-warn caveat-pill", state.caveat);
       cav.title = state.caveat;
       $summary.append(cav);
     }
@@ -1277,15 +1318,15 @@ function renderFooter() {
 
   const hit = selectedHit();
   if (state.launchpad) {
-    $keys.textContent = `↩ Open   Esc Close   ${MOD}O Window`;
+    $keys.textContent = `${ENTER_KEY} Open   Esc Close`;
   } else if (state.selection === WEAKER) {
-    $keys.textContent = `↩ Toggle   ␣ Toggle   ${MOD}O Window`;
+    $keys.textContent = `${ENTER_KEY} Toggle   ${MOD}O Window`;
   } else if (!hit) {
-    $keys.textContent = `${MOD}O Open in Window   Esc Close`;
+    $keys.textContent = `${MOD}O Window   Esc Close`;
   } else if (hit.kind === "setting") {
-    $keys.textContent = `↩ Open   ${MOD}C Copy URI   ${MOD}O Window`;
+    $keys.textContent = `${ENTER_KEY} Open   ${MOD}C Copy URI`;
   } else {
-    $keys.textContent = `↩ Open   ${MOD}↩ Show in ${FILE_MANAGER}   ␣ Preview   ${MOD}O Window`;
+    $keys.textContent = `${ENTER_KEY} Open   ${MOD}${ENTER_KEY} ${FILE_MANAGER}   Space Preview`;
   }
 }
 
@@ -1314,6 +1355,7 @@ function stopBigMedia() {
 function toggleBig() {
   if (!$big.hidden) return closeBig();
   if (!selectedHit()) return;
+  closeSuggest();
   stopPreviewMedia();
   $big.hidden = false;
   renderBig();
@@ -1335,6 +1377,7 @@ function renderBig({ debounceHeavy = false } = {}) {
   stopBigMedia();
   const hit = selectedHit();
   if (!hit) return closeBig();
+  const hadFocus = document.activeElement === $big || $big.contains(document.activeElement);
   const head = element("div", "head");
   const title = element("div", "title");
   const name = element("span", "name", titleOf(hit));
@@ -1350,12 +1393,13 @@ function renderBig({ debounceHeavy = false } = {}) {
     if (scrubber) head.append(scrubber);
   }
   const pdfPage = hit.kind === "pdf" ? activePdfPage(hit) : 1;
-  const opening = element("button", "primary", hit.kind === "pdf" && pdfPage > 1 ? `Open p. ${pdfPage}` : "Open");
+  const opening = element("button", "primary", openLabelOf(hit, pdfPage));
   opening.type = "button";
   opening.onmousedown = (e) => e.preventDefault();
   opening.onclick = () => { closeBig({ restoreFocus: false }); openSelected(); };
-  const close = element("button", "close", "×");
+  const close = element("button", "close");
   close.type = "button";
+  close.innerHTML = iconSvg("close");
   close.title = "Close (Space or Esc)";
   close.setAttribute("aria-label", "Close preview");
   close.onmousedown = (e) => e.preventDefault();
@@ -1375,6 +1419,7 @@ function renderBig({ debounceHeavy = false } = {}) {
   const box = element("div", "view" + (isText ? " text" : ""));
   box.append(view);
   $big.replaceChildren(head, box);
+  if (hadFocus) $big.focus();
 }
 
 function trapFocusInBig(event) {

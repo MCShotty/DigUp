@@ -40,7 +40,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use watcher::FolderWatcher;
 
 const PANEL_WIDTH: f64 = 780.0;
@@ -52,9 +52,11 @@ const FIELD_HEIGHT: f64 = 56.0;
 const WINDOW: &str = "main";
 /// Total size of pinned GGUF models (`ModelFiles.totalBytes` in ModelFiles.swift).
 const GGUF_MODEL_BYTES: u64 = 309_855_456 + 554_821_024;
-/// Additional size of pinned OpenVINO ONNX models downloaded on Intel NPU PCs (`ModelFiles.IntelNPU.all`).
+/// Additional size of pinned OpenVINO ONNX models downloaded on Intel NPU / Intel GPU PCs (`ModelFiles.IntelNPU.all`).
 const INTEL_NPU_MODEL_BYTES: u64 = 32_170_510 + 273_296_384 + 713_465 + 713_467 + 713_473 + 713_476 + 713_476
     + 671_026_176 + 121_269 + 121_271 + 295_154_176 + 240_579;
+/// Expected OpenVINO worker runtime tag (`RUNTIME_TAG` in `digup_npu_worker.py` / `IntelNPU.swift`).
+const EXPECTED_OPENVINO_RUNTIME: &str = "openvino-intel-npu-v2";
 /// TTL for cached `digup doctor --json` output (refreshed on demand or after device/benchmark changes).
 const DOCTOR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Hard wall-clock timeout for a single `digup doctor --json` invocation.
@@ -64,8 +66,69 @@ const MODELS_SIZE_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Coalescing window for high-rate indexing/download progress updates.
 const CHANGED_COALESCE_INTERVAL: Duration = Duration::from_millis(120);
 
-fn expected_model_bytes(has_npu: bool) -> u64 {
-    if has_npu { GGUF_MODEL_BYTES + INTEL_NPU_MODEL_BYTES } else { GGUF_MODEL_BYTES }
+fn expected_model_bytes(uses_openvino: bool) -> u64 {
+    if uses_openvino { GGUF_MODEL_BYTES + INTEL_NPU_MODEL_BYTES } else { GGUF_MODEL_BYTES }
+}
+
+/// Canonical `activeBackend` value for UI/IPC (`"openvino" | "vulkan" | "metal" | "cpu"`).
+fn active_backend_for(
+    active_device: Option<&str>,
+    device_pref: &str,
+    has_npu: bool,
+    has_intel_gpu: bool,
+    has_vulkan_gpu: bool,
+    is_macos: bool,
+) -> &'static str {
+    let target = active_device.or_else(|| (device_pref != "auto" && !device_pref.is_empty()).then_some(device_pref));
+    match target {
+        Some("npu" | "intel-gpu") => "openvino",
+        Some("gpu") => if is_macos { "metal" } else { "vulkan" },
+        Some("cpu") => "cpu",
+        _ => {
+            if is_macos {
+                "metal"
+            } else if has_npu || has_intel_gpu {
+                "openvino"
+            } else if has_vulkan_gpu {
+                "vulkan"
+            } else {
+                "cpu"
+            }
+        }
+    }
+}
+
+/// Whether initial setup / model download will fetch OpenVINO runtime + ONNX models.
+fn setup_uses_openvino(effective_device: Option<&str>, has_npu: bool, has_intel_gpu: bool) -> bool {
+    match effective_device {
+        Some("npu" | "intel-gpu") => true,
+        Some("gpu" | "cpu") => false,
+        _ => has_npu || has_intel_gpu,
+    }
+}
+
+/// Dynamic device dropdown options (`[{ id, label, backend }]`) for Settings → General.
+fn build_available_devices(
+    has_npu: bool,
+    has_intel_gpu: bool,
+    has_vulkan_gpu: bool,
+    is_macos: bool,
+    current_pref: &str,
+) -> Vec<Value> {
+    let mut devices = vec![json!({"id": "auto", "label": "Automatic", "backend": "auto"})];
+    if has_npu || current_pref == "npu" {
+        devices.push(json!({"id": "npu", "label": "Intel NPU (OpenVINO)", "backend": "openvino"}));
+    }
+    if has_intel_gpu || current_pref == "intel-gpu" {
+        devices.push(json!({"id": "intel-gpu", "label": "Intel GPU (OpenVINO)", "backend": "openvino"}));
+    }
+    if is_macos {
+        devices.push(json!({"id": "gpu", "label": "GPU (Metal)", "backend": "metal"}));
+    } else if has_vulkan_gpu || current_pref == "gpu" {
+        devices.push(json!({"id": "gpu", "label": "GPU (Vulkan)", "backend": "vulkan"}));
+    }
+    devices.push(json!({"id": "cpu", "label": "CPU", "backend": "cpu"}));
+    devices
 }
 
 /// Pending search or Find Similar handoff from Quick Panel to Search Window.
@@ -143,15 +206,86 @@ struct ChangedCoalesce {
     scheduled: bool,
 }
 
+/// Consolidated state for speed checks so claim, supersede, rerun, and finish transitions are atomic (no lost wakeups).
+#[derive(Debug, Default)]
+struct SpeedState {
+    measuring: bool,
+    rerun: bool,
+    gen: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpeedFinish {
+    Rerun(u64),
+    Done { superseded: bool },
+}
+
+impl SpeedState {
+    fn try_claim(&mut self, force: bool) -> Option<u64> {
+        if self.measuring {
+            if force {
+                self.rerun = true;
+                self.gen = self.gen.wrapping_add(1);
+            }
+            None
+        } else {
+            self.measuring = true;
+            self.rerun = false;
+            self.gen = self.gen.wrapping_add(1);
+            Some(self.gen)
+        }
+    }
+
+    fn supersede_without_rerun(&mut self) {
+        self.rerun = false;
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    fn finish(&mut self, my_gen: u64, allow_rerun: bool) -> SpeedFinish {
+        let superseded = self.gen != my_gen;
+        if self.rerun && allow_rerun {
+            self.measuring = true;
+            self.rerun = false;
+            self.gen = self.gen.wrapping_add(1);
+            SpeedFinish::Rerun(self.gen)
+        } else {
+            self.measuring = false;
+            self.rerun = false;
+            SpeedFinish::Done { superseded }
+        }
+    }
+
+    fn abort(&mut self) {
+        self.measuring = false;
+        self.rerun = false;
+    }
+}
+
+#[derive(Default)]
+struct Watchers {
+    main: Option<FolderWatcher>,
+    code: Option<FolderWatcher>,
+}
+
+enum UiUpdate {
+    Changed,
+    StatusOverride(String),
+    Shutdown,
+}
+
 type DoctorFlightSlot = Arc<(Mutex<Option<Value>>, Condvar)>;
 
 /// What the commands and events share.
 struct Shell {
     options: Options,
     settings: Mutex<Settings>,
+    /// Serializes `Settings` clone -> save -> commit so concurrent edits never lose updates or race on `.bak`.
+    settings_save: Mutex<()>,
     settings_path: PathBuf,
     /// Persisted Recent Searches & Pinned Files (F4).
     history: Mutex<history::History>,
+    /// Serializes `History` save + commit + `"history-changed"` broadcast order.
+    history_save: Mutex<()>,
     history_path: PathBuf,
     /// How the panel's shortcut reaches DigUp on this desktop (hotkey.rs).
     shortcut: Method,
@@ -174,17 +308,23 @@ struct Shell {
     status: Mutex<Status>,
     /// Live search/indexing performance telemetry and recent errors (metrics.rs).
     metrics: Mutex<metrics::Metrics>,
+    /// Monotonic invalidation counter preventing stale in-flight `doctor` runs from repopulating `doctor_cache`.
+    doctor_gen: AtomicU64,
     /// Cached `digup doctor --json` output with timestamp (60s TTL; cleared on device switch / benchmark).
     doctor_cache: Mutex<Option<(Instant, Value)>>,
-    /// Singleflight slot deduplicating concurrent fresh `digup doctor --json` invocations.
-    doctor_flight: Mutex<Option<DoctorFlightSlot>>,
+    /// Singleflight slot deduplicating concurrent fresh `digup doctor --json` invocations (tagged with `doctor_gen`).
+    doctor_flight: Mutex<Option<(u64, DoctorFlightSlot)>>,
     /// Cached `costs.json` active device keyed by file mtime so 2 s `metrics_snapshot` polls avoid disk reads.
     active_device_cache: Mutex<Option<(Option<SystemTime>, Option<String>)>>,
     /// Cached `dir_size(models)` with 30 s TTL (invalidated on model download events).
     models_size_cache: Mutex<Option<(Instant, u64)>>,
-    watcher: Mutex<Option<FolderWatcher>>,
-    /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
-    code_watcher: Mutex<Option<FolderWatcher>>,
+    /// Serializes watcher teardown + rebuild so stale tasks never destroy newer watchers.
+    watcher_lifecycle: Mutex<()>,
+    watchers: Mutex<Watchers>,
+    /// Serializes `folders` IPC requests sent to `search-service` so stale updates cannot arrive out of order.
+    folders_ipc_lock: tokio::sync::Mutex<()>,
+    /// Previously allowed user folder roots in `asset_protocol_scope`, used to revoke removed paths.
+    allowed_asset_roots: Mutex<Vec<String>>,
     /// Monotonic generation counters guarding async watcher rebuilds, folder/code switches, and pause/resume races.
     watch_gen: AtomicU64,
     folders_gen: AtomicU64,
@@ -208,6 +348,8 @@ struct Shell {
     /// Whether something draws the tray icon (Linux: a StatusNotifier host on the bus), and when that was last asked.
     #[allow(dead_code)]
     tray_host: Mutex<Option<(bool, std::time::Instant)>>,
+    /// Single serialized worker channel for tray mutations, D-Bus host probes, and `"state"` event broadcasts.
+    ui_tx: Mutex<Option<std::sync::mpsc::Sender<UiUpdate>>>,
     /// Timestamp when the panel was last hidden (debounces `tray_click == "panel"` blur-hide -> click-up bounce).
     last_hidden: Mutex<Option<Instant>>,
     /// Coalesces rapid `changed_coalesced()` updates during high-rate indexing/download bursts.
@@ -230,19 +372,16 @@ struct Shell {
     quitting: AtomicBool,
     /// Wakes async background timers (`watch_hours`, `updates::start`) immediately on exit.
     shutdown_notify: Arc<tokio::sync::Notify>,
-    /// True while Settings has temporarily unregistered the global shortcut for shortcut recording.
+    /// True while Settings or Setup has temporarily unregistered the global shortcut for shortcut recording.
     hotkey_held: AtomicBool,
+    /// Serializes `set_device_preference` and `rerun_speed_check` so concurrent switches never interleave.
+    reconfig_lock: tokio::sync::Mutex<()>,
     /// True while switching compute devices (blocks concurrent `run_index` while helpers stop and restart).
     reconfiguring: AtomicBool,
-    /// The speed check is running (`measure_then_index`): indexing waits for it, so that the two don't share the
-    /// processor.
-    measuring: AtomicBool,
+    /// Consolidated speed-check state (`measuring`, `rerun`, `gen`) under one mutex.
+    speed: Mutex<SpeedState>,
     /// User explicitly switched compute device in Settings: skip the 60 s quiet wait on the next speed check.
     device_switch: AtomicBool,
-    /// Monotonic generation counter cancelling superseded speed checks without conflating cancel and rerun state.
-    speed_gen: AtomicU64,
-    /// Another forced speed check was requested while a benchmark was already running.
-    speed_rerun: AtomicBool,
     /// The model download was run once more after it ended without a final word (model_event).
     model_rerun: AtomicBool,
     /// Folder estimates running (setup's list): the speed check waits for them, for the same reason.
@@ -254,6 +393,35 @@ struct Shell {
 }
 
 impl Shell {
+    /// Serializes a settings mutation + atomic disk save, committing to in-memory `Settings` ONLY if `save()` succeeds.
+    fn update_settings_sync<R>(&self, mutate: impl FnOnce(&mut Settings) -> R) -> Result<R, String> {
+        self.update_settings_with_prune_sync(|settings| (false, mutate(settings)))
+    }
+
+    /// Like `update_settings_sync`, and if the closure requests a prune (`mark_prune == true`), persists
+    /// `settings.needs_prune = true` and bumps `prune_gen` atomically *while still holding `settings_save`* so
+    /// `index_event`'s async `needs_prune` clearer cannot race in between.
+    fn update_settings_with_prune_sync<R>(&self, mutate: impl FnOnce(&mut Settings) -> (bool, R)) -> Result<R, String> {
+        let _save_guard = self.settings_save.lock().unwrap();
+        let mut candidate = self.settings.lock().unwrap().clone();
+        let (should_prune, out) = mutate(&mut candidate);
+        if should_prune {
+            candidate.needs_prune = true;
+        }
+        candidate
+            .save(&self.settings_path)
+            .map_err(|error| format!("can't save the settings: {error}"))?;
+        *self.settings.lock().unwrap() = candidate;
+        if should_prune {
+            self.mark_prune();
+        }
+        Ok(out)
+    }
+
+    fn is_measuring(&self) -> bool {
+        self.speed.lock().unwrap().measuring
+    }
+
     fn mark_prune(&self) {
         self.prune_gen.fetch_add(1, Ordering::SeqCst);
     }
@@ -262,8 +430,10 @@ impl Shell {
         self.prune_gen.load(Ordering::SeqCst) > self.pruned_gen.load(Ordering::SeqCst)
     }
 
-    fn complete_prune(&self, generation: u64) {
+    fn complete_prune(&self, generation: u64) -> bool {
+        let was_needed = self.needs_prune();
         self.pruned_gen.fetch_max(generation, Ordering::SeqCst);
+        was_needed && !self.needs_prune()
     }
 
     fn folders_from(&self, settings: &Settings) -> Vec<String> {
@@ -288,6 +458,66 @@ impl Shell {
         }
         env
     }
+}
+
+/// Runs a settings mutation + disk save off the UI/async thread under `settings_save`, committing only on success.
+pub(crate) async fn update_settings<R: Send + 'static>(
+    shell: &Arc<Shell>,
+    mutate: impl FnOnce(&mut Settings) -> R + Send + 'static,
+) -> Result<R, String> {
+    let shell = shell.clone();
+    tokio::task::spawn_blocking(move || shell.update_settings_sync(mutate))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Runs a settings mutation + disk save off the UI/async thread, atomically marking `needs_prune` and bumping
+/// `prune_gen` under `settings_save` when the closure returns `(true, out)`.
+async fn update_settings_with_prune<R: Send + 'static>(
+    shell: &Arc<Shell>,
+    mutate: impl FnOnce(&mut Settings) -> (bool, R) + Send + 'static,
+) -> Result<R, String> {
+    let shell = shell.clone();
+    tokio::task::spawn_blocking(move || shell.update_settings_with_prune_sync(mutate))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Serializes history mutation + disk save + `"history-changed"` emit off the UI/async thread.
+async fn update_history<R: Send + 'static>(
+    app: &AppHandle,
+    shell: &Arc<Shell>,
+    mutate: impl FnOnce(&mut history::History) -> (bool, R) + Send + 'static,
+) -> Result<(R, Value), String> {
+    let shell = shell.clone();
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<(R, Value), String> {
+        let _save_guard = shell.history_save.lock().unwrap();
+        let mut candidate = shell.history.lock().unwrap().clone();
+        let (modified, out) = mutate(&mut candidate);
+        if modified {
+            candidate
+                .save(&shell.history_path)
+                .map_err(|error| format!("can't save history: {error}"))?;
+            *shell.history.lock().unwrap() = candidate.clone();
+        }
+        let value = candidate.to_value();
+        if modified {
+            let _ = app.emit("history-changed", value.clone());
+        }
+        Ok((out, value))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn invalidate_doctor_cache(shell: &Shell) {
+    shell.doctor_gen.fetch_add(1, Ordering::SeqCst);
+    *shell.doctor_cache.lock().unwrap() = None;
+    *shell.doctor_flight.lock().unwrap() = None;
+}
+
+impl Shell {
 
     /// The folders searched: the launch arguments' in dev runs, else the settings'.
     fn folders(&self) -> Vec<String> {
@@ -817,7 +1047,7 @@ async fn retry_failed_files(
     .await
     .map_err(|error| error.to_string())??;
 
-    *shell.doctor_cache.lock().unwrap() = None;
+    invalidate_doctor_cache(&shell);
     if is_code {
         sync_code(&app);
     } else {
@@ -909,8 +1139,17 @@ async fn setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Valu
             }
         };
         let has_npu = has_intel_npu();
-        let set_up = shell.is_set_up();
-        let skipped = shell.settings.lock().unwrap().skipped.clone();
+        let has_intel_gpu_hw = has_intel_gpu();
+        let has_vulkan_gpu_hw = has_vulkan_gpu();
+        let (set_up, skipped, effective_device) = {
+            let settings = shell.settings.lock().unwrap();
+            (
+                !shell.options.roots.is_empty() || settings.set_up,
+                settings.skipped.clone(),
+                settings.effective_device().map(String::from),
+            )
+        };
+        let uses_openvino = setup_uses_openvino(effective_device.as_deref(), has_npu, has_intel_gpu_hw);
         json!({
             "offered": offered.iter().map(|folder| folder.display().to_string()).collect::<Vec<_>>(),
             "chosen": shell.folders(),
@@ -922,7 +1161,10 @@ async fn setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Valu
             "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
             "model": shell.model_state.lock().unwrap().clone(),
             "hasIntelNpu": has_npu,
-            "expectedModelBytes": expected_model_bytes(has_npu),
+            "hasIntelGpu": has_intel_gpu_hw,
+            "hasVulkanGpu": has_vulkan_gpu_hw,
+            "usesOpenVino": uses_openvino,
+            "expectedModelBytes": expected_model_bytes(uses_openvino),
             "state": shell.snapshot(),
             "auto": shell.options.debug_setup,
         })
@@ -948,17 +1190,13 @@ async fn pick_folders(app: AppHandle) -> Vec<String> {
 #[tauri::command]
 async fn apply_setup_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
     -> Result<(), String> {
-    let removed = {
-        let mut settings = shell.settings.lock().unwrap();
+    update_settings_with_prune(shell.inner(), move |settings| {
         let removed = settings.folders.iter().any(|old| !folders.iter().any(|cur| watcher::same_path(old, cur)));
         settings.folders = folders;
         settings.skipped = skipped;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-        removed
-    };
-    if removed {
-        shell.mark_prune();
-    }
+        (removed, ())
+    })
+    .await?;
     apply_folders(&app);
     Ok(())
 }
@@ -966,12 +1204,13 @@ async fn apply_setup_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folde
 /// Setup's last step, Done (indexing has started already): the first time, DigUp opens at login from now on, gets its
 /// shortcut on GNOME, and its window comes up.
 #[tauri::command]
-fn finish_setup(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+async fn finish_setup(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
     let first = !shell.is_set_up();
     if first {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.set_up = true;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        update_settings(shell.inner(), |settings| {
+            settings.set_up = true;
+        })
+        .await?;
     }
     // The first setup has DigUp open at login (it lives in the tray; Settings turns that off), as the Mac app does.
     if first && shell.opens_at_login() {
@@ -1246,8 +1485,7 @@ async fn set_window_prefs(
         Some(_) => return Err("preview width must be finite".into()),
         None => None,
     };
-    let (snapshot, path) = {
-        let mut settings = shell.settings.lock().unwrap();
+    update_settings(shell.inner(), move |settings| {
         let place = settings.window.get_or_insert_with(Default::default);
         if let Some(show) = shows_preview {
             place.shows_preview = Some(show);
@@ -1255,12 +1493,8 @@ async fn set_window_prefs(
         if let Some(width) = clamped_width {
             place.preview_width = Some(width);
         }
-        (settings.clone(), shell.settings_path.clone())
-    };
-    tokio::task::spawn_blocking(move || snapshot.save(&path))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("can't save the settings: {error}"))
+    })
+    .await
 }
 
 /// F4: Returns recent searches and pinned files (with live filesystem `exists` check off the UI thread).
@@ -1281,22 +1515,12 @@ async fn record_recent_search(
     filter: Option<String>,
     code: Option<bool>,
 ) -> Result<Value, String> {
-    let (changed_flag, snapshot, path) = {
-        let mut history = shell.history.lock().unwrap();
-        let modified = history.record_recent(&query, filter, code.unwrap_or(false));
-        (modified, history.clone(), shell.history_path.clone())
-    };
-    let value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        if changed_flag {
-            snapshot.save(&path).map_err(|error| format!("can't save history: {error}"))?;
-        }
-        Ok(snapshot.to_value())
+    let is_code = code.unwrap_or(false);
+    let (_, value) = update_history(&app, shell.inner(), move |history| {
+        let modified = history.record_recent(&query, filter, is_code);
+        (modified, ())
     })
-    .await
-    .map_err(|error| error.to_string())??;
-    if changed_flag {
-        let _ = app.emit("history-changed", value.clone());
-    }
+    .await?;
     Ok(value)
 }
 
@@ -1307,22 +1531,11 @@ async fn remove_recent_search(
     shell: State<'_, Arc<Shell>>,
     query: Option<String>,
 ) -> Result<Value, String> {
-    let (changed_flag, snapshot, path) = {
-        let mut history = shell.history.lock().unwrap();
+    let (_, value) = update_history(&app, shell.inner(), move |history| {
         let modified = history.remove_recent(query.as_deref());
-        (modified, history.clone(), shell.history_path.clone())
-    };
-    let value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        if changed_flag {
-            snapshot.save(&path).map_err(|error| format!("can't save history: {error}"))?;
-        }
-        Ok(snapshot.to_value())
+        (modified, ())
     })
-    .await
-    .map_err(|error| error.to_string())??;
-    if changed_flag {
-        let _ = app.emit("history-changed", value.clone());
-    }
+    .await?;
     Ok(value)
 }
 
@@ -1337,18 +1550,11 @@ async fn toggle_pin_file(
     segment_id: Option<i64>,
     loc: Option<f64>,
 ) -> Result<Value, String> {
-    let (pinned, snapshot, history_path) = {
-        let mut history = shell.history.lock().unwrap();
+    let (pinned, history_value) = update_history(&app, shell.inner(), move |history| {
         let pinned = history.toggle_pin(path, kind, title, segment_id, loc);
-        (pinned, history.clone(), shell.history_path.clone())
-    };
-    let history_value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        snapshot.save(&history_path).map_err(|error| format!("can't save history: {error}"))?;
-        Ok(snapshot.to_value())
+        (true, pinned)
     })
-    .await
-    .map_err(|error| error.to_string())??;
-    let _ = app.emit("history-changed", history_value.clone());
+    .await?;
     Ok(json!({ "pinned": pinned, "history": history_value }))
 }
 
@@ -1383,9 +1589,9 @@ fn open_window(
 }
 
 #[tauri::command]
-fn open_settings(app: AppHandle) {
-    later(&app, |app| {
-        let _ = show_settings(app);
+fn open_settings(app: AppHandle, tab: Option<String>) {
+    later(&app, move |app| {
+        let _ = show_settings(app, tab.as_deref());
     });
 }
 
@@ -1468,8 +1674,13 @@ fn main() {
         // desktop shortcut's `--toggle` shows or hides the panel. The window is made once the second launch's message
         // has been answered: on Windows it comes as a message the other process waits on.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            let activation_token = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--activation-token="))
+                .filter(|token| !token.is_empty())
+                .map(String::from);
             if args.iter().any(|arg| arg == "--toggle") {
-                later(app, toggle_panel);
+                later(app, move |app| toggle_panel_with_token(app, activation_token.as_deref()));
             } else if !args.iter().any(|arg| arg == "--at-login") {
                 show_window_or_setup(app);
             }
@@ -1556,7 +1767,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     let mut search_args = vec!["search-service".to_string()];
     search_args.extend(options.index.iter().flat_map(|index| ["--index".to_string(), index.display().to_string()]));
     search_args.extend(folder_arguments(&settings, &code_folders));
-    search_args.extend(roots);
+    search_args.extend(roots.iter().cloned());
     let mut search_env: Vec<(String, String)> =
         options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
     if let Some(device) = settings.effective_device() {
@@ -1584,19 +1795,23 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         move |event| model_event(&app, event)
     });
     // Previews show files from the chosen folders (and the helper's renders, once it says where the index is).
-    for root in &settings.folders {
+    for root in &roots {
         let _ = app.asset_protocol_scope().allow_directory(root, true);
     }
-    for root in &options.roots {
-        let _ = app.asset_protocol_scope().allow_directory(root, true);
+    let protected = protected_asset_dirs(options.index_folder().as_deref(), apps.icon_cache_dir());
+    for forbid in paths_to_forbid(&[], &roots, &settings.skipped, &protected) {
+        let _ = app.asset_protocol_scope().forbid_directory(&forbid, true);
     }
     let _ = app.asset_protocol_scope().allow_directory(apps.icon_cache_dir(), false);
     let initial_copilot = settings.copilot_key;
+    let initial_prune_gen = u64::from(settings.needs_prune);
     let shell = Arc::new(Shell {
         options,
         settings: Mutex::new(settings),
+        settings_save: Mutex::new(()),
         settings_path,
         history: Mutex::new(history),
+        history_save: Mutex::new(()),
         history_path,
         shortcut: hotkey::method(),
         wayland: wayland::active(),
@@ -1607,13 +1822,16 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         apps,
         model_state: Mutex::new(json!({"state": "checking"})),
         models_changed: AtomicBool::new(false),
-        watcher: Mutex::new(None),
-        code_watcher: Mutex::new(None),
+        watcher_lifecycle: Mutex::new(()),
+        watchers: Mutex::new(Watchers::default()),
+        folders_ipc_lock: tokio::sync::Mutex::new(()),
+        allowed_asset_roots: Mutex::new(roots),
         watch_gen: AtomicU64::new(0),
         folders_gen: AtomicU64::new(0),
         pause_gen: AtomicU64::new(0),
         status: Mutex::new(Status::default()),
         metrics: Mutex::new(metrics::Metrics::default()),
+        doctor_gen: AtomicU64::new(0),
         doctor_cache: Mutex::new(None),
         doctor_flight: Mutex::new(None),
         active_device_cache: Mutex::new(None),
@@ -1630,6 +1848,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         updates: updates::Updates::default(),
         tray_visual: Mutex::new(None),
         tray_host: Mutex::new(None),
+        ui_tx: Mutex::new(None),
         last_hidden: Mutex::new(None),
         changed_coalesce: Mutex::new(ChangedCoalesce::default()),
         reloaded: Mutex::new(Instant::now()),
@@ -1642,14 +1861,13 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         quitting: AtomicBool::new(false),
         shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         hotkey_held: AtomicBool::new(false),
+        reconfig_lock: tokio::sync::Mutex::new(()),
         reconfiguring: AtomicBool::new(false),
-        measuring: AtomicBool::new(false),
+        speed: Mutex::new(SpeedState::default()),
         device_switch: AtomicBool::new(false),
-        speed_gen: AtomicU64::new(0),
-        speed_rerun: AtomicBool::new(false),
         model_rerun: AtomicBool::new(false),
         estimating: AtomicUsize::new(0),
-        prune_gen: AtomicU64::new(0),
+        prune_gen: AtomicU64::new(initial_prune_gen),
         pruned_gen: AtomicU64::new(0),
         logs,
     });
@@ -1664,6 +1882,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     if let Err(error) = make_tray(&handle, &shell) {
         eprintln!("digup-shell: no tray icon: {error}");
     }
+    start_ui_worker(&handle, &shell);
     match shell.shortcut {
         Method::Grab => {
             let hotkey = shell.hotkey();
@@ -1768,6 +1987,52 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn protected_asset_dirs(index_dir: Option<&Path>, icon_cache: &Path) -> Vec<String> {
+    let mut dirs = vec![icon_cache.display().to_string()];
+    if let Some(index) = index_dir {
+        dirs.push(index.join("previews").display().to_string());
+    }
+    dirs
+}
+
+/// Computes paths to revoke from Tauri's `asset_protocol_scope` when folders/skips change, avoiding forbidding any
+/// ancestor of an active root or DigUp's own previews/icon-cache directories (since `forbid_directory` overrides
+/// `allow_directory` permanently for the process).
+fn paths_to_forbid(
+    prev_roots: &[String],
+    cur_roots: &[String],
+    skipped: &[String],
+    protected: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_safe_to_forbid = |candidate: &str| -> bool {
+        !candidate.is_empty()
+            && !cur_roots
+                .iter()
+                .any(|cur| watcher::path_is_under(cur, candidate) || watcher::path_is_under(candidate, cur))
+            && !protected.iter().any(|p| watcher::path_is_under(p, candidate))
+    };
+    for old in prev_roots {
+        if is_safe_to_forbid(old) && !out.iter().any(|p: &String| watcher::same_path(p, old)) {
+            out.push(old.clone());
+        }
+    }
+    for skip in skipped {
+        // Skipped folders live under an active root, so only avoid forbidding if an explicit child root or protected
+        // dir sits inside `skip`.
+        let covers_active_root = cur_roots.iter().any(|cur| watcher::path_is_under(cur, skip));
+        let covers_protected = protected.iter().any(|p| watcher::path_is_under(p, skip));
+        if !skip.is_empty()
+            && !covers_active_root
+            && !covers_protected
+            && !out.iter().any(|p: &String| watcher::same_path(p, skip))
+        {
+            out.push(skip.clone());
+        }
+    }
+    out
+}
+
 /// After setup or a change of folders: the search service, the watcher and indexing follow the new folders.
 fn apply_folders(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
@@ -1779,11 +2044,17 @@ fn apply_folders(app: &AppHandle) {
     for folder in &folders {
         let _ = app.asset_protocol_scope().allow_directory(folder, true);
     }
+    let prev_roots = std::mem::replace(&mut *shell.allowed_asset_roots.lock().unwrap(), folders.clone());
+    let protected = protected_asset_dirs(shell.options.index_folder().as_deref(), shell.apps.icon_cache_dir());
+    for forbid in paths_to_forbid(&prev_roots, &folders, &skipped, &protected) {
+        let _ = app.asset_protocol_scope().forbid_directory(&forbid, true);
+    }
     shell.apps.refresh_async(folders, skipped);
     // Keep SearchService's launch args up to date so any future idle restart or crash relaunches with current folders.
     shell.search.set_args(shell.search_args());
     let search = shell.clone();
     tauri::async_runtime::spawn(async move {
+        let _ipc_guard = search.folders_ipc_lock.lock().await;
         if search.folders_gen.load(Ordering::SeqCst) != gen {
             return;
         }
@@ -1837,8 +2108,8 @@ fn digup_ignore_dirs(shell: &Shell) -> Vec<PathBuf> {
     dirs
 }
 
-/// Watches the folders and code search's on a background thread (dropping old watchers outside mutexes before creating
-/// new ones so Linux never doubles inotify watches or stalls the UI), and starts indexing when the model is ready.
+/// Watches the folders and code search's on a background thread (serialized through `watcher_lifecycle` so stale tasks
+/// never destroy newer watchers or double Linux inotify watches), and starts indexing when the model is ready.
 fn watch_folders(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     if shell.quitting.load(Ordering::SeqCst) {
@@ -1861,9 +2132,15 @@ fn watch_folders(app: &AppHandle) {
     let bg_app = app.clone();
     let bg_shell = shell.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Drop previous watchers outside locks before creating new ones to avoid doubling Linux inotify watches.
-        let old_main = bg_shell.watcher.lock().unwrap().take();
-        let old_code = bg_shell.code_watcher.lock().unwrap().take();
+        let _lifecycle = bg_shell.watcher_lifecycle.lock().unwrap();
+        if bg_shell.quitting.load(Ordering::SeqCst) || bg_shell.watch_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        // Drop previous watchers before creating new ones to avoid doubling Linux inotify watches.
+        let (old_main, old_code) = {
+            let mut slots = bg_shell.watchers.lock().unwrap();
+            (slots.main.take(), slots.code.take())
+        };
         drop(old_main);
         drop(old_code);
 
@@ -1899,13 +2176,20 @@ fn watch_folders(app: &AppHandle) {
             )
         });
 
-        if bg_shell.quitting.load(Ordering::SeqCst) || bg_shell.watch_gen.load(Ordering::SeqCst) != gen {
-            drop(new_main);
-            drop(new_code);
-            return;
-        }
-        let prev_main = std::mem::replace(&mut *bg_shell.watcher.lock().unwrap(), new_main);
-        let prev_code = std::mem::replace(&mut *bg_shell.code_watcher.lock().unwrap(), new_code);
+        let (prev_main, prev_code) = {
+            let mut slots = bg_shell.watchers.lock().unwrap();
+            // Re-check `quitting` and `watch_gen` while holding `watchers` so `stop_helpers` can never miss a new watcher.
+            if bg_shell.quitting.load(Ordering::SeqCst) || bg_shell.watch_gen.load(Ordering::SeqCst) != gen {
+                drop(slots);
+                drop(new_main);
+                drop(new_code);
+                return;
+            }
+            (
+                std::mem::replace(&mut slots.main, new_main),
+                std::mem::replace(&mut slots.code, new_code),
+            )
+        };
         drop(prev_main);
         drop(prev_code);
     });
@@ -1924,7 +2208,7 @@ fn may_index(shell: &Shell) -> bool {
     };
     // Removing the last folder still needs a helper to prune the index, even without a model.
     (shell.needs_prune() || (has_any_folders && shell.model_ready()))
-        && !shell.measuring.load(Ordering::SeqCst)
+        && !shell.is_measuring()
         && !shell.reconfiguring.load(Ordering::SeqCst)
         && !shell.quitting.load(Ordering::SeqCst)
         && {
@@ -1994,10 +2278,10 @@ fn delete_code_index(shell: &Arc<Shell>) {
             }
             let files = shell.code_index_files();
             if files.iter().all(|file| std::fs::remove_file(file).is_ok() || !file.exists()) {
-                let mut settings = shell.settings.lock().unwrap();
-                if settings.delete_code_index {
-                    settings.delete_code_index = false;
-                    let _ = settings.save(&shell.settings_path);
+                if shell.settings.lock().unwrap().delete_code_index {
+                    let _ = shell.update_settings_sync(|settings| {
+                        settings.delete_code_index = false;
+                    });
                 }
                 return;
             }
@@ -2008,13 +2292,19 @@ fn delete_code_index(shell: &Arc<Shell>) {
 
 fn stop_helpers(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
-    // Mark quitting, wake background timers, and drop watchers outside locks before stopping helpers so nothing can
-    // respawn during quit or update installation.
+    // Mark quitting, bump `watch_gen`, wake background timers, and drop watchers outside locks before stopping helpers
+    // so nothing can respawn or leak a watcher during quit or update installation.
     shell.quitting.store(true, Ordering::SeqCst);
+    shell.watch_gen.fetch_add(1, Ordering::SeqCst);
     shell.search.set_quitting(true);
     shell.shutdown_notify.notify_waiters();
-    let old_main = shell.watcher.lock().unwrap().take();
-    let old_code = shell.code_watcher.lock().unwrap().take();
+    if let Some(tx) = shell.ui_tx.lock().unwrap().take() {
+        let _ = tx.send(UiUpdate::Shutdown);
+    }
+    let (old_main, old_code) = {
+        let mut slots = shell.watchers.lock().unwrap();
+        (slots.main.take(), slots.code.take())
+    };
     drop(old_main);
     drop(old_code);
     shell.model.stop();
@@ -2091,6 +2381,10 @@ fn remake_panel(app: &AppHandle) {
 }
 
 fn show_panel(app: &AppHandle) {
+    show_panel_with_token(app, None);
+}
+
+fn show_panel_with_token(app: &AppHandle, activation_token: Option<&str>) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     if !shell.is_set_up() {
         later(app, |app| {
@@ -2140,6 +2434,15 @@ fn show_panel(app: &AppHandle) {
             let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, clamped_h));
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+        use gtk::prelude::GtkWindowExt;
+        if let Ok(gtk_win) = panel.gtk_window() {
+            gtk_win.set_startup_id(token);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = activation_token;
     let _ = panel.show();
     let _ = panel.set_focus();
     let _ = panel.emit("panel-shown", ());
@@ -2149,9 +2452,13 @@ fn show_panel(app: &AppHandle) {
 }
 
 fn toggle_panel(app: &AppHandle) {
+    toggle_panel_with_token(app, None);
+}
+
+fn toggle_panel_with_token(app: &AppHandle, activation_token: Option<&str>) {
     match panel_window(app) {
         Some(panel) if panel.is_visible().unwrap_or(false) => hide_panel(app.clone()),
-        _ => show_panel(app),
+        _ => show_panel_with_token(app, activation_token),
     }
 }
 
@@ -2290,8 +2597,7 @@ fn remember_place_with(window: &tauri::WebviewWindow, sync_save: bool) {
         (None, None)
     };
 
-    let (snapshot, path) = {
-        let mut settings = shell.settings.lock().unwrap();
+    let apply_place = move |settings: &mut Settings| {
         let mut place = settings.window.clone().unwrap_or_default();
         place.maximized = maximized;
         if let Some((width, height)) = dims {
@@ -2301,13 +2607,12 @@ fn remember_place_with(window: &tauri::WebviewWindow, sync_save: bool) {
             (place.x, place.y) = (Some(x), Some(y));
         }
         settings.window = Some(place);
-        (settings.clone(), shell.settings_path.clone())
     };
     if sync_save {
-        let _ = snapshot.save(&path);
+        let _ = shell.update_settings_sync(apply_place);
     } else {
         tauri::async_runtime::spawn_blocking(move || {
-            let _ = snapshot.save(&path);
+            let _ = shell.update_settings_sync(apply_place);
         });
     }
 }
@@ -2349,7 +2654,7 @@ fn show_setup(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     }
     let hidden = app.state::<Arc<Shell>>().options.debug_setup;
-    WebviewWindowBuilder::new(app, "setup", WebviewUrl::App("setup.html".into()))
+    let window = WebviewWindowBuilder::new(app, "setup", WebviewUrl::App("setup.html".into()))
         .title("Set Up DigUp")
         .inner_size(720.0, 600.0)
         .resizable(false)
@@ -2357,12 +2662,34 @@ fn show_setup(app: &AppHandle) -> tauri::Result<()> {
         .center()
         .visible(!hidden)
         .build()?;
+    // Restore the global shortcut if Setup is closed while the user was recording a new shortcut.
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+            restore_held_hotkey(&app_handle);
+        }
+    });
     Ok(())
 }
 
+fn valid_settings_tab(tab: Option<&str>) -> Option<&'static str> {
+    match tab.map(str::trim) {
+        Some("general") => Some("general"),
+        Some("folders") => Some("folders"),
+        Some("code") => Some("code"),
+        Some("storage") => Some("storage"),
+        Some("diagnostics") => Some("diagnostics"),
+        _ => None,
+    }
+}
+
 /// Settings: opening at login, centering the panel (where the desktop places windows), and where the shortcut is.
-fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+fn show_settings(app: &AppHandle, tab: Option<&str>) -> tauri::Result<()> {
+    let tab = valid_settings_tab(tab);
     if let Some(window) = app.get_webview_window("settings") {
+        if let Some(tab) = tab {
+            let _ = window.emit("settings-tab", tab);
+        }
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -2370,7 +2697,11 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
     }
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let options = &shell.options;
-    let window = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+    let url = match tab {
+        Some(tab) => format!("settings.html?tab={tab}"),
+        None => "settings.html".to_string(),
+    };
+    let window = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
         .title("DigUp Settings")
         .inner_size(680.0, 640.0)
         .min_inner_size(580.0, 520.0)
@@ -2397,7 +2728,26 @@ async fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<V
         let settings = shell.settings.lock().unwrap().clone();
         let device_pref = settings.effective_device().unwrap_or("auto");
         let has_npu = has_intel_npu();
-        let speed_checking = shell.measuring.load(Ordering::SeqCst);
+        let has_intel_gpu_hw = has_intel_gpu();
+        let has_vulkan_gpu_hw = has_vulkan_gpu();
+        let active = active_device(&shell);
+        let active_backend = active_backend_for(
+            active.as_deref(),
+            device_pref,
+            has_npu,
+            has_intel_gpu_hw,
+            has_vulkan_gpu_hw,
+            cfg!(target_os = "macos"),
+        );
+        let uses_openvino = active_backend == "openvino";
+        let available_devices = build_available_devices(
+            has_npu,
+            has_intel_gpu_hw,
+            has_vulkan_gpu_hw,
+            cfg!(target_os = "macos"),
+            device_pref,
+        );
+        let speed_checking = shell.is_measuring();
         let folders = shell.folders_from(&settings);
         let code_folders = shell.code_folders_from(&settings);
         json!({
@@ -2409,9 +2759,19 @@ async fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<V
             "device_preference": device_pref,
             "hasIntelNpu": has_npu,
             "has_npu": has_npu,
+            "hasIntelGpu": has_intel_gpu_hw,
+            "has_intel_gpu": has_intel_gpu_hw,
+            "hasVulkanGpu": has_vulkan_gpu_hw,
+            "has_vulkan_gpu": has_vulkan_gpu_hw,
+            "usesOpenVino": uses_openvino,
+            "uses_openvino": uses_openvino,
+            "activeBackend": active_backend,
+            "active_backend": active_backend,
+            "availableDevices": available_devices,
+            "available_devices": available_devices,
             "speed_checking": speed_checking,
             "speedChecking": speed_checking,
-            "activeDevice": active_device(&shell),
+            "activeDevice": active,
             // Windows' tray reports clicks (Linux's open the menu, a Mac's too).
             "canChooseTrayClick": cfg!(windows),
             "trayClick": if settings.tray_click == "panel" { "panel" } else { "window" },
@@ -2584,17 +2944,46 @@ async fn read_log_tail(
 fn metrics_snapshot(shell: State<'_, Arc<Shell>>) -> Value {
     let device_pref = shell.settings.lock().unwrap().effective_device().unwrap_or("auto").to_string();
     let has_npu = has_intel_npu();
-    let speed_checking = shell.measuring.load(Ordering::SeqCst);
+    let has_intel_gpu_hw = has_intel_gpu();
+    let has_vulkan_gpu_hw = has_vulkan_gpu();
+    let active = active_device(&shell);
+    let active_backend = active_backend_for(
+        active.as_deref(),
+        &device_pref,
+        has_npu,
+        has_intel_gpu_hw,
+        has_vulkan_gpu_hw,
+        cfg!(target_os = "macos"),
+    );
+    let uses_openvino = active_backend == "openvino";
+    let available_devices = build_available_devices(
+        has_npu,
+        has_intel_gpu_hw,
+        has_vulkan_gpu_hw,
+        cfg!(target_os = "macos"),
+        &device_pref,
+    );
+    let speed_checking = shell.is_measuring();
     let metrics_snap = shell.metrics.lock().unwrap().snapshot();
     let status_snap = shell.snapshot();
     json!({
         "metrics": metrics_snap,
         "status": status_snap,
-        "activeDevice": active_device(&shell),
+        "activeDevice": active,
         "device_preference": &device_pref,
         "devicePreference": &device_pref,
         "has_npu": has_npu,
         "hasIntelNpu": has_npu,
+        "has_intel_gpu": has_intel_gpu_hw,
+        "hasIntelGpu": has_intel_gpu_hw,
+        "has_vulkan_gpu": has_vulkan_gpu_hw,
+        "hasVulkanGpu": has_vulkan_gpu_hw,
+        "uses_openvino": uses_openvino,
+        "usesOpenVino": uses_openvino,
+        "active_backend": active_backend,
+        "activeBackend": active_backend,
+        "available_devices": available_devices,
+        "availableDevices": available_devices,
         "speed_checking": speed_checking,
         "speedChecking": speed_checking,
         "helpers": {
@@ -2606,16 +2995,24 @@ fn metrics_snapshot(shell: State<'_, Arc<Shell>>) -> Value {
 }
 
 /// Singleflight wrapper around `digup doctor --json` so concurrent callers share one probe instead of spawning
-/// duplicate 15 s subprocesses.
+/// duplicate 15 s subprocesses, while generation-tagging prevents stale results from repopulating `doctor_cache`
+/// after a device switch, benchmark, or retry_failed invalidation.
 fn run_doctor_singleflight(shell: &Arc<Shell>) -> Value {
-    let (slot, is_leader) = {
+    let (start_gen, slot, is_leader) = {
         let mut flight = shell.doctor_flight.lock().unwrap();
-        if let Some(existing) = flight.as_ref() {
-            (existing.clone(), false)
+        let current_gen = shell.doctor_gen.load(Ordering::SeqCst);
+        if let Some((slot_gen, existing)) = flight.as_ref() {
+            if *slot_gen == current_gen {
+                (*slot_gen, existing.clone(), false)
+            } else {
+                let created: DoctorFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
+                *flight = Some((current_gen, created.clone()));
+                (current_gen, created, true)
+            }
         } else {
             let created: DoctorFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
-            *flight = Some(created.clone());
-            (created, true)
+            *flight = Some((current_gen, created.clone()));
+            (current_gen, created, true)
         }
     };
 
@@ -2636,7 +3033,12 @@ fn run_doctor_singleflight(shell: &Arc<Shell>) -> Value {
     impl Drop for FlightReset<'_> {
         fn drop(&mut self) {
             if !self.finished {
-                *self.shell.doctor_flight.lock().unwrap() = None;
+                {
+                    let mut flight = self.shell.doctor_flight.lock().unwrap();
+                    if flight.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, self.slot)) {
+                        *flight = None;
+                    }
+                }
                 let (lock, cv) = &**self.slot;
                 let mut g = lock.lock().unwrap();
                 if g.is_none() {
@@ -2665,9 +3067,17 @@ fn run_doctor_singleflight(shell: &Arc<Shell>) -> Value {
         Err(error) => json!({"error": format!("digup doctor failed: {error}")}),
     };
     if fresh.get("error").is_none() {
-        *shell.doctor_cache.lock().unwrap() = Some((Instant::now(), fresh.clone()));
+        let mut cache = shell.doctor_cache.lock().unwrap();
+        if shell.doctor_gen.load(Ordering::SeqCst) == start_gen {
+            *cache = Some((Instant::now(), fresh.clone()));
+        }
     }
-    *shell.doctor_flight.lock().unwrap() = None;
+    {
+        let mut flight = shell.doctor_flight.lock().unwrap();
+        if flight.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &slot)) {
+            *flight = None;
+        }
+    }
     {
         let (lock, cv) = &*slot;
         *lock.lock().unwrap() = Some(fresh.clone());
@@ -2721,8 +3131,26 @@ fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>, refresh: bool) -> Valu
 
     let device_pref = shell.settings.lock().unwrap().effective_device().unwrap_or("auto").to_string();
     let has_npu = has_intel_npu();
-    let speed_checking = shell.measuring.load(Ordering::SeqCst);
+    let has_intel_gpu_hw = has_intel_gpu();
+    let has_vulkan_gpu_hw = has_vulkan_gpu();
+    let speed_checking = shell.is_measuring();
     let active = active_device(shell);
+    let active_backend = active_backend_for(
+        active.as_deref(),
+        &device_pref,
+        has_npu,
+        has_intel_gpu_hw,
+        has_vulkan_gpu_hw,
+        cfg!(target_os = "macos"),
+    );
+    let uses_openvino = active_backend == "openvino";
+    let available_devices = build_available_devices(
+        has_npu,
+        has_intel_gpu_hw,
+        has_vulkan_gpu_hw,
+        cfg!(target_os = "macos"),
+        &device_pref,
+    );
     let status_snap = shell.snapshot();
     let metrics_snap = shell.metrics.lock().unwrap().snapshot();
     let checks = metrics::build_health_checks(
@@ -2730,6 +3158,8 @@ fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>, refresh: bool) -> Valu
         &doctor,
         &metrics_snap,
         has_npu,
+        has_intel_gpu_hw,
+        speed_checking,
         &device_pref,
         active.as_deref(),
     );
@@ -2740,6 +3170,16 @@ fn build_diagnostics(app: &AppHandle, shell: &Arc<Shell>, refresh: bool) -> Valu
         "devicePreference": &device_pref,
         "has_npu": has_npu,
         "hasIntelNpu": has_npu,
+        "has_intel_gpu": has_intel_gpu_hw,
+        "hasIntelGpu": has_intel_gpu_hw,
+        "has_vulkan_gpu": has_vulkan_gpu_hw,
+        "hasVulkanGpu": has_vulkan_gpu_hw,
+        "uses_openvino": uses_openvino,
+        "usesOpenVino": uses_openvino,
+        "active_backend": active_backend,
+        "activeBackend": active_backend,
+        "available_devices": available_devices,
+        "availableDevices": available_devices,
         "speed_checking": speed_checking,
         "speedChecking": speed_checking,
         "status": status_snap,
@@ -2833,8 +3273,8 @@ async fn export_diagnostics(
                     doc.remove("logs");
                 }
             }
-            let raw = serde_json::to_string_pretty(&snap).map_err(|error| error.to_string())?;
-            metrics::redact_paths(&raw)
+            metrics::redact_value(&mut snap);
+            serde_json::to_string_pretty(&snap).map_err(|error| error.to_string())?
         } else {
             metrics::format_markdown_report_with_options(&snap, include_logs)
         };
@@ -2861,38 +3301,58 @@ async fn open_logs_folder(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Resul
 
 #[tauri::command]
 async fn rerun_speed_check(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
-    if !shell.model_ready() {
+    let _reconfig_serial = shell.reconfig_lock.lock().await;
+    if shell.quitting.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if shell.reconfiguring.load(Ordering::SeqCst) || !shell.model_ready() {
         return Err("Wait for the model download to finish before running a benchmark.".into());
     }
-    if shell.measuring.swap(true, Ordering::SeqCst) {
-        return Err("A benchmark is already running.".into());
-    }
+    let my_gen = {
+        let mut speed = shell.speed.lock().unwrap();
+        if speed.measuring {
+            return Err("A benchmark is already running.".into());
+        }
+        speed.try_claim(true).expect("not measuring")
+    };
+    let mut guard = MeasuringGuard { shell: shell.inner().clone(), app: app.clone(), disarmed: false };
     shell.status.lock().unwrap().measuring = true;
     clear_index_active(&shell);
     changed(&app);
     let stopping = shell.inner().clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         stopping.search.stop();
         stopping.index.stop();
     })
     .await
-    {
-        shell.measuring.store(false, Ordering::SeqCst);
-        shell.status.lock().unwrap().measuring = false;
-        changed(&app);
-        return Err(error.to_string());
-    }
-    if shell.quitting.load(Ordering::SeqCst) {
-        shell.measuring.store(false, Ordering::SeqCst);
-        shell.status.lock().unwrap().measuring = false;
+    .map_err(|error| error.to_string())?;
+    let quitting = shell.quitting.load(Ordering::SeqCst);
+    let reconfiguring = shell.reconfiguring.load(Ordering::SeqCst);
+    let model_ready = shell.model_ready();
+    let gen_matches = shell.speed.lock().unwrap().gen == my_gen;
+    if quitting || reconfiguring || !model_ready || !gen_matches {
+        let outcome = shell
+            .speed
+            .lock()
+            .unwrap()
+            .finish(my_gen, !quitting && !reconfiguring && model_ready);
+        let still_measuring = matches!(outcome, SpeedFinish::Rerun(_));
+        shell.status.lock().unwrap().measuring = still_measuring;
+        guard.disarm();
+        if !quitting {
+            changed(&app);
+        }
+        if let SpeedFinish::Rerun(next_gen) = outcome {
+            spawn_speed_check(&app, false, true, next_gen);
+        }
         return Ok(());
     }
-    let my_gen = shell.speed_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    guard.disarm();
     spawn_speed_check(&app, false, true, my_gen);
     Ok(())
 }
 
-/// Retries a failed or stalled model / Intel NPU runtime download (Setup & Settings).
+/// Retries a failed or stalled model / OpenVINO runtime download (Setup & Settings).
 #[tauri::command]
 async fn retry_model_download(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
     shell.model_rerun.store(false, Ordering::SeqCst);
@@ -2919,14 +3379,29 @@ async fn retry_model_download(app: AppHandle, shell: State<'_, Arc<Shell>>) -> R
 /// Restarts `search-service` and prewarms the query encoder (Settings → Diagnostics recovery action).
 #[tauri::command]
 async fn restart_search_encoder(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    if shell.quitting.load(Ordering::SeqCst) {
+        return Err("DigUp is closing.".into());
+    }
+    if !shell.model_ready() {
+        return Err("Wait for the model download to finish before restarting the encoder.".into());
+    }
+    if shell.is_measuring() || shell.reconfiguring.load(Ordering::SeqCst) {
+        return Err("Wait for the current benchmark or device switch to finish before restarting the encoder.".into());
+    }
     let shell_stop = shell.inner().clone();
     tokio::task::spawn_blocking(move || {
         shell_stop.search.stop();
     })
     .await
     .map_err(|error| error.to_string())?;
-    shell.metrics.lock().unwrap().record_search_event(&json!({"event": "exit"}));
     changed(&app);
+    if shell.quitting.load(Ordering::SeqCst)
+        || !shell.model_ready()
+        || shell.is_measuring()
+        || shell.reconfiguring.load(Ordering::SeqCst)
+    {
+        return Err("Encoder restart cancelled while DigUp is busy.".into());
+    }
     let reply = shell.search.ask(json!({"op": "prewarm"})).await?;
     changed(&app);
     if reply.get("encoder").and_then(Value::as_str) == Some("unavailable") {
@@ -2944,7 +3419,7 @@ async fn restart_search_encoder(app: AppHandle, shell: State<'_, Arc<Shell>>) ->
     Ok(())
 }
 
-/// Restores the global shortcut if Settings closed while `hold_hotkey(true)` was active.
+/// Restores the global shortcut if Settings or Setup closed while `hold_hotkey(true)` was active.
 fn restore_held_hotkey(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
     if shell.hotkey_held.swap(false, Ordering::SeqCst) && shell.shortcut == Method::Grab {
@@ -2973,45 +3448,66 @@ fn hold_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, held: bool) {
     }
 }
 
+/// Compares two accelerator strings semantically by parsed `Shortcut` (so `CommandOrControl+Shift+Space` matches
+/// `Ctrl+Shift+Space` on Windows/Linux and `Cmd+Shift+Space` on macOS).
+fn shortcuts_equal(a: &str, b: &str) -> bool {
+    match (a.parse::<Shortcut>(), b.parse::<Shortcut>()) {
+        (Ok(pa), Ok(pb)) => pa == pb,
+        _ => a == b,
+    }
+}
+
 /// Settings → General: a new shortcut for the panel, where DigUp grabs it itself (Windows, X11; GNOME and KDE keep it in
 /// their own settings). Registers and saves before unregistering the old shortcut, rolling back cleanly if saving fails,
 /// and keeps the tray's `Search…` accelerator in sync.
 #[tauri::command]
-fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> Result<String, String> {
+async fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> Result<String, String> {
     if shell.shortcut != Method::Grab {
         return Err("This desktop keeps the shortcut in its own settings.".into());
     }
+    let new_parsed = hotkey
+        .parse::<Shortcut>()
+        .map_err(|_| format!("{} isn't a valid shortcut.", shortcut_text(&hotkey)))?;
     let old = shell.hotkey();
+    let old_parsed = old.parse::<Shortcut>().ok();
+    let same_shortcut = shortcuts_equal(&hotkey, &old);
     let shortcuts = app.global_shortcut();
-    if hotkey != old {
+    if !same_shortcut {
         shortcuts
-            .register(hotkey.as_str())
+            .register(new_parsed)
             .map_err(|_| format!("{} can't be used: another app may have it.", shortcut_text(&hotkey)))?;
-        let save_result = {
-            let mut settings = shell.settings.lock().unwrap();
-            let prev_saved = std::mem::replace(&mut settings.hotkey, hotkey.clone());
-            match settings.save(&shell.settings_path) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    settings.hotkey = prev_saved;
-                    Err(format!("can't save the settings: {error}"))
-                }
-            }
-        };
+        let new_hotkey = hotkey.clone();
+        let save_result = update_settings(shell.inner(), move |settings| {
+            settings.hotkey = new_hotkey;
+        })
+        .await;
         if let Err(error) = save_result {
-            let _ = shortcuts.unregister(hotkey.as_str());
-            if !shortcuts.is_registered(old.as_str()) {
-                let _ = shortcuts.register(old.as_str());
+            let _ = shortcuts.unregister(new_parsed);
+            if let Some(old_sc) = old_parsed {
+                if !shortcuts.is_registered(old_sc) {
+                    let _ = shortcuts.register(old_sc);
+                }
             }
             return Err(error);
         }
-        if shortcuts.is_registered(old.as_str()) {
-            let _ = shortcuts.unregister(old.as_str());
+        if let Some(old_sc) = old_parsed {
+            if shortcuts.is_registered(old_sc) {
+                let _ = shortcuts.unregister(old_sc);
+            }
         }
-    } else if !shortcuts.is_registered(old.as_str()) {
-        shortcuts
-            .register(old.as_str())
-            .map_err(|_| format!("{} can't be used: another app may have it.", shortcut_text(&old)))?;
+    } else {
+        if !shortcuts.is_registered(new_parsed) {
+            shortcuts
+                .register(new_parsed)
+                .map_err(|_| format!("{} can't be used: another app may have it.", shortcut_text(&hotkey)))?;
+        }
+        if hotkey != old {
+            let new_hotkey = hotkey.clone();
+            update_settings(shell.inner(), move |settings| {
+                settings.hotkey = new_hotkey;
+            })
+            .await?;
+        }
     }
     shell.hotkey_held.store(false, Ordering::SeqCst);
     shell.status.lock().unwrap().hotkey_error = None;
@@ -3024,7 +3520,7 @@ fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> R
 
 /// Settings → General (Windows): listen for the dedicated Copilot key (`Win+Shift+F23`) alongside the regular shortcut.
 #[tauri::command]
-fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+async fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         let prev = shell.settings.lock().unwrap().copilot_key;
@@ -3034,17 +3530,10 @@ fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Re
         } else {
             hotkey::copilot::stop();
         }
-        let save_result = {
-            let mut settings = shell.settings.lock().unwrap();
-            let prev_saved = std::mem::replace(&mut settings.copilot_key, on);
-            match settings.save(&shell.settings_path) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    settings.copilot_key = prev_saved;
-                    Err(format!("can't save the settings: {error}"))
-                }
-            }
-        };
+        let save_result = update_settings(shell.inner(), move |settings| {
+            settings.copilot_key = on;
+        })
+        .await;
         if let Err(error) = save_result {
             if prev {
                 let pressed = app.clone();
@@ -3067,13 +3556,12 @@ fn set_copilot_key(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Re
 /// Settings → Folders: stops searching a folder (and what's skipped inside it); its files leave the index.
 #[tauri::command]
 async fn remove_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
-    {
-        let mut settings = shell.settings.lock().unwrap();
+    update_settings_with_prune(shell.inner(), move |settings| {
         settings.folders.retain(|path| !watcher::same_path(path, &folder));
         settings.skipped.retain(|path| !watcher::path_is_under(path, &folder));
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
-    shell.mark_prune();
+        (true, ())
+    })
+    .await?;
     apply_folders(&app);
     Ok(())
 }
@@ -3136,8 +3624,7 @@ async fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders:
     if folders.is_empty() {
         return turn_off_code(app, shell).await;
     }
-    let removed = {
-        let mut settings = shell.settings.lock().unwrap();
+    update_settings_with_prune(shell.inner(), move |settings| {
         let removed = settings
             .code_folders
             .iter()
@@ -3145,12 +3632,9 @@ async fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders:
         settings.code_folders = folders;
         settings.code_skipped = skipped;
         settings.delete_code_index = false;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-        removed
-    };
-    if removed {
-        shell.mark_prune();
-    }
+        (removed, ())
+    })
+    .await?;
     apply_folders(&app);
     Ok(())
 }
@@ -3165,17 +3649,16 @@ fn choose_code_folders(app: AppHandle) {
 /// Settings → Code: stops searching the code in a folder (its files leave the code index).
 #[tauri::command]
 async fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
-    let off = {
-        let mut settings = shell.settings.lock().unwrap();
+    let off = update_settings_with_prune(shell.inner(), move |settings| {
         settings.code_folders.retain(|path| !watcher::same_path(path, &folder));
         settings.code_skipped.retain(|path| !watcher::path_is_under(path, &folder));
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-        settings.code_folders.is_empty()
-    };
+        let off = settings.code_folders.is_empty();
+        (!off, off)
+    })
+    .await?;
     if off {
         return turn_off_code(app, shell).await;
     }
-    shell.mark_prune();
     apply_folders(&app);
     Ok(())
 }
@@ -3184,25 +3667,27 @@ async fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder
 /// (the search service closes it on hearing there are none; the index helper starts again without it).
 #[tauri::command]
 async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
-    {
-        let mut settings = shell.settings.lock().unwrap();
+    update_settings(shell.inner(), |settings| {
         settings.code_folders.clear();
         settings.code_skipped.clear();
         settings.delete_code_index = true;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
+    })
+    .await?;
     // Synchronously drop the code watcher so no in-flight debounce fires `sync_code` while code search is turning off.
-    let old_code_watcher = shell.code_watcher.lock().unwrap().take();
+    let old_code_watcher = shell.watchers.lock().unwrap().code.take();
     drop(old_code_watcher);
     let gen = shell.folders_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let shell = shell.inner().clone();
     shell.search.set_args(shell.search_args());
     tauri::async_runtime::spawn(async move {
-        if shell.folders_gen.load(Ordering::SeqCst) != gen || !shell.code_folders().is_empty() {
-            return;
+        {
+            let _ipc_guard = shell.folders_ipc_lock.lock().await;
+            if shell.folders_gen.load(Ordering::SeqCst) != gen || !shell.code_folders().is_empty() {
+                return;
+            }
+            let request = folders_request(&shell);
+            let _ = shell.search.ask_if_running(request).await;
         }
-        let request = folders_request(&shell);
-        let _ = shell.search.ask_if_running(request).await;
         // Stop `index-service` only if code search is still turned off (re-enabling code search bumps `folders_gen`).
         let stopping = shell.clone();
         let stopped = tokio::task::spawn_blocking(move || {
@@ -3224,10 +3709,11 @@ async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(
 
 /// Settings → General: what a click on the tray icon does ("window" or "panel").
 #[tauri::command]
-fn set_tray_click(shell: State<'_, Arc<Shell>>, click: String) -> Result<(), String> {
-    let mut settings = shell.settings.lock().unwrap();
-    settings.tray_click = if click == "panel" { click } else { String::new() };
-    settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+async fn set_tray_click(shell: State<'_, Arc<Shell>>, click: String) -> Result<(), String> {
+    update_settings(shell.inner(), move |settings| {
+        settings.tray_click = if click == "panel" { click } else { String::new() };
+    })
+    .await
 }
 
 /// Check for Updates… (the tray, the window's ⋯, Settings): the answer is shown, and an update found is offered.
@@ -3244,28 +3730,29 @@ fn offer_update(app: AppHandle) {
 
 /// Settings → General: "Check for updates automatically".
 #[tauri::command]
-fn set_update_checks(shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
-    let mut settings = shell.settings.lock().unwrap();
-    settings.update_checks_off = !on;
-    settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+async fn set_update_checks(shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    update_settings(shell.inner(), move |settings| {
+        settings.update_checks_off = !on;
+    })
+    .await
 }
 
 /// Settings → Code: the editor code results open in (an editor's id, or "default" for the file's default app).
 #[tauri::command]
-fn set_code_editor(shell: State<'_, Arc<Shell>>, editor: String) -> Result<(), String> {
-    let mut settings = shell.settings.lock().unwrap();
-    settings.code_editor = editor;
-    settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+async fn set_code_editor(shell: State<'_, Arc<Shell>>, editor: String) -> Result<(), String> {
+    update_settings(shell.inner(), move |settings| {
+        settings.code_editor = editor;
+    })
+    .await
 }
 
 /// Settings → Folders: the folders skipped inside the ones searched.
 #[tauri::command]
 async fn set_skipped(app: AppHandle, shell: State<'_, Arc<Shell>>, skipped: Vec<String>) -> Result<(), String> {
-    {
-        let mut settings = shell.settings.lock().unwrap();
+    update_settings(shell.inner(), move |settings| {
         settings.skipped = skipped;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
+    })
+    .await?;
     apply_folders(&app);
     Ok(())
 }
@@ -3274,27 +3761,29 @@ async fn set_skipped(app: AppHandle, shell: State<'_, Arc<Shell>>, skipped: Vec<
 #[tauri::command]
 async fn set_skip_types(app: AppHandle, shell: State<'_, Arc<Shell>>, types: String) -> Result<Vec<String>, String> {
     let list = settings::normalize_skip_types(&types);
-    {
-        let mut settings = shell.settings.lock().unwrap();
-        if settings.skip_types == list {
-            return Ok(list);
+    let list_for_save = list.clone();
+    let changed_flag = update_settings(shell.inner(), move |settings| {
+        if settings.skip_types == list_for_save {
+            return false;
         }
-        settings.skip_types = list.clone();
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        settings.skip_types = list_for_save;
+        true
+    })
+    .await?;
+    if changed_flag {
+        apply_folders(&app);
     }
-    apply_folders(&app);
     Ok(list)
 }
 
 /// Settings → Folders: "Index only at set hours".
 #[tauri::command]
-fn set_index_hours(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool, start: u32, end: u32) -> Result<(), String> {
-    {
-        let mut settings = shell.settings.lock().unwrap();
+async fn set_index_hours(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool, start: u32, end: u32) -> Result<(), String> {
+    update_settings(shell.inner(), move |settings| {
         settings.index_hours_on = on;
         settings.index_hours = hours::Hours { start: start % 1440, end: end % 1440 };
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
+    })
+    .await?;
     held_now(&app);
     Ok(())
 }
@@ -3432,33 +3921,39 @@ impl Drop for ReconfigGuard {
     }
 }
 
-/// Preferred compute device ("auto", "npu", "gpu", or "cpu"): updates settings, refreshes helper env, restarts
-/// running helpers off the main thread while blocking concurrent `run_index`, and re-runs the speed check (without
-/// `--if-needed`) so switching back to `"auto"` re-compares devices and restarts `search-service` on the chosen device.
+fn normalize_device_preference(device: &str) -> Result<String, String> {
+    match device.trim() {
+        "npu" | "intel-gpu" | "gpu" | "cpu" => Ok(device.trim().to_string()),
+        "intel_gpu" | "igpu" | "openvino-gpu" | "ov-gpu" => Ok("intel-gpu".to_string()),
+        "" | "auto" => Ok(String::new()),
+        other => Err(format!("unknown device preference: {other}")),
+    }
+}
+
+/// Preferred compute device ("auto", "npu", "intel-gpu", "gpu", or "cpu"): updates settings, refreshes helper env,
+/// restarts running helpers off the main thread while blocking concurrent `run_index`, and re-runs the speed check
+/// (without `--if-needed`) so switching back to `"auto"` re-compares devices and restarts `search-service` on the
+/// chosen device.
 #[tauri::command]
 async fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, device: String) -> Result<(), String> {
-    let normalized = match device.as_str() {
-        "npu" | "gpu" | "cpu" => device,
-        "" | "auto" => String::new(),
-        other => return Err(format!("unknown device preference: {other}")),
-    };
-    {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.device_preference = normalized.clone();
-        settings.processor_only = normalized == "cpu";
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
-    *shell.doctor_cache.lock().unwrap() = None;
+    let normalized = normalize_device_preference(&device)?;
+    let _reconfig_serial = shell.reconfig_lock.lock().await;
+    let saved_pref = normalized.clone();
+    update_settings(shell.inner(), move |settings| {
+        settings.device_preference = saved_pref.clone();
+        settings.processor_only = saved_pref == "cpu";
+    })
+    .await?;
+    invalidate_doctor_cache(&shell);
     *shell.active_device_cache.lock().unwrap() = None;
     shell.search.set_env(shell.helper_env());
 
-    // Block concurrent `run_index` while old helpers stop and supersede any in-flight speed check via `speed_gen`
-    // (without setting `speed_rerun`, so an aborted check never spawns a premature benchmark during NPU download or
+    // Block concurrent `run_index` while old helpers stop and supersede any in-flight speed check via `SpeedState`
+    // (without setting `rerun`, so an aborted check never spawns a premature benchmark during OpenVINO download or
     // reconfiguration; either `download-model`'s "done" or the branch below triggers the single fresh check).
     shell.reconfiguring.store(true, Ordering::SeqCst);
     let reconfig = ReconfigGuard(shell.inner().clone());
-    shell.speed_rerun.store(false, Ordering::SeqCst);
-    shell.speed_gen.fetch_add(1, Ordering::SeqCst);
+    shell.speed.lock().unwrap().supersede_without_rerun();
     clear_index_active(&shell);
     changed(&app);
     let stopping = shell.inner().clone();
@@ -3470,7 +3965,7 @@ async fn set_device_preference(app: AppHandle, shell: State<'_, Arc<Shell>>, dev
     .map_err(|error| error.to_string())?;
     clear_index_active(&shell);
 
-    if normalized == "npu" || !shell.model_ready() {
+    if matches!(normalized.as_str(), "npu" | "intel-gpu") || !shell.model_ready() {
         shell.device_switch.store(true, Ordering::SeqCst);
         shell.models_changed.store(true, Ordering::SeqCst);
         let checking = json!({"state": "checking"});
@@ -3520,30 +4015,87 @@ fn active_device(shell: &Shell) -> Option<String> {
     device
 }
 
-/// Returns true when `costs.json` already contains a fresh, steady device benchmark matching the current
-/// `effective_device()`, so startup can skip spawning a no-op `digup speed --model --if-needed`.
-fn costs_fresh_for_active_device(shell: &Shell) -> bool {
-    let forced = shell.settings.lock().unwrap().effective_device().map(String::from);
-    let Some(index) = shell.options.index_folder() else { return false };
-    let Ok(data) = std::fs::read(index.join("costs.json")) else { return false };
-    let Ok(json) = serde_json::from_slice::<Value>(&data) else { return false };
-    let Some(speed) = json.get("speed").and_then(Value::as_object) else { return false };
-    if !speed.get("kinds").and_then(Value::as_object).is_some_and(|k| !k.is_empty()) {
-        return false;
+/// Computes `MeasuredCosts.pace` from `costs.json`'s `tallies` and `speed.kinds` (matching `MeasuredCosts.swift` &
+/// `Estimator.swift`), because `pace` is a computed Swift property that is not serialized to `costs.json`.
+fn compute_costs_pace(json: &Value, kinds: &serde_json::Map<String, Value>) -> Option<f64> {
+    const FIELDS: [(&str, f64, f64); 7] = [
+        ("image", 0.12, 20.0),
+        ("screenshot", 0.32, 20.0),
+        ("pdfPage", 0.09, 30.0),
+        ("docChunk", 0.045, 30.0),
+        ("audioSecond", 0.0089, 600.0),
+        ("videoSecond", 0.019, 600.0),
+        ("codeStretch", 0.037, 100.0),
+    ];
+    let tallies = json.get("tallies").and_then(Value::as_object)?;
+    let mut sum = 0.0f64;
+    let mut weights = 0.0f64;
+    for (name, base_cost, enough) in FIELDS {
+        let Some(tally) = tallies.get(name).and_then(Value::as_object) else { continue };
+        let Some(units) = tally.get("units").and_then(Value::as_f64) else { continue };
+        let Some(seconds) = tally.get("seconds").and_then(Value::as_f64) else { continue };
+        if !units.is_finite() || !seconds.is_finite() || units < enough || seconds <= 0.0 {
+            continue;
+        }
+        let raw_factor = kinds.get(name).and_then(Value::as_f64).unwrap_or(1.0);
+        let factor = if raw_factor.is_finite() && raw_factor > 0.0 {
+            raw_factor.clamp(0.1, 500.0)
+        } else {
+            1.0
+        };
+        let expected_cost = base_cost * factor;
+        if expected_cost <= 0.0 {
+            continue;
+        }
+        let ratio = (seconds / units) / expected_cost;
+        if !ratio.is_finite() || ratio <= 0.0 {
+            continue;
+        }
+        sum += seconds * ratio.ln();
+        weights += seconds;
     }
+    if weights <= 0.0 {
+        return None;
+    }
+    let val = (sum / weights).exp();
+    val.is_finite().then_some(val)
+}
+
+fn costs_json_is_fresh(
+    json: &Value,
+    forced: Option<&str>,
+    has_npu: bool,
+    has_intel_gpu: bool,
+    has_vulkan_gpu: bool,
+    is_macos: bool,
+) -> bool {
+    let Some(speed) = json.get("speed").and_then(Value::as_object) else { return false };
+    let Some(kinds) = speed.get("kinds").and_then(Value::as_object).filter(|k| !k.is_empty()) else {
+        return false;
+    };
     let Some(recorded_device) = speed.get("device").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return false;
     };
     let checks = speed.get("checks").and_then(Value::as_u64).unwrap_or(1);
     let doubtful = speed.get("doubtful").and_then(Value::as_bool).unwrap_or(false);
-    let pace_low = json.get("pace").and_then(Value::as_f64).is_some_and(|p| p < 0.25);
+    let pace_low = compute_costs_pace(json, kinds)
+        .or_else(|| json.get("pace").and_then(Value::as_f64))
+        .is_some_and(|p| p < 0.25);
     if checks < 3 && (doubtful || pace_low) {
         return false;
     }
+    let npu_runtime_ok = speed.get("npuRuntime").and_then(Value::as_str) == Some(EXPECTED_OPENVINO_RUNTIME);
+    let igpu_runtime_ok = speed.get("intelGpuRuntime").and_then(Value::as_str) == Some(EXPECTED_OPENVINO_RUNTIME);
     let recorded_forced = speed.get("forced").and_then(Value::as_bool).unwrap_or(false);
-    match forced.as_deref() {
+    match forced {
         Some(dev) => {
             if recorded_device != dev {
+                return false;
+            }
+            if dev == "npu" && !npu_runtime_ok {
+                return false;
+            }
+            if dev == "intel-gpu" && !igpu_runtime_ok {
                 return false;
             }
         }
@@ -3551,12 +4103,49 @@ fn costs_fresh_for_active_device(shell: &Shell) -> bool {
             if recorded_forced {
                 return false;
             }
-            if has_intel_npu() && speed.get("npuChecked").and_then(Value::as_bool) != Some(true) {
+            if has_npu
+                && (speed.get("npuChecked").and_then(Value::as_bool) != Some(true) || !npu_runtime_ok)
+            {
+                return false;
+            }
+            if has_intel_gpu
+                && (speed.get("intelGpuChecked").and_then(Value::as_bool) != Some(true) || !igpu_runtime_ok)
+            {
+                return false;
+            }
+            // Machines upgrading from legacy Vulkan-on-Intel-iGPU automatically re-benchmark on OpenVINO/CPU.
+            if !is_macos && recorded_device == "gpu" && !has_vulkan_gpu {
                 return false;
             }
         }
     }
     true
+}
+
+/// Returns true when `costs.json` already contains a fresh, steady device benchmark matching the current
+/// `effective_device()`, so startup can skip spawning a no-op `digup speed --model --if-needed`.
+fn costs_fresh_for_active_device(shell: &Shell) -> bool {
+    let forced = shell.settings.lock().unwrap().effective_device().map(String::from);
+    let Some(index) = shell.options.index_folder() else { return false };
+    let Ok(data) = std::fs::read(index.join("costs.json")) else { return false };
+    let Ok(json) = serde_json::from_slice::<Value>(&data) else { return false };
+    costs_json_is_fresh(
+        &json,
+        forced.as_deref(),
+        has_intel_npu(),
+        has_intel_gpu(),
+        has_vulkan_gpu(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn parse_hw_env_override(var: &str) -> Option<bool> {
+    let value = std::env::var(var).ok()?;
+    let trimmed = value.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(!matches!(trimmed.as_str(), "0" | "false" | "off" | "no"))
 }
 
 /// Whether this computer has an Intel NPU (Intel AI Boost) on Linux or Windows (cached for process lifetime).
@@ -3565,16 +4154,272 @@ fn has_intel_npu() -> bool {
     *DETECTED.get_or_init(detect_intel_npu)
 }
 
-fn detect_intel_npu() -> bool {
-    if let Ok(value) = std::env::var("DIGUP_INTEL_NPU") {
-        let trimmed = value.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            return !matches!(trimmed.as_str(), "0" | "false" | "off" | "no");
+/// Whether this computer has an Intel GPU (iGPU/Arc) routed to OpenVINO on Linux or Windows (cached for process lifetime).
+fn has_intel_gpu() -> bool {
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(detect_intel_gpu)
+}
+
+/// Whether this computer has a non-Intel discrete/integrated Vulkan GPU (NVIDIA or AMD) on Linux or Windows.
+fn has_vulkan_gpu() -> bool {
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(detect_vulkan_gpu)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_pci_display_linux(
+    pci_root: &Path,
+    dri_root: &Path,
+    vendors: &[&str],
+    require_render_rw: bool,
+    check_rw: impl Fn(&Path) -> bool,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(pci_root) else { return false };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dev_dir in dirs {
+        let vendor = std::fs::read_to_string(dev_dir.join("vendor")).unwrap_or_default();
+        let vendor = vendor.trim();
+        if !vendors.iter().any(|v| vendor.eq_ignore_ascii_case(v)) {
+            continue;
         }
+        let class = std::fs::read_to_string(dev_dir.join("class")).unwrap_or_default();
+        if !class.trim().to_ascii_lowercase().starts_with("0x03") {
+            continue;
+        }
+        if !require_render_rw {
+            return true;
+        }
+        let Ok(drm_entries) = std::fs::read_dir(dev_dir.join("drm")) else { continue };
+        for drm in drm_entries.flatten() {
+            let name = drm.file_name();
+            if name.to_string_lossy().starts_with("renderD") {
+                if check_rw(&dri_root.join(name)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_path_rw(path: &Path) -> bool {
+    use std::ffi::CString;
+    let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else { return false };
+    // SAFETY: `cpath` is a valid NUL-terminated path string.
+    unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+}
+
+#[cfg(windows)]
+unsafe fn read_reg_sz(hkey: windows_sys::Win32::System::Registry::HKEY, name_utf16: &[u16]) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegQueryValueExW, REG_SZ};
+    let mut val_type: u32 = 0;
+    let mut bytes: u32 = 0;
+    let st = RegQueryValueExW(
+        hkey,
+        name_utf16.as_ptr(),
+        std::ptr::null(),
+        &mut val_type,
+        std::ptr::null_mut(),
+        &mut bytes,
+    );
+    if st != ERROR_SUCCESS || val_type != REG_SZ || bytes < 2 || bytes > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+    let mut len = (buf.len() * 2) as u32;
+    let st = RegQueryValueExW(
+        hkey,
+        name_utf16.as_ptr(),
+        std::ptr::null(),
+        &mut val_type,
+        buf.as_mut_ptr().cast::<u8>(),
+        &mut len,
+    );
+    if st != ERROR_SUCCESS || val_type != REG_SZ {
+        return None;
+    }
+    let u16_len = ((len as usize) / 2).min(buf.len());
+    let trimmed = &buf[..u16_len];
+    let end = trimmed.iter().position(|&c| c == 0).unwrap_or(trimmed.len());
+    Some(String::from_utf16_lossy(&trimmed[..end]))
+}
+
+#[cfg(windows)]
+fn has_active_display_pci_vendor(vendor_prefixes: &[&str]) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    const DISPLAY_CLASS_GUID: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+    unsafe fn has_active_display_instance(dev_key: HKEY) -> bool {
+        let control_name: Vec<u16> = "Control\0".encode_utf16().collect();
+        let class_guid_name: Vec<u16> = "ClassGUID\0".encode_utf16().collect();
+        let service_name: Vec<u16> = "Service\0".encode_utf16().collect();
+        let mut inst_idx = 0u32;
+        let mut inst_buf = [0u16; 256];
+        loop {
+            let mut len = inst_buf.len() as u32;
+            let st = RegEnumKeyExW(
+                dev_key,
+                inst_idx,
+                inst_buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if st == ERROR_NO_MORE_ITEMS {
+                return false;
+            }
+            inst_idx += 1;
+            if st == ERROR_MORE_DATA {
+                continue;
+            }
+            if st != ERROR_SUCCESS {
+                return false;
+            }
+            let mut inst_w: Vec<u16> = inst_buf[..len as usize].to_vec();
+            inst_w.push(0);
+            let mut inst_key: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(dev_key, inst_w.as_ptr(), 0, KEY_READ, &mut inst_key) == ERROR_SUCCESS
+                && !inst_key.is_null()
+            {
+                let mut ctrl_key: HKEY = std::ptr::null_mut();
+                let active = RegOpenKeyExW(inst_key, control_name.as_ptr(), 0, KEY_READ, &mut ctrl_key)
+                    == ERROR_SUCCESS
+                    && !ctrl_key.is_null();
+                if !ctrl_key.is_null() {
+                    RegCloseKey(ctrl_key);
+                }
+                let matched = if active {
+                    let is_display = read_reg_sz(inst_key, &class_guid_name)
+                        .is_some_and(|guid| guid.trim().eq_ignore_ascii_case(DISPLAY_CLASS_GUID));
+                    let is_basic_display = read_reg_sz(inst_key, &service_name)
+                        .is_some_and(|svc| svc.trim().eq_ignore_ascii_case("BasicDisplay"));
+                    is_display && !is_basic_display
+                } else {
+                    false
+                };
+                RegCloseKey(inst_key);
+                if matched {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\PCI\0".encode_utf16().collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if opened != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+    let mut found = false;
+    let mut index = 0u32;
+    let mut buf = [0u16; 256];
+    loop {
+        let mut len = buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        index += 1;
+        if status == ERROR_MORE_DATA {
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_uppercase();
+        if vendor_prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            let mut dev_w: Vec<u16> = buf[..len as usize].to_vec();
+            dev_w.push(0);
+            let mut dev_key: HKEY = std::ptr::null_mut();
+            unsafe {
+                if RegOpenKeyExW(hkey, dev_w.as_ptr(), 0, KEY_READ, &mut dev_key) == ERROR_SUCCESS
+                    && !dev_key.is_null()
+                {
+                    found = has_active_display_instance(dev_key);
+                    RegCloseKey(dev_key);
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    }
+    unsafe { RegCloseKey(hkey) };
+    found
+}
+
+fn detect_intel_gpu() -> bool {
+    if let Some(override_val) = parse_hw_env_override("DIGUP_INTEL_GPU") {
+        return override_val;
     }
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
+        detect_pci_display_linux(
+            Path::new("/sys/bus/pci/devices"),
+            Path::new("/dev/dri"),
+            &["0x8086"],
+            true,
+            linux_path_rw,
+        )
+    }
+    #[cfg(windows)]
+    {
+        has_active_display_pci_vendor(&["VEN_8086&DEV_"])
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
+fn detect_vulkan_gpu() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        detect_pci_display_linux(
+            Path::new("/sys/bus/pci/devices"),
+            Path::new("/dev/dri"),
+            &["0x10de", "0x1002"],
+            false,
+            linux_path_rw,
+        )
+    }
+    #[cfg(windows)]
+    {
+        has_active_display_pci_vendor(&["VEN_10DE&DEV_", "VEN_1002&DEV_"])
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
+fn detect_intel_npu() -> bool {
+    if let Some(override_val) = parse_hw_env_override("DIGUP_INTEL_NPU") {
+        return override_val;
+    }
+    #[cfg(target_os = "linux")]
+    {
         if let Ok(entries) = std::fs::read_dir("/sys/class/accel") {
             for entry in entries.flatten() {
                 let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).unwrap_or_default();
@@ -3587,11 +4432,8 @@ fn detect_intel_npu() -> bool {
                 }
                 // Match IntelNPU.swift: require `/dev/accel/<entry>` to exist AND be readable+writable by this user.
                 let dev_node = Path::new("/dev/accel").join(entry.file_name());
-                if let Ok(cpath) = CString::new(dev_node.to_string_lossy().as_bytes()) {
-                    // SAFETY: `cpath` is a valid NUL-terminated path string.
-                    if unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) } == 0 {
-                        return true;
-                    }
+                if linux_path_rw(&dev_node) {
+                    return true;
                 }
             }
         }
@@ -3716,12 +4558,11 @@ fn detect_intel_npu() -> bool {
 }
 
 #[tauri::command]
-fn set_center_panel(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
-    {
-        let mut settings = shell.settings.lock().unwrap();
+async fn set_center_panel(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    update_settings(shell.inner(), move |settings| {
         settings.center_panel = on;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
+    })
+    .await?;
     later(&app, remake_panel);
     Ok(())
 }
@@ -3815,7 +4656,7 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
                 set_paused(app, true, Some(until));
             }
             "settings" => later(app, |app| {
-                let _ = show_settings(app);
+                let _ = show_settings(app, None);
             }),
             "update" => updates::offer(app),
             "check" => {
@@ -3958,13 +4799,80 @@ fn set_paused(app: &AppHandle, paused: bool, paused_until: Option<u64>) {
     }
 }
 
+/// Spawns a single dedicated worker thread serializing all tray menu diffs, Linux D-Bus `tray_host_present` checks,
+/// tray icon redraws, and `"state"` event emits so concurrent callers never interleave or block Tokio/UI threads.
+pub(crate) fn start_ui_worker(app: &AppHandle, shell: &Arc<Shell>) {
+    let mut slot = shell.ui_tx.lock().unwrap();
+    if slot.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<UiUpdate>();
+    *slot = Some(tx);
+    drop(slot);
+    let worker_app = app.clone();
+    let worker_shell = shell.clone();
+    let _ = std::thread::Builder::new().name("digup-ui-sync".into()).spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let mut latest = first;
+            let mut shutdown = matches!(latest, UiUpdate::Shutdown);
+            while !shutdown {
+                match rx.try_recv() {
+                    Ok(UiUpdate::Shutdown) => {
+                        shutdown = true;
+                        break;
+                    }
+                    Ok(UiUpdate::Changed) if matches!(latest, UiUpdate::Changed) => continue,
+                    Ok(other) => {
+                        apply_ui_update(&worker_app, &worker_shell, latest);
+                        latest = other;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if shutdown {
+                return;
+            }
+            apply_ui_update(&worker_app, &worker_shell, latest);
+        }
+    });
+}
+
+fn dispatch_ui_update(app: &AppHandle, update: UiUpdate) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let fallback = {
+        let mut slot = shell.ui_tx.lock().unwrap();
+        match slot.as_ref() {
+            Some(tx) => match tx.send(update) {
+                Ok(()) => None,
+                Err(std::sync::mpsc::SendError(unsent)) => {
+                    *slot = None;
+                    Some(unsent)
+                }
+            },
+            None => Some(update),
+        }
+    };
+    if let Some(unsent) = fallback {
+        apply_ui_update(app, &shell, unsent);
+    }
+}
+
+fn apply_ui_update(app: &AppHandle, shell: &Arc<Shell>, update: UiUpdate) {
+    match update {
+        UiUpdate::Shutdown => {}
+        UiUpdate::StatusOverride(text) => {
+            if let Some(status) = shell.status_item.lock().unwrap().as_ref() {
+                let _ = status.set_text(&text);
+            }
+            shell.tray_menu_state.lock().unwrap().status_text = text;
+        }
+        UiUpdate::Changed => apply_changed(app, shell),
+    }
+}
+
 /// A problem to see in the tray's first line (the shortcut is taken…), until indexing next has news.
 fn set_status(app: &AppHandle, text: &str) {
-    let shell = app.state::<Arc<Shell>>();
-    if let Some(status) = shell.status_item.lock().unwrap().as_ref() {
-        let _ = status.set_text(text);
-    }
-    shell.tray_menu_state.lock().unwrap().status_text = text.to_string();
+    dispatch_ui_update(app, UiUpdate::StatusOverride(text.to_string()));
 }
 
 /// Coalesced version of `changed()` for high-frequency indexing/download progress bursts (~120 ms throttle with a
@@ -3991,7 +4899,7 @@ fn changed_coalesced(app: &AppHandle) {
         }
     };
     if emit_now {
-        changed_inner(app);
+        dispatch_ui_update(app, UiUpdate::Changed);
     } else if let Some(delay) = schedule_delay {
         let delayed_app = app.clone();
         let delayed_shell = shell;
@@ -4003,7 +4911,7 @@ fn changed_coalesced(app: &AppHandle) {
                 state.last_sent = Some(Instant::now());
             }
             if !delayed_shell.quitting.load(Ordering::SeqCst) {
-                changed_inner(&delayed_app);
+                dispatch_ui_update(&delayed_app, UiUpdate::Changed);
             }
         });
     }
@@ -4017,11 +4925,13 @@ fn changed(app: &AppHandle) {
         state.last_sent = Some(Instant::now());
         state.scheduled = false;
     }
-    changed_inner(app);
+    dispatch_ui_update(app, UiUpdate::Changed);
 }
 
-fn changed_inner(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>().inner().clone();
+fn apply_changed(app: &AppHandle, shell: &Arc<Shell>) {
+    if shell.quitting.load(Ordering::SeqCst) {
+        return;
+    }
     let snapshot = shell.snapshot();
     let folders = {
         let settings = shell.settings.lock().unwrap();
@@ -4115,7 +5025,7 @@ fn changed_inner(app: &AppHandle) {
             let _ = item.set_enabled(timed_pause_enabled);
         }
     }
-    update_line(app, &shell);
+    update_line(app, shell);
 
     // Compute tray icon diff, DROP `tray_visual` lock BEFORE D-Bus / `set_icon`, and redraw via `tray_icon::for_status`.
     let (visual, progress) = TrayVisual::from_snapshot(&snapshot);
@@ -4123,7 +5033,7 @@ fn changed_inner(app: &AppHandle) {
         let shown = shell.tray_visual.lock().unwrap();
         shown.is_some() && *shown != Some(visual)
     };
-    if needs_redraw && tray_host_present(&shell) {
+    if needs_redraw && tray_host_present(shell) {
         if let Some(tray) = app.tray_by_id("digup") {
             let img = tray_icon::for_status(visual.paused, visual.held, visual.error, progress, visual.update);
             if tray.set_icon(Some(img)).is_ok() {
@@ -4221,13 +5131,27 @@ fn index_event(app: &AppHandle, event: Value) {
     if cfg!(debug_assertions) {
         println!("index: {event}");
     }
-    {
+    let prune_cleared = {
         let shell = app.state::<Arc<Shell>>();
-        if let Some(generation) = event.get("prune_gen").and_then(Value::as_u64) {
-            shell.complete_prune(generation);
-        }
+        let cleared = event
+            .get("prune_gen")
+            .and_then(Value::as_u64)
+            .is_some_and(|generation| shell.complete_prune(generation));
         shell.status.lock().unwrap().apply(&event);
         shell.metrics.lock().unwrap().record_index_event(&event);
+        cleared
+    };
+    if prune_cleared {
+        let bg_shell = app.state::<Arc<Shell>>().inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if !bg_shell.needs_prune() && bg_shell.settings.lock().unwrap().needs_prune {
+                let _ = bg_shell.update_settings_sync(|settings| {
+                    if !bg_shell.needs_prune() {
+                        settings.needs_prune = false;
+                    }
+                });
+            }
+        });
     }
     let kind = event["event"].as_str().unwrap_or_default();
     match kind {
@@ -4329,6 +5253,15 @@ fn index_ended(app: &AppHandle, event: &Value) {
     }
 }
 
+fn default_openvino_hardware_label(has_npu: bool, has_intel_gpu: bool) -> &'static str {
+    match (has_npu, has_intel_gpu) {
+        (true, true) => "Intel NPU & GPU",
+        (true, false) => "Intel NPU",
+        (false, true) => "Intel GPU",
+        (false, false) => "OpenVINO",
+    }
+}
+
 fn model_event(app: &AppHandle, event: Value) {
     let kind = event["event"].as_str().unwrap_or_default();
     if cfg!(debug_assertions) && kind != "progress" {
@@ -4348,9 +5281,22 @@ fn model_event(app: &AppHandle, event: Value) {
             *shell.models_size_cache.lock().unwrap() = None;
             json!({"state": "downloading", "from": event["from"], "bytes": before["bytes"], "total": before["total"]})
         }
-        "npu_setup" => {
+        "npu_setup" | "openvino_setup" => {
             shell.models_changed.store(true, Ordering::SeqCst);
-            json!({"state": "npu_setup", "stage": event["stage"]})
+            let hardware = event["hardware"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_openvino_hardware_label(has_intel_npu(), has_intel_gpu()));
+            let mut obj = json!({
+                "state": kind,
+                "stage": event["stage"],
+                "hardware": hardware,
+            });
+            if let Some(msg) = event["message"].as_str().filter(|s| !s.is_empty()) {
+                obj["message"] = json!(msg);
+            }
+            obj
         }
         "verifying" => json!({"state": "checking", "bytes": before["bytes"], "total": before["total"]}),
         "waiting" => json!({"state": "waiting"}),
@@ -4407,8 +5353,8 @@ fn model_event(app: &AppHandle, event: Value) {
         let ready_app = app.clone();
         let ready_shell = shell.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            // Only stop `search-service` if models/NPU actually downloaded/changed or the encoder latched unavailable;
-            // on a warm normal startup where models were already verified intact, keep `search-service` warm!
+            // Only stop `search-service` if models/OpenVINO actually downloaded/changed or the encoder latched
+            // unavailable; on a warm normal startup where models were already verified intact, keep `search-service` warm!
             if (did_change || encoder_unavailable) && !ready_shell.quitting.load(Ordering::SeqCst) {
                 ready_shell.search.stop();
             }
@@ -4419,8 +5365,8 @@ fn model_event(app: &AppHandle, event: Value) {
     }
 }
 
-/// Claims the `measuring` flag and spawns the speed check (`digup speed --model`); skips the check cleanly on startup
-/// when `costs.json` already has a fresh benchmark matching the active device.
+/// Claims `SpeedState::measuring` atomically and spawns the speed check (`digup speed --model`); skips the check
+/// cleanly on startup when `costs.json` already has a fresh benchmark matching the active device.
 fn trigger_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     if shell.quitting.load(Ordering::SeqCst) {
@@ -4434,20 +5380,15 @@ fn trigger_speed_check(app: &AppHandle, wait_quiet: bool, force: bool) {
     if !force && costs_fresh_for_active_device(&shell) {
         return run_index(app);
     }
-    if shell.measuring.swap(true, Ordering::SeqCst) {
-        if force {
-            shell.speed_rerun.store(true, Ordering::SeqCst);
-            shell.speed_gen.fetch_add(1, Ordering::SeqCst);
-        }
+    let Some(my_gen) = shell.speed.lock().unwrap().try_claim(force) else {
         return;
-    }
-    let my_gen = shell.speed_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    };
     shell.status.lock().unwrap().measuring = true;
     changed(app);
     spawn_speed_check(app, wait_quiet, force, my_gen);
 }
 
-/// RAII guard guaranteeing `measuring` is always cleared even on early return or panic inside `spawn_speed_check`.
+/// RAII guard guaranteeing `SpeedState::measuring` is always cleared even on early return or panic.
 struct MeasuringGuard {
     shell: Arc<Shell>,
     app: AppHandle,
@@ -4463,7 +5404,7 @@ impl MeasuringGuard {
 impl Drop for MeasuringGuard {
     fn drop(&mut self) {
         if !self.disarmed {
-            self.shell.measuring.store(false, Ordering::SeqCst);
+            self.shell.speed.lock().unwrap().abort();
             self.shell.status.lock().unwrap().measuring = false;
             if !self.shell.quitting.load(Ordering::SeqCst) {
                 changed(&self.app);
@@ -4472,8 +5413,9 @@ impl Drop for MeasuringGuard {
     }
 }
 
-/// Runs `digup speed --model` on a worker thread with a 240 s timeout and generation-based cancellation on
-/// quit/device-switch. Callers must already hold `shell.measuring == true`.
+/// Runs `digup speed --model` on a worker thread with a 480 s timeout (allowing first-time OpenVINO NPU + Intel GPU
+/// kernel compilation plus optional Vulkan/CPU benchmarking) and generation-based cancellation on quit/device-switch.
+/// Callers must already hold `shell.speed.measuring == true`.
 fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool, my_gen: u64) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let app = app.clone();
@@ -4487,7 +5429,7 @@ fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool, my_gen: u64
             if shell.quitting.load(Ordering::SeqCst) {
                 return;
             }
-            if shell.speed_gen.load(Ordering::SeqCst) != my_gen {
+            if shell.speed.lock().unwrap().gen != my_gen {
                 superseded = true;
                 break;
             }
@@ -4496,7 +5438,7 @@ fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool, my_gen: u64
         if shell.quitting.load(Ordering::SeqCst) {
             return;
         }
-        if shell.speed_gen.load(Ordering::SeqCst) != my_gen {
+        if shell.speed.lock().unwrap().gen != my_gen {
             superseded = true;
         }
 
@@ -4521,14 +5463,14 @@ fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool, my_gen: u64
             let cancel_shell = shell.clone();
             let run_result = helper::run_cancellable_with_timeout(
                 command,
-                Duration::from_secs(240),
+                Duration::from_secs(480),
                 move || {
                     cancel_shell.quitting.load(Ordering::SeqCst)
-                        || cancel_shell.speed_gen.load(Ordering::SeqCst) != my_gen
+                        || cancel_shell.speed.lock().unwrap().gen != my_gen
                 },
                 stderr_log,
             );
-            if shell.speed_gen.load(Ordering::SeqCst) != my_gen {
+            if shell.speed.lock().unwrap().gen != my_gen {
                 superseded = true;
             }
             if !superseded {
@@ -4547,11 +5489,11 @@ fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool, my_gen: u64
                 if cfg!(debug_assertions) {
                     println!("speed: {reply}");
                 }
-                *shell.doctor_cache.lock().unwrap() = None;
+                invalidate_doctor_cache(&shell);
                 *shell.active_device_cache.lock().unwrap() = None;
                 let device_after = active_device(&shell);
                 // Restart `search-service` if `costs.json`'s chosen device changed or a fresh measurement updated it so
-                // semantic search uses the same device/encoder source as `index-service` (e.g. Intel NPU on first launch).
+                // semantic search uses the same device/encoder source as `index-service` (e.g. Intel NPU / Intel GPU).
                 if !shell.quitting.load(Ordering::SeqCst) && (device_after != device_before || reply["measured"] == true) {
                     shell.search.stop();
                 }
@@ -4559,20 +5501,27 @@ fn spawn_speed_check(app: &AppHandle, wait_quiet: bool, force: bool, my_gen: u64
             }
         }
 
-        shell.measuring.store(false, Ordering::SeqCst);
-        shell.status.lock().unwrap().measuring = false;
+        let quitting = shell.quitting.load(Ordering::SeqCst);
+        let outcome = shell.speed.lock().unwrap().finish(my_gen, !quitting);
+        let still_measuring = matches!(outcome, SpeedFinish::Rerun(_));
+        shell.status.lock().unwrap().measuring = still_measuring;
         guard.disarm();
         if let Some(reply) = completed_reply {
             let _ = app.emit("speed", reply);
         }
         changed(&app);
-        if shell.quitting.load(Ordering::SeqCst) {
+        if quitting {
             return;
         }
-        if shell.speed_rerun.swap(false, Ordering::SeqCst) {
-            trigger_speed_check(&app, false, true);
-        } else if !superseded && !shell.reconfiguring.load(Ordering::SeqCst) {
-            run_index(&app);
+        match outcome {
+            SpeedFinish::Rerun(next_gen) => {
+                spawn_speed_check(&app, false, true, next_gen);
+            }
+            SpeedFinish::Done { superseded: final_superseded } => {
+                if !superseded && !final_superseded && !shell.reconfiguring.load(Ordering::SeqCst) {
+                    run_index(&app);
+                }
+            }
         }
     });
 }
@@ -4727,5 +5676,174 @@ mod tests {
         assert_eq!(got, vec!["line 16", "line 17", "line 18", "line 19", "line 20"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_state_atomically_handles_claim_rerun_and_supersede() {
+        let mut s = super::SpeedState::default();
+        let g1 = s.try_claim(false).expect("first claim succeeds");
+        assert!(s.measuring);
+        // Second forced claim while measuring schedules rerun and bumps gen without losing wakeup.
+        assert_eq!(s.try_claim(true), None);
+        assert!(s.rerun);
+        assert_ne!(s.gen, g1);
+
+        // Finishing g1 transitions directly into rerun generation while keeping `measuring == true`.
+        let out = s.finish(g1, true);
+        let g2 = match out {
+            super::SpeedFinish::Rerun(next) => next,
+            other => panic!("expected Rerun, got {other:?}"),
+        };
+        assert!(s.measuring);
+        assert!(!s.rerun);
+
+        // Supersede without rerun (device switch) cancels g2 without requesting a rerun.
+        s.supersede_without_rerun();
+        assert_eq!(s.finish(g2, true), super::SpeedFinish::Done { superseded: true });
+        assert!(!s.measuring);
+    }
+
+    #[test]
+    fn costs_json_freshness_validates_pace_openvino_runtimes_and_stale_vulkan() {
+        let fresh_openvino = json!({
+            "speed": {
+                "device": "intel-gpu",
+                "kinds": {"image": 2.0},
+                "checks": 1,
+                "doubtful": false,
+                "forced": false,
+                "npuChecked": true,
+                "npuRuntime": super::EXPECTED_OPENVINO_RUNTIME,
+                "intelGpuChecked": true,
+                "intelGpuRuntime": super::EXPECTED_OPENVINO_RUNTIME
+            }
+        });
+        assert!(super::costs_json_is_fresh(&fresh_openvino, None, true, true, false, false));
+
+        // Stale OpenVINO runtime forces re-check.
+        let stale_runtime = json!({
+            "speed": {
+                "device": "intel-gpu",
+                "kinds": {"image": 2.0},
+                "checks": 1,
+                "intelGpuChecked": true,
+                "intelGpuRuntime": "openvino-intel-npu-v1"
+            }
+        });
+        assert!(!super::costs_json_is_fresh(&stale_runtime, None, false, true, false, false));
+        assert!(!super::costs_json_is_fresh(&stale_runtime, Some("intel-gpu"), false, true, false, false));
+
+        // Computed pace < 0.25 with checks < 3 triggers re-check even though `pace` isn't serialized in JSON.
+        // Expected image cost = 0.12 * 10.0 = 1.2s; measured = 3.0s / 30 units = 0.1s -> ratio = 0.083 (< 0.25).
+        let fast_real_indexing = json!({
+            "tallies": {"image": {"units": 30.0, "seconds": 3.0}},
+            "speed": {
+                "device": "cpu",
+                "kinds": {"image": 10.0},
+                "checks": 1,
+                "doubtful": false
+            }
+        });
+        assert!(!super::costs_json_is_fresh(&fast_real_indexing, None, false, false, false, false));
+
+        // Legacy Vulkan `gpu` on an Intel-iGPU-only PC (no NVIDIA/AMD Vulkan GPU) triggers re-benchmark.
+        let legacy_intel_vk = json!({
+            "speed": {
+                "device": "gpu",
+                "kinds": {"image": 1.0},
+                "checks": 3,
+                "intelGpuChecked": true,
+                "intelGpuRuntime": super::EXPECTED_OPENVINO_RUNTIME
+            }
+        });
+        assert!(!super::costs_json_is_fresh(&legacy_intel_vk, None, false, true, false, false));
+        // On a machine WITH an NVIDIA/AMD Vulkan GPU, `device: "gpu"` stays fresh.
+        assert!(super::costs_json_is_fresh(&legacy_intel_vk, None, false, true, true, false));
+    }
+
+    #[test]
+    fn device_backend_available_devices_and_preference_normalization() {
+        assert_eq!(super::normalize_device_preference("intel-gpu").unwrap(), "intel-gpu");
+        assert_eq!(super::normalize_device_preference("igpu").unwrap(), "intel-gpu");
+        assert_eq!(super::normalize_device_preference("auto").unwrap(), "");
+        assert!(super::normalize_device_preference("tpu").is_err());
+
+        assert_eq!(super::active_backend_for(Some("intel-gpu"), "auto", false, true, false, false), "openvino");
+        assert_eq!(super::active_backend_for(Some("npu"), "auto", true, false, false, false), "openvino");
+        assert_eq!(super::active_backend_for(Some("gpu"), "auto", false, false, true, false), "vulkan");
+        assert_eq!(super::active_backend_for(Some("gpu"), "auto", false, false, false, true), "metal");
+        assert_eq!(super::active_backend_for(Some("cpu"), "cpu", false, true, false, false), "cpu");
+
+        assert!(super::setup_uses_openvino(None, false, true));
+        assert!(!super::setup_uses_openvino(Some("cpu"), false, true));
+        assert!(super::setup_uses_openvino(Some("intel-gpu"), false, false));
+
+        let devs = super::build_available_devices(true, true, true, false, "auto");
+        let ids: Vec<&str> = devs.iter().map(|d| d["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["auto", "npu", "intel-gpu", "gpu", "cpu"]);
+
+        let igpu_only = super::build_available_devices(false, true, false, false, "auto");
+        let ids2: Vec<&str> = igpu_only.iter().map(|d| d["id"].as_str().unwrap()).collect();
+        assert_eq!(ids2, vec!["auto", "intel-gpu", "cpu"]);
+    }
+
+    #[test]
+    fn detect_pci_display_linux_distinguishes_intel_gpu_and_vulkan_gpus() {
+        let base = std::env::temp_dir().join(format!("digup-pci-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pci = base.join("pci");
+        let dri = base.join("dri");
+        let intel = pci.join("0000_00_02.0");
+        let intel_drm = intel.join("drm");
+        std::fs::create_dir_all(&intel_drm).unwrap();
+        std::fs::write(intel.join("vendor"), "0x8086\n").unwrap();
+        std::fs::write(intel.join("class"), "0x030000\n").unwrap();
+        std::fs::write(intel_drm.join("renderD128"), "").unwrap();
+
+        assert!(super::detect_pci_display_linux(&pci, &dri, &["0x8086"], true, |p| p.ends_with("renderD128")));
+        // Denied renderD128 permission -> false for Intel GPU.
+        assert!(!super::detect_pci_display_linux(&pci, &dri, &["0x8086"], true, |_| false));
+        // Intel GPU must not match NVIDIA/AMD Vulkan check.
+        assert!(!super::detect_pci_display_linux(&pci, &dri, &["0x10de", "0x1002"], false, |_| true));
+
+        let nv = pci.join("0000_01_00.0");
+        std::fs::create_dir_all(&nv).unwrap();
+        std::fs::write(nv.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(nv.join("class"), "0x030200\n").unwrap();
+        assert!(super::detect_pci_display_linux(&pci, &dri, &["0x10de", "0x1002"], false, |_| false));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shortcuts_equal_compares_parsed_shortcuts_semantically() {
+        #[cfg(not(target_os = "macos"))]
+        assert!(super::shortcuts_equal("CommandOrControl+Shift+Space", "Ctrl+Shift+Space"));
+        assert!(!super::shortcuts_equal("Ctrl+Shift+Space", "Ctrl+Alt+Space"));
+    }
+
+    #[test]
+    fn paths_to_forbid_revokes_removed_and_skipped_without_forbidding_active_ancestors() {
+        let prev = vec!["/home/me/Docs".into(), "/home/me/Photos".into(), "/home/me".into()];
+        let cur = vec!["/home/me/Docs".into()];
+        let skipped = vec!["/home/me/Docs/Private".into(), "/home/me/Cache".into()];
+        let protected = vec!["/home/me/Cache/app-icons".into()];
+        let forbid = super::paths_to_forbid(&prev, &cur, &skipped, &protected);
+        // `/home/me/Photos` removed -> forbidden.
+        assert!(forbid.iter().any(|p| p == "/home/me/Photos"));
+        // `/home/me/Docs/Private` skipped -> forbidden.
+        assert!(forbid.iter().any(|p| p == "/home/me/Docs/Private"));
+        // `/home/me` is an ancestor of active `/home/me/Docs` -> MUST NOT be forbidden.
+        assert!(!forbid.iter().any(|p| p == "/home/me"));
+        // `/home/me/Cache` covers protected `app-icons` -> MUST NOT be forbidden.
+        assert!(!forbid.iter().any(|p| p == "/home/me/Cache"));
+    }
+
+    #[test]
+    fn valid_settings_tab_sanitizes_requested_tabs() {
+        assert_eq!(super::valid_settings_tab(Some("diagnostics")), Some("diagnostics"));
+        assert_eq!(super::valid_settings_tab(Some(" folders ")), Some("folders"));
+        assert_eq!(super::valid_settings_tab(Some("evil&foo=1")), None);
+        assert_eq!(super::valid_settings_tab(None), None);
     }
 }

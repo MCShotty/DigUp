@@ -67,14 +67,14 @@ final class ModelDownload {
         return Double(total - received) / bytesPerSecond
     }
 
-    /// "42% · about 1 min left", "Checking the download…", "Waiting for the network…"
+    /// "42%, about 1 min left", "Checking the download…", "Waiting for the network…"
     var progressText: String {
         switch phase {
         case .needed: return "Not downloaded yet"
         case .downloading:
             let percent = "\(Int((fraction * 100).rounded(.down)))%"
             guard let left = secondsLeft else { return percent }
-            return percent + " · " + (left < 50 ? "less than a minute left" : "about \(roughDuration(left)) left")
+            return percent + ", " + (left < 50 ? "less than a minute left" : "about \(roughDuration(left)) left")
         case .verifying: return "Checking the download…"
         case .retrying: return "Waiting for the network…"
         case .failed(let message): return message
@@ -95,7 +95,8 @@ final class ModelDownload {
     }
 
     private func next() {
-        guard let file = ModelFiles.missing(in: folder).first else {
+        let missing = ModelFiles.missing(in: folder)
+        guard let file = missing.first else {
             phase = .ready
             received = total
             log("model: ready in \(tildePath(folder.path))")
@@ -113,7 +114,9 @@ final class ModelDownload {
             log("model: can't create \(folder.path): \(error)")
             return
         }
-        let needed = ModelFiles.missing(in: folder).reduce(0) { $0 + $1.bytes } - partialBytes(of: file) + 200_000_000
+        let needed = missing.reduce(Int64(0)) { sum, item in
+            sum + max(0, item.bytes - min(partialBytes(of: item), item.bytes))
+        } + 200_000_000
         if let free = freeSpace(), free < needed {
             phase = .failed("Needs \(bytes(needed)) free on this disk")
             log("model: needs \(bytes(needed)) free, \(bytes(free)) is free")
@@ -310,6 +313,14 @@ final class ModelDownload {
             if phase != .ready, !isActive { phase = .failed(problem) }
             return
         }
+        let copyNeeded = picked.reduce(Int64(0)) { sum, item in
+            sum + max(0, item.file.bytes - min(partialBytes(of: item.file), item.file.bytes))
+        } + 200_000_000
+        if let free = freeSpace(), free < copyNeeded {
+            phase = .failed("Needs \(bytes(copyNeeded)) free on this disk")
+            log("model: chosen files need \(bytes(copyNeeded)) free, \(bytes(free)) is free")
+            return
+        }
         // What was downloading stops: these take its place (a stopped fetcher's callbacks are ignored).
         fetcher?.cancel()
         fetcher = nil
@@ -320,6 +331,7 @@ final class ModelDownload {
         ioQueue.async { [weak self, folder, attempts] in
             guard attempts.isCurrent(current) else { return }
             var copied: [String] = []
+            var failedNames: [String] = []
             var copyError: String?
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -337,11 +349,13 @@ final class ModelDownload {
                         try FileManager.default.copyItem(at: url, to: partial)
                         copied.append(file.name)
                     } catch {
-                        copyError = error.localizedDescription
+                        failedNames.append(file.name)
+                        if copyError == nil { copyError = error.localizedDescription }
                     }
                 }
             }
             let copiedFiles = copied
+            let failedFiles = failedNames
             let copyFailure = copyError
             DispatchQueue.main.async { [weak self] in
                 guard let self, attempts.isCurrent(current) else { return }
@@ -351,8 +365,15 @@ final class ModelDownload {
                     phase = .failed("Couldn't copy the chosen files (\(detail))")
                     return
                 }
-                log("model: chosen by hand: \(copiedFiles.joined(separator: ", "))")
                 chosen.formUnion(copiedFiles)
+                received = bytesOnDisk()
+                if !failedFiles.isEmpty {
+                    let detail = copyFailure ?? "copy failed"
+                    log("model: copied \(copiedFiles.joined(separator: ", ")), failed \(failedFiles.joined(separator: ", ")): \(detail)")
+                    phase = .failed("Couldn't copy \(failedFiles.joined(separator: ", ")) (\(detail))")
+                    return
+                }
+                log("model: chosen by hand: \(copiedFiles.joined(separator: ", "))")
                 phase = .needed
                 start()   // checks them, and downloads what's still missing
             }
@@ -365,7 +386,7 @@ final class ModelDownload {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Use"
+        panel.prompt = "Use Model Files"
         panel.message = "Choose the model files you downloaded: "
             + ModelFiles.all.map(\.name).joined(separator: " and ") + "."
         let finish = { [weak self] (response: NSApplication.ModalResponse) in

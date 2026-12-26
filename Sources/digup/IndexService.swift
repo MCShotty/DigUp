@@ -77,6 +77,9 @@ final class IndexService: @unchecked Sendable {
         self.backfillAllowed = backfill
         self.newFilesLimit = newFilesLimit
         self.linger = linger
+        for part in [main] + (code.map { [$0] } ?? []) where part.indexer.onWorkerFailure == nil {
+            part.indexer.onWorkerFailure = { [model] in model.reset() }
+        }
     }
 
     private var parts: [Part] { [main] + (code.map { [$0] } ?? []) }
@@ -454,8 +457,36 @@ final class IndexService: @unchecked Sendable {
 }
 
 /// One model for both indexes, started when the first file needs it and closed when the helper is done. The indexers
-/// get it as an `Embedder` whose `close` leaves it be, since the other may be using it.
+/// get it as an `Embedder` whose `close` leaves it be, since the other may be using it; when an indexer recovers from
+/// a `WorkerError`, `reset(ifMatching:)` closes and drops the dead worker so the next `embedder()` starts a fresh one.
 final class SharedEmbedder: @unchecked Sendable {
+    /// Per-indexer handle tracking the last `Embedder` issued to that indexer so `onWorkerFailure` resets only the
+    /// failed underlying worker instance.
+    final class Lease: @unchecked Sendable {
+        private let shared: SharedEmbedder
+        private let lock = NSLock()
+        private var issued: (any Embedder)?
+
+        init(_ shared: SharedEmbedder) {
+            self.shared = shared
+        }
+
+        func acquire() throws -> any Embedder {
+            let kept = try shared.embedder()
+            lock.withLock { issued = kept }
+            return kept
+        }
+
+        func invalidate() {
+            let failed = lock.withLock { () -> (any Embedder)? in
+                defer { issued = nil }
+                return issued
+            }
+            shared.reset(ifMatching: failed)
+        }
+    }
+
+    private let lock = NSLock()
     private let make: () throws -> any Embedder
     private var model: (any Embedder)?
 
@@ -463,16 +494,39 @@ final class SharedEmbedder: @unchecked Sendable {
         self.make = make
     }
 
-    var isRunning: Bool { model != nil }
+    var isRunning: Bool { lock.withLock { model != nil } }
 
     func embedder() throws -> any Embedder {
-        if model == nil { model = try make() }
-        return Kept(model!)
+        let current: any Embedder = try lock.withLock {
+            if let existing = model { return existing }
+            let created = try make()
+            model = created
+            return created
+        }
+        return Kept(current)
+    }
+
+    /// Discards and closes the shared worker if it still matches `failed` (or unconditionally when `failed == nil`),
+    /// preventing a dead `EmbeddingWorker` from being handed back out on recovery retries.
+    func reset(ifMatching failed: (any Embedder)? = nil) {
+        let toClose: (any Embedder)? = lock.withLock {
+            guard let current = model else { return nil }
+            if let failed {
+                let target = (failed as? Kept)?.model ?? failed
+                guard ObjectIdentifier(current) == ObjectIdentifier(target) else { return nil }
+            }
+            model = nil
+            return current
+        }
+        toClose?.close()
     }
 
     func close() {
-        model?.close()
-        model = nil
+        let toClose: (any Embedder)? = lock.withLock {
+            defer { model = nil }
+            return model
+        }
+        toClose?.close()
     }
 
     private final class Kept: Embedder {
@@ -488,20 +542,8 @@ final class SharedEmbedder: @unchecked Sendable {
     }
 }
 
-private let emitLock = NSLock()
-
-/// One JSON object per line on stdout, written straight to the file descriptor (print() would buffer in a pipe).
-/// The app may be gone by now (it quit while this helper lingered): a closed pipe is an error to ignore here, not the
-/// exception that `write(_:)` raises, which used to crash the helper on its way out.
+/// One JSON object per line on stdout via `ProtocolOutput` (isolated from native library stdout chatter and written
+/// straight to the file descriptor). A closed pipe is ignored rather than throwing.
 func emit(_ fields: [String: Any]) {
-    var errLine: Data?
-    if fields["event"] as? String == "error", let message = fields["message"] as? String {
-        let fatal = (fields["fatal"] as? Bool) == true ? " (fatal)" : ""
-        errLine = Data("error\(fatal): \(message)\n".utf8)
-    }
-    let jsonLine = (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])).map { $0 + [0x0A] }
-    emitLock.withLock {
-        if let errLine { try? FileHandle.standardError.write(contentsOf: errLine) }
-        if let jsonLine { try? FileHandle.standardOutput.write(contentsOf: jsonLine) }
-    }
+    ProtocolOutput.writeJSON(fields)
 }

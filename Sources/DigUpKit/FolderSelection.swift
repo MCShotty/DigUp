@@ -191,21 +191,23 @@ public struct FolderSelection: Equatable, Sendable {
     /// What the indexer gets: kept and chosen folders, without those another one already searches whole.
     public var folders: [String] {
         let all = Self.unique(kept + chosen)
-        let forms = all.map(Self.spellings(of:))
-        var deduped: [(path: String, forms: [String])] = []
-        for (index, path) in all.enumerated() {
-            let myForms = forms[index]
+        var deduped: [(path: String, forms: [String], real: String)] = []
+        for path in all {
+            let myForms = Self.spellings(of: path)
+            let myReal = Self.normalizedPath(Self.realPath(Self.normalizedPath(path)))
             let duplicate = deduped.contains { existing in
                 myForms.contains { f in existing.forms.contains { o in Self.sameNormalizedPath(o, f) } }
             }
-            if !duplicate { deduped.append((path, myForms)) }
+            if !duplicate { deduped.append((path, myForms, myReal)) }
         }
         return deduped.filter { entry in
             !deduped.contains { other in
                 let same = entry.forms.contains { f in other.forms.contains { o in Self.sameNormalizedPath(o, f) } }
                 guard !same else { return false }
-                let inside = entry.forms.contains { f in other.forms.contains { o in Self.isInsideNormalized(f, o) } }
-                return inside && Self.isSearched(entry.path, folders: [other.path], skipped: skipped, isFile: false)
+                // Crawler never follows directory symlinks, so a chosen symlink whose real target lives outside
+                // `other`'s real path is not covered by walking `other`.
+                guard Self.isInsideNormalized(entry.real, other.real) else { return false }
+                return Self.isSearched(entry.path, folders: [other.path], skipped: skipped, isFile: false)
             }
         }.map(\.path)
     }

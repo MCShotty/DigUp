@@ -2,13 +2,14 @@ import AppKit
 import DigUpKit
 import SwiftUI
 
-/// Settings → Folders → Add Folders…: a sheet like onboarding's folder step. It lists the usual folders that aren't
-/// searched yet and any other folder you choose, each with what's in it, how long its first pass takes and its
-/// subfolders; nothing changes until Add. With nothing left to suggest, it starts from the open panel.
+/// Settings → Folders → Add Folders…: a non-modal window like onboarding's folder step (avoiding nested sheets when
+/// "Choose Another Folder…" opens an NSOpenPanel). It lists the usual folders that aren't searched yet and any other
+/// folder you choose, each with what's in it, how long its first pass takes and its subfolders; nothing changes until
+/// Add. With nothing left to suggest, it starts from the open panel.
 ///
 /// With `code`, Settings → Code's: folders for code search, each opening to its repos, with how long reading them
 /// takes and how much room their index needs.
-final class AddFoldersController {
+final class AddFoldersController: NSObject, NSWindowDelegate {
     private unowned let app: AppController
     private(set) var choices: FolderChoices?
     private var sheet: NSWindow?
@@ -19,12 +20,16 @@ final class AddFoldersController {
     init(app: AppController, code: Bool = false) {
         self.app = app
         self.code = code
+        super.init()
     }
 
     var isOpen: Bool { choices != nil }
 
     func begin(on window: NSWindow?) {
-        guard choices == nil else { return }
+        guard choices == nil else {
+            if let sheet, !AppController.offscreen { app.present(sheet) }
+            return
+        }
         let settings = app.model.settings
         let selection = code
             ? FolderSelection(skipped: settings.codeExcluded.map(\.path), kept: settings.codeRoots.map(\.path))
@@ -36,7 +41,7 @@ final class AddFoldersController {
         self.choices = choices
         // Snapshot runs never put an open panel on screen (-debugChoices picks folders instead).
         guard suggestions.isEmpty, !AppController.offscreen else { return present(choices, on: window) }
-        app.pickFolders(for: window) { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Add Folders") { [weak self] picked in
             guard let self, self.choices === choices else { return }
             guard !picked.isEmpty else {
                 self.choices = nil
@@ -52,18 +57,29 @@ final class AddFoldersController {
                                   pick: { [weak self] in self?.pick() },
                                   cancel: { [weak self] in self?.end() },
                                   add: { [weak self] in self?.add() })
-        let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
-        sheet.styleMask = [.titled]
-        sheet.title = code ? "Code Folders" : "Add Folders"
-        self.sheet = sheet
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: view))
+        panel.styleMask = [.titled, .closable]
+        panel.title = code ? "Add Code Folders" : "Add Folders"
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        panel.setContentSize(NSSize(width: 600, height: 540))
+        if let parent = window, parent.isVisible {
+            let parentFrame = parent.frame
+            let size = panel.frame.size
+            panel.setFrameOrigin(NSPoint(x: parentFrame.midX - size.width / 2,
+                                         y: parentFrame.midY - size.height / 2))
+        } else {
+            panel.center()
+        }
+        self.sheet = panel
         choices.startEstimates()
         log("add folders: \(choices.rows.count) to choose from")
         guard !AppController.offscreen else { return }   // snapshot runs draw it without showing it
-        if let window, window.isVisible { window.beginSheet(sheet) } else { app.present(sheet) }
+        app.present(panel)
     }
 
     private func pick() {
-        app.pickFolders(for: sheet) { [weak self] picked in
+        app.pickFolders(for: sheet, prompt: "Add Folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.choices?.add(picked)
         }
@@ -83,11 +99,21 @@ final class AddFoldersController {
     }
 
     func end() {
-        if let sheet {
-            if let parent = sheet.sheetParent { parent.endSheet(sheet) } else { sheet.close() }
-        }
+        let window = sheet
         sheet = nil
         choices = nil
+        window?.delegate = nil
+        window?.close()
+        window?.contentViewController = nil
+        app.windowClosed()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        let window = sheet
+        sheet = nil
+        choices = nil
+        window?.contentViewController = nil
+        app.windowClosed()
     }
 
     func snapshot(to url: URL) throws {
@@ -105,14 +131,11 @@ private struct AddFoldersView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
                 if choices.code {
-                    StepTitle(title: "Search your code",
-                              subtitle: "Pick the folders that hold your projects; open one to pick among its repos. "
-                                  + "DigUp reads each once, then what changes. Code is searched on its own: type "
-                                  + "code: in the search panel.")
+                    StepTitle(title: "Add code folders",
+                              subtitle: "Open a folder to pick specific repositories. Code is searched separately with code:.")
                 } else {
                     StepTitle(title: "Add folders to search",
-                              subtitle: "DigUp reads a new folder once, then keeps up with what changes in it. "
-                                  + "Open a folder to pick some of its subfolders.")
+                              subtitle: "Open a folder to pick specific subfolders.")
                 }
                 ScrollView {
                     FolderList(choices: choices, addTitle: "Choose Another Folder…", add: pick)
@@ -125,14 +148,14 @@ private struct AddFoldersView: View {
             .padding(.bottom, 12)
             Divider()
             HStack(spacing: 12) {
+                Spacer(minLength: 8)
                 Text(summary)
-                    .font(.system(size: 12))
+                    .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Spacer(minLength: 8)
                 Button("Cancel", action: cancel)
                     .keyboardShortcut(.cancelAction)
-                Button("Add", action: add)
+                Button(choices.code ? "Add Code Folders" : "Add Folders", action: add)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!choices.changesSomething)
             }
@@ -144,15 +167,15 @@ private struct AddFoldersView: View {
     }
 
     private var summary: String {
-        guard choices.changesSomething else { return "Check the folders to add" }
-        guard choices.estimatesDone else { return "Looking at the folders…" }
+        guard choices.changesSomething else { return "Select folders to add" }
+        guard choices.estimatesDone else { return "Estimating folders…" }
         let time = choices.totalSeconds < 1 ? "under a second" : "about \(roughDuration(choices.totalSeconds))"
         if choices.code {
             return "Adds \(time) of indexing and \(roughBytes(choices.totalBytes))"
         }
         let later = choices.totalLaterSeconds
         return "Adds \(time) of indexing"
-            + (later >= 30 ? ", and \(roughDuration(later)) more for long files" : "")
+            + (later >= 30 ? ", plus \(roughDuration(later)) for long files" : "")
     }
 }
 
@@ -160,13 +183,12 @@ private struct AddFoldersView: View {
 struct CodeFolderNote: View {
     var body: some View {
         Label {
-            Text("Code search reads source files, notebooks and a repo's own docs. It skips what git ignores, vendored "
-                 + "and generated code, data files, and anything that looks like a key or a password.")
+            Text("Indexes source files, notebooks, and docs. Skips gitignored, vendored, generated, data, and secret files.")
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: "info.circle")
         }
-        .font(.system(size: 11))
+        .font(Typography.caption)
         .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 4)

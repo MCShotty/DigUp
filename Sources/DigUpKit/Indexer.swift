@@ -53,6 +53,10 @@ public final class Indexer {
     /// version may bring a new model), and this hears about it. When nil, indexing stops with `fingerprintMismatch`.
     public var resetOnModelChange: ((_ indexed: String, _ now: String) -> Void)?
 
+    /// Called when the worker fails with a `WorkerError` and must be discarded and recreated (e.g. so `SharedEmbedder`
+    /// resets its dead instance without normal `closeWorker()`/`finish()` tearing down a sibling indexer's worker).
+    public var onWorkerFailure: (() -> Void)? = nil
+
     /// The vector source of the embedders `makeEmbedder` makes, when it's known without starting one (llama.cpp's is):
     /// then `checkModel()` can notice a new model before anything needs embedding.
     public var embedderSource: String?
@@ -87,6 +91,12 @@ public final class Indexer {
         worker = nil
     }
 
+    /// Closes the worker and notifies `onWorkerFailure` after a `WorkerError` so a shared wrapper drops the dead worker.
+    private func invalidateWorkerAfterFailure() {
+        closeWorker()
+        onWorkerFailure?()
+    }
+
     /// Stops the worker and removes the scratch folder, for a process that's about to exit (deinit won't run then).
     public func finish() {
         closeWorker()
@@ -110,6 +120,20 @@ public final class Indexer {
 
     // MARK: Sync
 
+    /// Normalizes a path into a reconciliation lookup key (case-folded on Windows, exact on POSIX).
+    static func pathLookupKey(_ path: String) -> String {
+        #if os(Windows)
+        return windowsPathLookupKey(path)
+        #else
+        return FolderSelection.normalizedPath(path)
+        #endif
+    }
+
+    /// Windows path lookup key helper (exposed internally for cross-platform unit tests).
+    static func windowsPathLookupKey(_ path: String) -> String {
+        FolderSelection.normalizeWindowsPath(path).lowercased()
+    }
+
     /// Crawls `roots` and reconciles the index: new files are queued, changed ones re-queued, moved ones re-pathed
     /// (no re-embedding), and files that are gone or newly excluded are removed.
     public func sync(_ roots: [URL], progress: ((CrawlProgress) -> Void)? = nil) throws -> SyncSummary {
@@ -125,12 +149,12 @@ public final class Indexer {
         var byPath: [String: FileRecord] = [:]
         var byInode: [String: FileRecord] = [:]
         for file in existing {
-            byPath[file.path] = file
+            byPath[Self.pathLookupKey(file.path)] = file
             if file.inode != 0 {
                 byInode["\(file.device):\(file.inode)"] = file
             }
         }
-        let seen = Set(crawl.candidates.map(\.path))
+        let seen = Set(crawl.candidates.map { Self.pathLookupKey($0.path) })
         var movedFrom = Set<String>()
         var summary = SyncSummary(crawl: crawl)
         // Protect rows under any root that vanished or cannot be listed, plus any subfolder that errored during crawl.
@@ -149,7 +173,8 @@ public final class Indexer {
         }
         try store.db.transaction {
             for file in crawl.candidates {
-                if let row = byPath[file.path] {
+                let key = Self.pathLookupKey(file.path)
+                if let row = byPath[key] {
                     if row.size != file.size || abs(row.mtime - file.mtime) > 0.001 || row.kind != file.kind {
                         try store.requeue(row.id, as: file)
                         summary.changed += 1
@@ -159,20 +184,21 @@ public final class Indexer {
                     }
                 } else if file.inode != 0,
                           let row = byInode["\(file.device):\(file.inode)"],
-                          !seen.contains(row.path),
-                          !movedFrom.contains(row.path),
+                          !seen.contains(Self.pathLookupKey(row.path)),
+                          !movedFrom.contains(Self.pathLookupKey(row.path)),
                           row.kind == file.kind,
                           row.size == file.size,
                           abs(row.mtime - file.mtime) < 0.001 {
                     try store.move(row.id, to: file.path)
-                    movedFrom.insert(row.path)
+                    movedFrom.insert(Self.pathLookupKey(row.path))
                     summary.moved += 1
                 } else {
                     summary.queued.append(try store.insert(file))
                     summary.added += 1
                 }
             }
-            for row in existing where !seen.contains(row.path) && !movedFrom.contains(row.path)
+            for row in existing where !seen.contains(Self.pathLookupKey(row.path))
+                && !movedFrom.contains(Self.pathLookupKey(row.path))
                 && !protectedFolders.contains(where: { FolderSelection.samePath(row.path, $0) || FolderSelection.isInside(row.path, $0) }) {
                 try store.delete(row.id)
                 summary.removed += 1
@@ -380,8 +406,24 @@ public final class Indexer {
 
     struct CachedDoc: Sendable {
         let id: Int64
-        let chunks: [String]
+        let title: String?
+        let chunks: [DocChunk]
         let characters: Int
+    }
+
+    private static func characterCount(of document: ExtractedDocument) -> Int {
+        document.blocks.reduce(0) { total, block in
+            switch block {
+            case .heading(_, let text), .paragraph(let text), .codeBlock(_, let text), .listItem(let text):
+                return total + text.count
+            case .sectionBreak(let title):
+                return total + title.count
+            case .table(let headers, let rows):
+                let headerCount = headers.reduce(0) { $0 + $1.count }
+                let rowCount = rows.reduce(0) { sum, row in sum + row.reduce(0) { $0 + $1.count } }
+                return total + headerCount + rowCount
+            }
+        }
     }
 
     private func prepareLongDoc(_ file: FileRecord, step: Range<Int>) -> PendingBatch {
@@ -408,14 +450,16 @@ public final class Indexer {
             if let existing = cache, existing.id == file.id {
                 extracted = existing
             } else {
-                let text = try DocExtractor.text(of: URL(fileURLWithPath: file.path))
-                let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
-                extracted = CachedDoc(id: file.id, chunks: chunks, characters: text.count)
+                let document = try DocExtractor.extract(of: URL(fileURLWithPath: file.path))
+                let chunks = TextChunker.chunk(document, limit: options.maxChunks + 1)
+                extracted = CachedDoc(id: file.id, title: document.title, chunks: chunks,
+                                      characters: characterCount(of: document))
             }
             prepared.cachedDoc = extracted
             let read = step.clamped(to: 0..<min(extracted.chunks.count, options.maxChunks))
-            prepared.payload = .docs([ReadyDoc(slot: 0, chunks: Array(extracted.chunks[read]), read: read,
-                                               total: extracted.chunks.count, characters: extracted.characters)])
+            prepared.payload = .docs([ReadyDoc(slot: 0, title: extracted.title, chunks: Array(extracted.chunks[read]),
+                                               read: read, total: extracted.chunks.count,
+                                               characters: extracted.characters)])
         } catch let error as ExtractError {
             if case .leftOut = error {
                 prepared.outcomes[0] = Outcome(state: "skipped", detail: "\(error)")
@@ -527,7 +571,7 @@ public final class Indexer {
             for entry in ready where entry.slot < results.count {
                 let state = results[entry.slot].0
                 if state == "done" || state == "partial" {
-                    worded += entry.chunks.filter(SearchText.hasProse).count
+                    worded += entry.chunks.filter { SearchText.hasProse($0.text) }.count
                 }
             }
             if worded > 0 { measured.add("docChunk", units: Double(worded), seconds: seconds) }
@@ -650,7 +694,8 @@ public final class Indexer {
 
     struct ReadyDoc: Sendable {
         let slot: Int
-        let chunks: [String]
+        let title: String?
+        let chunks: [DocChunk]
         let read: Range<Int>
         let total: Int
         let characters: Int
@@ -724,6 +769,15 @@ public final class Indexer {
     public static var nowReading: (path: String, since: Date)? {
         readingLock.withLock { reading.map { ($0.path, $0.since) } }
     }
+    /// The process + child worker memory footprint captured when `startReading` began extracting the current file.
+    /// Exposed for `Watchdog` so OOM attribution compares against the pre-extraction baseline instead of a delayed poll.
+    public static var readingBaselineFootprint: UInt64? {
+        readingLock.withLock { reading?.baselineFootprint }
+    }
+    /// Atomic snapshot of the currently reading file, its start timestamp, and its captured pre-extraction baseline.
+    public static var readingState: (path: String, since: Date, baselineFootprint: UInt64?)? {
+        readingLock.withLock { reading.map { ($0.path, $0.since, $0.baselineFootprint) } }
+    }
     /// The file currently being embedded and committed to SQLite, and since when.
     public static var nowCommitting: (path: String, since: Date)? {
         readingLock.withLock { committing.map { ($0.path, $0.since) } }
@@ -738,7 +792,7 @@ public final class Indexer {
         case (let c?, nil): return (c.path, c.since)
         case (nil, let r?): return (r.path, r.since)
         case (let c?, let r?):
-            if let current = Self.processFootprint(),
+            if let current = Self.totalProcessFootprint(),
                let rBase = r.baselineFootprint,
                current > rBase,
                current - rBase > (256 << 20) {
@@ -751,12 +805,12 @@ public final class Indexer {
     nonisolated(unsafe) private static var committing: ActivePhase?
     private static let readingLock = NSLock()
 
-    private static func startReading(_ path: String) {
-        let footprint = processFootprint()
+    static func startReading(_ path: String) {
+        let footprint = totalProcessFootprint()
         readingLock.withLock { reading = ActivePhase(path: path, since: Date(), baselineFootprint: footprint) }
     }
 
-    private static func clearReading() {
+    static func clearReading() {
         readingLock.withLock { reading = nil }
     }
 
@@ -766,6 +820,17 @@ public final class Indexer {
 
     private static func clearCommitting() {
         readingLock.withLock { committing = nil }
+    }
+
+    /// Current process memory plus any live child `EmbeddingWorker` processes, matching `Watchdog.footprint()`.
+    private static func totalProcessFootprint() -> UInt64? {
+        guard var total = processFootprint() else { return nil }
+        for pid in EmbeddingWorker.activeProcessIDs() {
+            if let child = processFootprint(pid: pid) {
+                total &+= child
+            }
+        }
+        return total
     }
 
     private static func processFootprint() -> UInt64? {
@@ -789,6 +854,41 @@ public final class Indexer {
         let ok = withUnsafeMutablePointer(to: &counters) { ptr in
             ptr.withMemoryRebound(to: PROCESS_MEMORY_COUNTERS.self, capacity: 1) {
                 K32GetProcessMemoryInfo(GetCurrentProcess(), $0, size)
+            }
+        }
+        guard ok else { return nil }
+        return max(UInt64(counters.WorkingSetSize), UInt64(counters.PrivateUsage))
+        #else
+        return nil
+        #endif
+    }
+
+    private static func processFootprint(pid: Int32) -> UInt64? {
+        guard pid > 0 else { return nil }
+        #if canImport(Darwin)
+        var info = rusage_info_v2()
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V2, $0)
+            }
+        }
+        return result == 0 ? info.ri_phys_footprint : nil
+        #elseif os(Linux)
+        guard let statm = try? String(contentsOfFile: "/proc/\(pid)/statm", encoding: .utf8),
+              let pages = statm.split(separator: " ").dropFirst().first.flatMap({ UInt64($0) }) else { return nil }
+        return pages * UInt64(getpagesize())
+        #elseif os(Windows)
+        let access = DWORD(PROCESS_QUERY_LIMITED_INFORMATION) | DWORD(0x0010) // PROCESS_VM_READ
+        let handle = OpenProcess(access, false, DWORD(pid))
+            ?? OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, DWORD(pid))
+        guard let handle else { return nil }
+        defer { _ = CloseHandle(handle) }
+        var counters = PROCESS_MEMORY_COUNTERS_EX()
+        let size = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS_EX>.size)
+        counters.cb = size
+        let ok = withUnsafeMutablePointer(to: &counters) { ptr in
+            ptr.withMemoryRebound(to: PROCESS_MEMORY_COUNTERS.self, capacity: 1) {
+                K32GetProcessMemoryInfo(handle, $0, size)
             }
         }
         guard ok else { return nil }
@@ -867,11 +967,11 @@ public final class Indexer {
                     if cancel?.isCancelled == true { break }
                     startReading(file.path)
                     do {
-                        let text = try DocExtractor.text(of: URL(fileURLWithPath: file.path))
-                        let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
+                        let document = try DocExtractor.extract(of: URL(fileURLWithPath: file.path))
+                        let chunks = TextChunker.chunk(document, limit: options.maxChunks + 1)
                         let read = (job.step ?? 0..<options.docStep).clamped(to: 0..<min(chunks.count, options.maxChunks))
-                        ready.append(ReadyDoc(slot: slot, chunks: Array(chunks[read]), read: read, total: chunks.count,
-                                              characters: text.count))
+                        ready.append(ReadyDoc(slot: slot, title: document.title, chunks: Array(chunks[read]), read: read,
+                                              total: chunks.count, characters: characterCount(of: document)))
                     } catch let error as ExtractError {
                         if case .leftOut = error {
                             prepared.outcomes[slot] = Outcome(state: "skipped", detail: "\(error)")
@@ -943,7 +1043,7 @@ public final class Indexer {
     private static func payloadHasWork(_ payload: Payload) -> Bool {
         switch payload {
         case .images(_, let ready): return !ready.isEmpty
-        case .docs(let ready): return ready.contains { $0.total > 0 && $0.chunks.contains(where: SearchText.hasProse) }
+        case .docs(let ready): return ready.contains { $0.total > 0 && $0.chunks.contains { SearchText.hasProse($0.text) } }
         case .codes(let ready): return ready.contains { $0.file.pieces.contains { SearchText.hasWords($0.text) } }
         default: return false
         }
@@ -994,6 +1094,7 @@ public final class Indexer {
                 try codes(batch, ready: ready, shouldStop: shouldStop, results: &results)
             }
         } catch let error as WorkerError {
+            if worker != nil { invalidateWorkerAfterFailure() }
             throw error
         } catch let error as IndexerError {
             throw error
@@ -1094,19 +1195,30 @@ public final class Indexer {
         } catch let error as WorkerError where ready.count > 1 {
             // Isolate which image in a multi-image batch tripped the worker by restarting once and embedding singly
             // with per-image Watchdog attribution rather than blaming `batch[0]` or failing innocent siblings.
-            closeWorker()
+            invalidateWorkerAfterFailure()
             var retryWorker = try fullWorker()
             var singleVectors: [Embedding] = []
             singleVectors.reserveCapacity(ready.count)
+            var consecutiveDeaths = 0
             for (position, item) in ready.enumerated() {
                 if position > 0, shouldStop() { throw StopRequested() }
                 Self.startCommitting(batch[item.slot].path)
                 do {
                     let reply = try retryWorker.embedImages([item.image.path], budget: budget)
                     singleVectors.append(reply.first ?? Embedding(vector: nil, error: "embedding missing"))
+                    consecutiveDeaths = 0
                 } catch let itemError as WorkerError {
+                    invalidateWorkerAfterFailure()
+                    if case .died = itemError {
+                        consecutiveDeaths += 1
+                        if consecutiveDeaths >= 2 {
+                            // Systemic worker failure: abort without committing so images remain `pending`.
+                            throw itemError
+                        }
+                    } else {
+                        consecutiveDeaths = 0
+                    }
                     singleVectors.append(Embedding(vector: nil, error: "\(itemError)"))
-                    closeWorker()
                     if position + 1 < ready.count {
                         retryWorker = try fullWorker()
                     }
@@ -1141,6 +1253,20 @@ public final class Indexer {
         }
     }
 
+    /// Formats the embedding title by combining the document title with an optional section/heading breadcrumb.
+    private static func embeddingTitle(docTitle: String, breadcrumb: String?) -> String {
+        guard let raw = breadcrumb?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return docTitle
+        }
+        if raw.caseInsensitiveCompare(docTitle) == .orderedSame {
+            return docTitle
+        }
+        if raw.lowercased().hasPrefix(docTitle.lowercased() + " > ") {
+            return raw
+        }
+        return "\(docTitle) > \(raw)"
+    }
+
     /// Pages `read` of a PDF (all of a short one, a step of a long one). A long one stays `partial` with `read_to` and
     /// `read_end` (pages, from 0) in its info until its last step.
     private func pdf(_ file: FileRecord, pages: [PDFExtractor.Page], read: Range<Int>, total: Int, title: String?,
@@ -1153,32 +1279,67 @@ public final class Indexer {
         }
         let title = title ?? URL(fileURLWithPath: file.path).deletingPathExtension().lastPathComponent
         let textPages = pages.filter { $0.imagePath == nil }
-        // A page that's mostly digits (a table, a data listing) gets keyword search only.
-        let wordPages = textPages.filter { SearchText.hasProse($0.text) }
+        // Sub-chunk dense text pages without a 4,000-char cutoff; normal pages remain 1 segment.
+        var textSegments: [(pageNumber: Int, chunk: DocChunk, hasProse: Bool)] = []
+        for page in textPages {
+            let subChunks = TextChunker.chunkPDFPage(page.text)
+            let pieces = subChunks.isEmpty
+                ? [DocChunk(text: page.text, breadcrumb: nil, embedPrefix: nil)]
+                : subChunks
+            for chunk in pieces {
+                // A sub-chunk that's mostly digits (a table, a data listing) gets keyword search only.
+                textSegments.append((page.number, chunk, SearchText.hasProse(chunk.text)))
+            }
+        }
+        var textPromptIndices: [Int] = []
+        var textPrompts: [String] = []
+        for (index, segment) in textSegments.enumerated() where segment.hasProse {
+            textPromptIndices.append(index)
+            let embedTitle = Self.embeddingTitle(docTitle: title, breadcrumb: segment.chunk.breadcrumb)
+            let embedText: String
+            if let prefix = segment.chunk.embedPrefix, !prefix.isEmpty {
+                embedText = "\(prefix)\n\(segment.chunk.text)"
+            } else {
+                embedText = segment.chunk.text
+            }
+            textPrompts.append(Prompts.document(title: embedTitle, text: embedText))
+        }
+
         let imagePages = pages.filter { $0.imagePath != nil }
         let garbledPages = pages.filter { $0.garbled != nil }   // rendered too: among `imagePages`
-        var textVectors: [Int: [Float]] = [:]   // by page number
+        var garbledSegments: [(pageNumber: Int, text: String)] = []
+        for page in garbledPages {
+            guard let garbled = page.garbled, !garbled.isEmpty else { continue }
+            let subChunks = TextChunker.chunkPDFPage(garbled, limit: 4)
+            if subChunks.isEmpty {
+                garbledSegments.append((page.number, garbled))
+            } else {
+                for chunk in subChunks {
+                    garbledSegments.append((page.number, chunk.text))
+                }
+            }
+        }
+
+        var textVectors: [Int: [Float]] = [:]   // by flat index in `textSegments`
         var imageVectors: [Embedding] = []
         var garbledVectors: [[Float]] = []
-        if !wordPages.isEmpty || !imagePages.isEmpty || !garbledPages.isEmpty {
+        if !textPrompts.isEmpty || !imagePages.isEmpty || !garbledSegments.isEmpty {
             let worker = try fullWorker(abortOnReset: abortOnReset)
-            if !wordPages.isEmpty {
-                let vectors = try embedTextsChunked(worker, texts: wordPages.map {
-                    Prompts.document(title: title, text: String($0.text.prefix(4000)))
-                }, shouldStop: shouldStop)
-                for (page, vector) in zip(wordPages, vectors) where Vectors.isValid(vector) {
-                    textVectors[page.number] = vector
+            if !textPrompts.isEmpty {
+                let vectors = try embedTextsChunked(worker, texts: textPrompts, shouldStop: shouldStop)
+                for (segmentIndex, vector) in zip(textPromptIndices, vectors) where Vectors.isValid(vector) {
+                    textVectors[segmentIndex] = vector
                 }
             }
             if !imagePages.isEmpty {
-                if !wordPages.isEmpty, shouldStop() { throw StopRequested() }
+                if !textPrompts.isEmpty, shouldStop() { throw StopRequested() }
                 imageVectors = try embedImagesChunked(worker, paths: imagePages.compactMap(\.imagePath),
                                                       budget: options.pageBudget, shouldStop: shouldStop)
             }
-            if !garbledPages.isEmpty {
-                if (!wordPages.isEmpty || !imagePages.isEmpty), shouldStop() { throw StopRequested() }
-                garbledVectors = try embedTextsChunked(worker, texts: garbledPages.map {
-                    Prompts.document(title: title, text: String($0.garbled!.prefix(4000)))
+            if !garbledSegments.isEmpty {
+                if (!textPrompts.isEmpty || !imagePages.isEmpty), shouldStop() { throw StopRequested() }
+                garbledVectors = try embedTextsChunked(worker, texts: garbledSegments.map {
+                    Prompts.document(title: title, text: $0.text)
                 }, shouldStop: shouldStop)
             }
         }
@@ -1200,7 +1361,7 @@ public final class Indexer {
             }
         }
         let validGarbledCount = garbledVectors.filter(Vectors.isValid).count
-        let needsEmbedding = !wordPages.isEmpty || !garbledPages.isEmpty || !imagePages.isEmpty
+        let needsEmbedding = !textPrompts.isEmpty || !garbledSegments.isEmpty || !imagePages.isEmpty
         if needsEmbedding, textVectors.isEmpty, imageSucceeded == 0, validGarbledCount == 0 {
             let reason = firstImageError ?? "text embedding returned invalid vectors"
             if later {
@@ -1212,12 +1373,14 @@ public final class Indexer {
 
         try store.db.transaction {
             // Meaning only: the garbled words are never shown or matched against what you type.
-            for (page, vector) in zip(garbledPages, garbledVectors) where Vectors.isValid(vector) {
-                try store.addSegment(file: file.id, kind: .page, modality: .text, loc: Double(page.number), vector: vector)
+            for (segment, vector) in zip(garbledSegments, garbledVectors) where Vectors.isValid(vector) {
+                try store.addSegment(file: file.id, kind: .page, modality: .text,
+                                     loc: Double(segment.pageNumber), vector: vector)
             }
-            for page in textPages {
-                try store.addSegment(file: file.id, kind: .page, modality: .text, loc: Double(page.number),
-                                     excerpt: excerpt(page.text), text: page.text, vector: textVectors[page.number])
+            for (index, segment) in textSegments.enumerated() {
+                try store.addSegment(file: file.id, kind: .page, modality: .text,
+                                     loc: Double(segment.pageNumber), excerpt: excerpt(segment.chunk.text),
+                                     text: segment.chunk.text, vector: textVectors[index])
             }
             for entry in validImagePages {
                 try store.addSegment(file: file.id, kind: .pageImage, modality: .image, loc: Double(entry.page.number),
@@ -1247,12 +1410,21 @@ public final class Indexer {
         var wordedCounts = [Int](repeating: 0, count: ready.count)
         for (entryIndex, entry) in ready.enumerated() where entry.total > 0 {
             let file = batch[entry.slot]
-            let title = URL(fileURLWithPath: file.path).deletingPathExtension().lastPathComponent
+            let fallbackTitle = URL(fileURLWithPath: file.path).deletingPathExtension().lastPathComponent
+            let extractedTitle = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let docTitle = (extractedTitle?.isEmpty == false) ? extractedTitle! : fallbackTitle
             // Text that's mostly digits (a data dump saved as .txt) gets keyword search only.
-            for (chunkIndex, chunk) in entry.chunks.enumerated() where SearchText.hasProse(chunk) {
+            for (chunkIndex, chunk) in entry.chunks.enumerated() where SearchText.hasProse(chunk.text) {
                 wordedCounts[entryIndex] += 1
                 promptRefs.append((entryIndex, chunkIndex))
-                prompts.append(Prompts.document(title: title, text: chunk))
+                let embedTitle = Self.embeddingTitle(docTitle: docTitle, breadcrumb: chunk.breadcrumb)
+                let embedText: String
+                if let prefix = chunk.embedPrefix, !prefix.isEmpty {
+                    embedText = "\(prefix)\n\(chunk.text)"
+                } else {
+                    embedText = chunk.text
+                }
+                prompts.append(Prompts.document(title: embedTitle, text: embedText))
             }
         }
         var vectorsByEntry: [[Int: [Float]]] = Array(repeating: [:], count: ready.count)
@@ -1295,8 +1467,8 @@ public final class Indexer {
                 let unread = entry.read.upperBound < end
                 for (offset, chunk) in entry.chunks.enumerated() {
                     try store.addSegment(file: file.id, kind: .chunk, modality: .text,
-                                         loc: Double(entry.read.lowerBound + offset + 1), excerpt: excerpt(chunk),
-                                         text: chunk, vector: vector[offset])
+                                         loc: Double(entry.read.lowerBound + offset + 1), excerpt: excerpt(chunk.text),
+                                         text: chunk.text, vector: vector[offset])
                 }
                 var info = ["chunks": "\(end)", "chars": "\(entry.characters)"]
                 info["read_to"] = unread ? "\(entry.read.upperBound)" : nil
@@ -1327,7 +1499,13 @@ public final class Indexer {
             for (pieceIndex, piece) in entry.file.pieces.enumerated() where SearchText.hasWords(piece.text) {
                 wordedCounts[entryIndex] += 1
                 promptRefs.append((entryIndex, pieceIndex))
-                prompts.append(Prompts.document(title: entry.file.title, text: piece.text))
+                let embedTitle: String
+                if let context = piece.context, !context.isEmpty {
+                    embedTitle = "\(entry.file.title) — \(context)"
+                } else {
+                    embedTitle = entry.file.title
+                }
+                prompts.append(Prompts.document(title: embedTitle, text: piece.text))
             }
         }
         var vectorsByEntry: [[Int: [Float]]] = Array(repeating: [:], count: ready.count)

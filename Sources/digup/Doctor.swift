@@ -32,27 +32,52 @@ func doctor(_ args: Arguments) throws {
 
     let costs = MeasuredCosts.load(from: indexFolder)
     let forcedDevice = validatedForcedDevice(environment: env)
+    #if os(macOS)
     let llamaHasGPU: Bool? = fastMode ? nil : LlamaEmbedder.hasGPU
     let reportedHasGPU = llamaHasGPU ?? (costs.speed?.benchmark?.gpu != nil || costs.speed?.device == "gpu")
+    let vulkanGPUs: [[String: Any]] = []
+    let skippedIntelVulkanGPUs: [String] = []
+    #else
+    let hasVulkanHardware = IntelNPU.hasVulkanGPUHardware(environment: env)
+    let llamaHasGPU: Bool? = fastMode ? nil : LlamaEmbedder.hasGPU
+    let reportedHasGPU = llamaHasGPU
+        ?? (hasVulkanHardware && (costs.speed == nil || costs.speed?.benchmark?.gpu != nil || costs.speed?.device == "gpu"))
+    let vulkanGPUs: [[String: Any]] = fastMode ? [] : LlamaEmbedder.vulkanGPUs.map { gpu in
+        var entry: [String: Any] = [
+            "name": gpu.name,
+            "vendor": gpu.vendor,
+            "is_discrete": gpu.isDiscrete,
+            "memory_bytes": Int64(clamping: gpu.memoryBytes),
+        ]
+        if let pci = gpu.pciID { entry["pci_id"] = pci }
+        return entry
+    }
+    let skippedIntelVulkanGPUs: [String] = fastMode ? [] : LlamaEmbedder.skippedIntelVulkanGPUs
+    #endif
     let activeDevice = forcedDevice ?? costs.speed?.device
-        ?? (useIntelNPU ? "npu" : ((!LlamaEmbedder.cpuOnly && reportedHasGPU) ? "gpu" : "cpu"))
+        ?? (openVINOTarget == .npu ? "npu"
+            : openVINOTarget == .gpu ? "intel-gpu"
+            : ((!LlamaEmbedder.cpuOnly && reportedHasGPU) ? "gpu" : "cpu"))
 
-    // 1. Intel NPU hardware + permission diagnostic + OpenVINO probe + worker bootstrap status
+    // 1. Intel NPU & Intel GPU hardware + permission diagnostics + dual OpenVINO probe + worker bootstrap status
     let detectedNPU = IntelNPU.detect(environment: env)
     let npuAccessError = detectedNPU == nil ? IntelNPU.accessError(environment: env) : nil
+    let detectedIntelGPU = IntelNPU.detectGPU(environment: env)
+    let gpuAccessError = detectedIntelGPU == nil ? IntelNPU.gpuAccessError(environment: env) : nil
     let workerDir = IntelNPU.workerDirectory(environment: env)
     let workerPython = workerDir.flatMap { IntelNPU.pythonExecutable(in: $0, environment: env) }
-    let stampFile = IntelNPU.installedWorkerDirectory.appendingPathComponent(".ready")
+    let managedWorkerDir = IntelNPU.installedWorkerDirectory
+    let stampFile = managedWorkerDir.appendingPathComponent(".ready")
     let installedStamp = (try? String(contentsOf: stampFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let scriptSyncNeeded = IntelNPU.scriptSyncNeeded(
-        in: workerDir ?? IntelNPU.installedWorkerDirectory,
-        environment: env
-    )
-    let probe: IntelNPU.ProbeResult? = (!fastMode && detectedNPU != nil && workerPython != nil)
-        ? IntelNPU.probe(workerDir: workerDir, environment: env)
+    let scriptSyncNeeded = (workerDir == nil || IntelNPU.samePath(workerDir!, managedWorkerDir))
+        && IntelNPU.scriptSyncNeeded(in: managedWorkerDir, environment: env)
+    let shouldProbeOpenVINO = !fastMode && workerPython != nil
+        && (detectedNPU != nil || detectedIntelGPU != nil || activeDevice == "npu" || activeDevice == "intel-gpu")
+    let probe: IntelNPU.ProbeResult? = shouldProbeOpenVINO
+        ? IntelNPU.probe(workerDir: workerDir, environment: env, device: "AUTO")
         : nil
 
-    // 2. Models & OpenVINO NPU blob cache
+    // 2. Models & OpenVINO compilation caches (NPU & Intel GPU)
     func modelGroup(_ files: [ModelFiles.File]) -> (dict: [String: Any], complete: Bool, missing: [String]) {
         var present = 0
         var missingNames: [String] = []
@@ -92,10 +117,12 @@ func doctor(_ args: Arguments) throws {
     let npuModelsResult = modelGroup(ModelFiles.IntelNPU.all)
     let ggufModels = ggufModelsResult.dict
     let npuModels = npuModelsResult.dict
-    let npuCache = IntelNPU.cachedStages(in: indexFolder)
+    let npuCache = IntelNPU.cachedStages(in: indexFolder, device: "NPU")
     let missingStages = IntelNPU.expectedCacheStages.filter { !npuCache.stages.contains($0) }
+    let intelGPUCache = IntelNPU.cachedStages(in: indexFolder, device: probe?.gpuDevice ?? "GPU")
+    let missingIntelGPUStages = IntelNPU.expectedCacheStages.filter { !intelGPUCache.stages.contains($0) }
 
-    // 3. Main & code index health, breakdown, storage, & failed files (read-only open with RW fallback)
+    // 3. Main & code index health, breakdown, storage, & failed files (strictly read-only; never mutates corrupt/empty DBs)
     struct InspectedIndex {
         var dict: [String: Any]
         var exists: Bool
@@ -118,32 +145,39 @@ func doctor(_ args: Arguments) throws {
                 exists: false, error: nil, files: 0, searchable: 0, failed: 0, vectors: 0
             )
         }
+        let mainFileBytes = FileFetcher.size(of: dbURL)
         let dbBytes = ["", "-wal", "-shm"].reduce(Int64(0)) { sum, suffix in
             sum + FileFetcher.size(of: URL(fileURLWithPath: dbURL.path + suffix))
         }
+        guard mainFileBytes > 0 else {
+            let msg = "index database is empty (0 bytes)"
+            return InspectedIndex(
+                dict: [
+                    "folder": indexFolder.path,
+                    "file": dbURL.path,
+                    "exists": true,
+                    "bytes": dbBytes,
+                    "error": msg,
+                ],
+                exists: true, error: msg, files: 0, searchable: 0, failed: 0, vectors: 0
+            )
+        }
         do {
-            let store: IndexStore
-            if let ro = try? IndexStore(directory: indexFolder, file: fileName, readOnly: true) {
-                store = ro
-            } else {
-                store = try IndexStore(directory: indexFolder, file: fileName)
-            }
-            let counts = try? store.counts()
+            let store = try IndexStore(directory: indexFolder, file: fileName, readOnly: true)
+            let counts = try store.counts()
             let failed = (try? store.failedFiles(limit: 15)) ?? []
             let breakdown = (try? store.breakdown()) ?? []
             let storage = try? store.storageStats()
             var totalFiles = 0, searchable = 0, pending = 0, failedCount = 0, skipped = 0
             var byKind: [String: [String: Int]] = [:]
-            if let counts {
-                for (kind, states) in counts.byKindAndState {
-                    byKind[kind] = states
-                    for (state, count) in states {
-                        totalFiles += count
-                        if state == "done" || state == "partial" { searchable += count }
-                        if state == "pending" { pending += count }
-                        if state == "failed" { failedCount += count }
-                        if state == "skipped" { skipped += count }
-                    }
+            for (kind, states) in counts.byKindAndState {
+                byKind[kind] = states
+                for (state, count) in states {
+                    totalFiles += count
+                    if state == "done" || state == "partial" { searchable += count }
+                    if state == "pending" { pending += count }
+                    if state == "failed" { failedCount += count }
+                    if state == "skipped" { skipped += count }
                 }
             }
             var dict: [String: Any] = [
@@ -156,10 +190,10 @@ func doctor(_ args: Arguments) throws {
                 "pending": pending,
                 "failed": failedCount,
                 "skipped": skipped,
-                "vectors": counts?.vectors ?? 0,
-                "segments": counts?.segments ?? 0,
-                "unfinished_files": counts?.unfinished ?? 0,
-                "unfinished_units": counts?.left ?? 0,
+                "vectors": counts.vectors,
+                "segments": counts.segments,
+                "unfinished_files": counts.unfinished,
+                "unfinished_units": counts.left,
                 "vector_source": (try? store.meta("vector_source")) ?? "",
                 "by_kind": byKind,
                 "breakdown": kindBreakdownJSON(breakdown),
@@ -177,7 +211,7 @@ func doctor(_ args: Arguments) throws {
             }
             return InspectedIndex(
                 dict: dict, exists: true, error: nil,
-                files: totalFiles, searchable: searchable, failed: failedCount, vectors: counts?.vectors ?? 0
+                files: totalFiles, searchable: searchable, failed: failedCount, vectors: counts.vectors
             )
         } catch {
             return InspectedIndex(
@@ -209,6 +243,8 @@ func doctor(_ args: Arguments) throws {
         "doubtful": costs.speed?.doubtful ?? false,
         "npu_checked": costs.speed?.npuChecked ?? false,
         "npu_runtime": costs.speed?.npuRuntime ?? "",
+        "intel_gpu_checked": costs.speed?.intelGpuChecked ?? false,
+        "intel_gpu_runtime": costs.speed?.intelGpuRuntime ?? "",
     ]
     if let bench = costs.speed?.benchmark {
         func safeMS(_ seconds: Double) -> Int {
@@ -227,9 +263,11 @@ func doctor(_ args: Arguments) throws {
         }
         var bDict: [String: Any] = ["measured_at": bench.measuredAt.isFinite ? bench.measuredAt : 0]
         if bench.npu != nil { bDict["npu"] = deviceDict(bench.npu) }
+        if bench.intelGpu != nil { bDict["intel_gpu"] = deviceDict(bench.intelGpu) }
         if bench.gpu != nil { bDict["gpu"] = deviceDict(bench.gpu) }
         if bench.cpu != nil { bDict["cpu"] = deviceDict(bench.cpu) }
         if let a = bench.npuAgreement, a.isFinite { bDict["npu_agreement"] = a }
+        if let a = bench.intelGpuAgreement, a.isFinite { bDict["intel_gpu_agreement"] = a }
         if let a = bench.gpuAgreement, a.isFinite { bDict["gpu_agreement"] = a }
         perfInfo["benchmark"] = bDict
     }
@@ -292,15 +330,17 @@ func doctor(_ args: Arguments) throws {
         checks.append(entry)
     }
 
-    let needNPUModels = activeDevice == "npu" || (detectedNPU != nil && probe?.available == true)
-    let modelsOK = (ggufModelsResult.complete || (activeDevice == "npu" && npuModelsResult.complete))
-        && (!needNPUModels || npuModelsResult.complete)
+    let needOpenVINOModels = activeDevice == "npu" || activeDevice == "intel-gpu"
+        || (detectedNPU != nil && probe?.npuAvailable == true)
+        || (detectedIntelGPU != nil && probe?.gpuAvailable == true)
+    let modelsOK = (ggufModelsResult.complete || ((activeDevice == "npu" || activeDevice == "intel-gpu") && npuModelsResult.complete))
+        && (!needOpenVINOModels || npuModelsResult.complete)
     if modelsOK {
         addCheck(id: "models", label: "AI Models", status: "ok",
                  detail: "All required model files are present and verified.", fix: "")
     } else {
         var missingCount = ggufModelsResult.missing.count
-        if needNPUModels { missingCount += npuModelsResult.missing.count }
+        if needOpenVINOModels { missingCount += npuModelsResult.missing.count }
         addCheck(id: "models", label: "AI Models", status: "warn",
                  detail: "\(missingCount) required model \(missingCount == 1 ? "file is" : "files are") missing.",
                  fix: "Run: digup download-model", action: "retry_model")
@@ -311,18 +351,38 @@ func doctor(_ args: Arguments) throws {
                  detail: npuAccessError,
                  fix: "Add your user to the 'render' group and sign back in.", action: "open_logs")
     } else if detectedNPU != nil || activeDevice == "npu" {
-        if let probe, !probe.available {
+        if let probe, !probe.npuAvailable {
             addCheck(id: "npu", label: "Intel NPU", status: "warn",
                      detail: probe.error ?? "Intel NPU probe failed.",
                      fix: "Verify Intel NPU drivers and OpenVINO worker setup.", action: "open_logs")
         } else if scriptSyncNeeded {
             addCheck(id: "npu", label: "Intel NPU", status: "warn",
                      detail: "Bundled digup_npu_worker.py is newer than the installed copy.",
-                     fix: "Run digup download-model --npu or restart the NPU worker to auto-sync.")
+                     fix: "Run digup download-model --openvino or restart the OpenVINO worker to auto-sync.")
         } else {
             let labelName = probe?.npuName ?? detectedNPU?.name ?? "Intel NPU"
             addCheck(id: "npu", label: "Intel NPU", status: "ok",
                      detail: "\(labelName) ready.", fix: "")
+        }
+    }
+
+    if let gpuAccessError {
+        addCheck(id: "intel_gpu", label: "Intel GPU", status: "warn",
+                 detail: gpuAccessError,
+                 fix: "Add your user to the 'render' group and sign back in.", action: "open_logs")
+    } else if detectedIntelGPU != nil || activeDevice == "intel-gpu" {
+        if let probe, !probe.gpuAvailable {
+            addCheck(id: "intel_gpu", label: "Intel GPU", status: "warn",
+                     detail: probe.gpuError ?? probe.error ?? "Intel GPU OpenVINO probe failed.",
+                     fix: "Verify Intel GPU drivers (Level Zero / OpenCL) and OpenVINO worker setup.", action: "open_logs")
+        } else if scriptSyncNeeded {
+            addCheck(id: "intel_gpu", label: "Intel GPU", status: "warn",
+                     detail: "Bundled digup_npu_worker.py is newer than the installed copy.",
+                     fix: "Run digup download-model --openvino or restart the OpenVINO worker to auto-sync.")
+        } else {
+            let labelName = probe?.gpuName ?? detectedIntelGPU?.name ?? "Intel GPU"
+            addCheck(id: "intel_gpu", label: "Intel GPU", status: "ok",
+                     detail: "\(labelName) ready (OpenVINO).", fix: "")
         }
     }
 
@@ -409,13 +469,42 @@ func doctor(_ args: Arguments) throws {
     ]
     if let probe {
         npuDict["probe"] = [
-            "available": probe.available,
+            "available": probe.npuAvailable,
             "devices": probe.devices,
             "npu_name": probe.npuName ?? "",
             "npu_arch": probe.npuArch ?? "",
             "openvino_version": probe.openvinoVersion ?? "",
-            "error": probe.error ?? "",
+            "error": probe.npuAvailable ? "" : (probe.error ?? ""),
         ]
+    }
+
+    var intelGPUDict: [String: Any] = [
+        "detected": detectedIntelGPU != nil,
+        "name": detectedIntelGPU?.name ?? "",
+        "pci_id": detectedIntelGPU?.pciID ?? "",
+        "is_discrete": detectedIntelGPU?.isDiscrete ?? false,
+        "access_error": gpuAccessError ?? "",
+        "cache_dir": IntelNPU.cacheDirectory(in: indexFolder).path,
+        "cached_stages": intelGPUCache.stages,
+        "missing_stages": missingIntelGPUStages,
+        "expected_stages_count": IntelNPU.expectedCacheStages.count,
+        "cache_bytes": intelGPUCache.bytes,
+    ]
+    if let probe {
+        var gpuProbe: [String: Any] = [
+            "available": probe.gpuAvailable,
+            "device": probe.gpuDevice ?? "",
+            "gpu_device": probe.gpuDevice ?? "",
+            "gpu_name": probe.gpuName ?? "",
+            "gpu_arch": probe.gpuArch ?? "",
+            "gpu_type": probe.gpuType ?? "",
+            "openvino_version": probe.openvinoVersion ?? "",
+            "error": probe.gpuAvailable ? "" : (probe.gpuError ?? probe.error ?? ""),
+        ]
+        if let mem = probe.gpuTotalMemBytes {
+            gpuProbe["gpu_total_mem_bytes"] = mem
+        }
+        intelGPUDict["probe"] = gpuProbe
     }
 
     var report: [String: Any] = [
@@ -426,12 +515,15 @@ func doctor(_ args: Arguments) throws {
         "forced_device": forcedDevice ?? "",
         "llama_runtime": LlamaEmbedder.buildTag,
         "llama_has_gpu": reportedHasGPU,
+        "vulkan_gpus": vulkanGPUs,
+        "skipped_intel_vulkan_gpus": skippedIntelVulkanGPUs,
         "npu_runtime": IntelNPU.modelInfo.runtime,
         "tools": [
             "ffmpeg": MediaExtractorControl.ffmpegPath ?? "",
             "ffprobe": MediaExtractorControl.ffprobePath ?? "",
         ],
         "npu": npuDict,
+        "intel_gpu": intelGPUDict,
         "models": [
             "folder": modelsFolder.path,
             "gguf": ggufModels,
@@ -460,6 +552,13 @@ func doctor(_ args: Arguments) throws {
           + (diskFreeBytes.map { " · \(formatByteCount($0)) disk free" } ?? ""))
     print("device:        \(activeDevice)\(forcedDevice.map { " (forced via DIGUP_DEVICE=\($0))" } ?? "")")
     print("runtimes:      llama.cpp \(LlamaEmbedder.buildTag) (gpu=\(gpuLabel)) · \(IntelNPU.modelInfo.runtime)")
+    if !vulkanGPUs.isEmpty {
+        let names = vulkanGPUs.compactMap { $0["name"] as? String }.joined(separator: ", ")
+        print("vulkan gpus:   \(names)")
+    }
+    if !skippedIntelVulkanGPUs.isEmpty {
+        print("vulkan skip:   \(skippedIntelVulkanGPUs.joined(separator: ", ")) (routed to OpenVINO)")
+    }
     #if canImport(AVFoundation)
     print("tools:         AVFoundation and ImageIO (built-in)")
     #else
@@ -473,17 +572,36 @@ func doctor(_ args: Arguments) throws {
     } else {
         print("intel npu:     not detected")
     }
+    if let detectedIntelGPU {
+        let gpuKind = detectedIntelGPU.isDiscrete ? "discrete" : "integrated"
+        print("intel gpu:     \(detectedIntelGPU.name) (\(gpuKind))"
+              + (scriptSyncNeeded ? " · worker script update available" : ""))
+    } else if let gpuAccessError {
+        print("intel gpu:     permission error (\(gpuAccessError))")
+    } else {
+        print("intel gpu:     not detected")
+    }
     if let probe {
-        let probeLine = probe.available
-            ? "ready (\(probe.npuName ?? "NPU"), arch \(probe.npuArch ?? "?"), OpenVINO \(probe.openvinoVersion ?? "?"))"
-            : "unavailable (\(probe.error ?? "unknown error"))"
-        print("npu probe:     \(probeLine)")
-        print("npu cache:     \(npuCache.stages.count)/\(IntelNPU.expectedCacheStages.count) stages cached (\(formatByteCount(npuCache.bytes)))"
-            + (missingStages.isEmpty ? "" : " · missing: \(missingStages.joined(separator: ", "))"))
+        if detectedNPU != nil || activeDevice == "npu" || probe.npuAvailable {
+            let probeLine = probe.npuAvailable
+                ? "ready (\(probe.npuName ?? "NPU"), arch \(probe.npuArch ?? "?"), OpenVINO \(probe.openvinoVersion ?? "?"))"
+                : "unavailable (\(probe.error ?? "unknown error"))"
+            print("npu probe:     \(probeLine)")
+            print("npu cache:     \(npuCache.stages.count)/\(IntelNPU.expectedCacheStages.count) stages cached (\(formatByteCount(npuCache.bytes)))"
+                + (missingStages.isEmpty ? "" : " · missing: \(missingStages.joined(separator: ", "))"))
+        }
+        if detectedIntelGPU != nil || activeDevice == "intel-gpu" || probe.gpuAvailable {
+            let gpuProbeLine = probe.gpuAvailable
+                ? "ready (\(probe.gpuName ?? probe.gpuDevice ?? "GPU"), OpenVINO \(probe.openvinoVersion ?? "?"))"
+                : "unavailable (\(probe.gpuError ?? probe.error ?? "unknown error"))"
+            print("igpu probe:    \(gpuProbeLine)")
+            print("igpu cache:    \(intelGPUCache.stages.count)/\(IntelNPU.expectedCacheStages.count) stages cached (\(formatByteCount(intelGPUCache.bytes)))"
+                + (missingIntelGPUStages.isEmpty ? "" : " · missing: \(missingIntelGPUStages.joined(separator: ", "))"))
+        }
     }
     print("models:        \(tilde(modelsFolder.path))")
     print("  gguf:        \(ggufModels["present"] ?? 0)/\(ggufModels["total"] ?? 0) (\(formatByteCount(ggufModels["bytes"] as? Int64 ?? 0)))")
-    print("  intel-npu:   \(npuModels["present"] ?? 0)/\(npuModels["total"] ?? 0) (\(formatByteCount(npuModels["bytes"] as? Int64 ?? 0)))")
+    print("  openvino:    \(npuModels["present"] ?? 0)/\(npuModels["total"] ?? 0) (\(formatByteCount(npuModels["bytes"] as? Int64 ?? 0)))")
 
     func printIndexSummary(_ title: String, _ info: [String: Any]) {
         print("\(title)\(tilde(info["file"] as? String ?? indexFolder.path))")
@@ -521,6 +639,11 @@ func doctor(_ args: Arguments) throws {
             print(String(format: "  npu:         text %.0f ms · pic %.0f ms · frame %.0f ms · audio %.0f ms · load %.2f s%@",
                          n.text * 1000, n.picture * 1000, n.frame * 1000, n.sound * 1000, n.load,
                          bench.npuAgreement.map { String(format: " · cos %.4f", $0) } ?? ""))
+        }
+        if let ig = bench.intelGpu {
+            print(String(format: "  intel-gpu:   text %.0f ms · pic %.0f ms · frame %.0f ms · audio %.0f ms · load %.2f s%@",
+                         ig.text * 1000, ig.picture * 1000, ig.frame * 1000, ig.sound * 1000, ig.load,
+                         bench.intelGpuAgreement.map { String(format: " · cos %.4f", $0) } ?? ""))
         }
         if let g = bench.gpu {
             print(String(format: "  gpu:         text %.0f ms · pic %.0f ms · frame %.0f ms · audio %.0f ms · load %.2f s%@",

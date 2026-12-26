@@ -34,20 +34,22 @@ if [[ $app == *.AppImage ]]; then
   mkdir -p "$work/appimage"
   (cd "$work/appimage" && env -u APPIMAGE_EXTRACT_AND_RUN "$app" --appimage-extract > /dev/null)
   appdir=$work/appimage/squashfs-root
+  shell_bin=$appdir/usr/bin/digup-shell
+  [[ -x $shell_bin ]] || { echo "missing shell in AppImage: $shell_bin"; exit 1; }
   helper=$appdir/usr/lib/DigUp/helper/digup
   [[ -x $helper ]] || { echo "missing helper in AppImage: $helper"; exit 1; }
   notices_file=$appdir/usr/lib/DigUp/THIRD-PARTY-NOTICES.txt
   grep -q "GNU LESSER GENERAL PUBLIC LICENSE" "$notices_file" || {
     echo "no license notices in $notices_file"; exit 1;
   }
-  # The AppImage carries libcurl.so.4 and libgomp.so.1 under usr/lib; check helper libraries against it.
+  # The AppImage carries its bundled libraries under usr/lib; check the shell and helper libraries against it.
   helper_ld_path="$appdir/usr/lib:$appdir/usr/lib/$(uname -m)-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  missing=$(for file in "$(dirname "$helper")"/*; do
+  missing=$(for file in "$shell_bin" "$(dirname "$helper")"/*; do
     [[ -f $file && ! -L $file ]] && LD_LIBRARY_PATH="$helper_ld_path" ldd "$file" 2>&1 \
       | grep "not found" | grep -v "libvulkan.so.1" | sed "s|^|$file: |"
   done || true)
   if [[ -n $missing ]]; then
-    echo "missing libraries in AppImage helper:"
+    echo "missing libraries in AppImage:"
     echo "$missing"
     exit 1
   fi
@@ -92,8 +94,8 @@ if [[ -d "$npu_worker_dir/python" ]]; then
     echo "$abs_links"
     exit 1
   fi
-  "$npu_worker_dir/python/bin/python3" -I -c \
-    "import importlib.metadata as m; [m.version(p) for p in ('openvino', 'tokenizers', 'numpy', 'pillow')]"
+  "$npu_worker_dir/python/bin/python3" -I -B -c \
+    "import openvino, tokenizers, numpy, PIL.Image; openvino.Core()"
   grep -q "OpenVINO" "$notices_file" || { echo "missing OpenVINO notice in $notices_file"; exit 1; }
   grep -q "CPython" "$notices_file" || { echo "missing CPython notice in $notices_file"; exit 1; }
 fi

@@ -2304,6 +2304,1020 @@ class IntelNPUWorkerTests(unittest.TestCase):
                 self.assertAlmostEqual(float(v2[1][1]), 1.0, places=5)
                 emb.close()
 
+    def test_device_selection_precedence_intel_gpu_vendor_filter_and_discrete_preference(self) -> None:
+        from enum import Enum
+
+        class _OvDevType(Enum):
+            INTEGRATED = 0
+            DISCRETE = 1
+
+        # Predicates handle case/whitespace and numbered variants.
+        self.assertTrue(worker._is_npu_device("NPU"))
+        self.assertTrue(worker._is_npu_device("npu.0"))
+        self.assertFalse(worker._is_npu_device("GPU.0"))
+        self.assertTrue(worker._is_gpu_device("GPU"))
+        self.assertTrue(worker._is_gpu_device("gpu.1"))
+        self.assertFalse(worker._is_gpu_device("NPU"))
+        self.assertTrue(worker._is_cpu_device("CPU.0"))
+
+        # Precedence: --device > DIGUP_OPENVINO_DEVICE > DIGUP_NPU_OPENVINO_DEVICE > "NPU".
+        with mock.patch.dict(
+            worker.os.environ,
+            {"DIGUP_OPENVINO_DEVICE": "GPU", "DIGUP_NPU_OPENVINO_DEVICE": "CPU"},
+            clear=False,
+        ):
+            self.assertEqual(worker._resolve_requested_device("GPU.1"), "GPU.1")
+            self.assertEqual(worker._resolve_requested_device(None), "GPU")
+            self.assertEqual(worker._resolve_requested_device("  "), "GPU")
+        with mock.patch.dict(
+            worker.os.environ,
+            {"DIGUP_OPENVINO_DEVICE": "", "DIGUP_NPU_OPENVINO_DEVICE": "GPU.0"},
+            clear=False,
+        ):
+            self.assertEqual(worker._resolve_requested_device(None), "GPU.0")
+        with mock.patch.dict(
+            worker.os.environ,
+            {"DIGUP_OPENVINO_DEVICE": "", "DIGUP_NPU_OPENVINO_DEVICE": ""},
+            clear=False,
+        ):
+            self.assertEqual(worker._resolve_requested_device(None), "NPU")
+
+        # parse_args accepts --device.
+        parsed = worker.parse_args(["--probe", "--device", "AUTO"])
+        self.assertTrue(parsed.probe)
+        self.assertEqual(parsed.device, "AUTO")
+
+        # Intel GPU resolution: rejects non-Intel/software ICDs, prefers DISCRETE over INTEGRATED, then max VRAM.
+        class _MultiGPUCore:
+            def __init__(self, props_map: dict[str, dict[str, Any]]) -> None:
+                self._props = props_map
+
+            def get_property(self, dev: str, prop: str) -> Any:
+                return self._props[dev][prop]
+
+        core = _MultiGPUCore(
+            {
+                "GPU.0": {
+                    "FULL_DEVICE_NAME": "NVIDIA GeForce RTX 4090",
+                    "DEVICE_ARCHITECTURE": "0x10de",
+                    "DEVICE_TYPE": _OvDevType.DISCRETE,
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": 24 * 1024**3,
+                    "SUPPORTED_PROPERTIES": {"DEVICE_TYPE": "RO", "GPU_DEVICE_TOTAL_MEM_SIZE": "RO"},
+                },
+                "GPU.1": {
+                    "FULL_DEVICE_NAME": "Intel(R) Iris(R) Xe Graphics (iGPU)",
+                    "DEVICE_ARCHITECTURE": "12.70.4",
+                    "DEVICE_TYPE": _OvDevType.INTEGRATED,
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": 8 * 1024**3,
+                    "SUPPORTED_PROPERTIES": {"DEVICE_TYPE": "RO", "GPU_DEVICE_TOTAL_MEM_SIZE": "RO"},
+                },
+                "GPU.2": {
+                    "FULL_DEVICE_NAME": "Intel(R) Arc(TM) A380 Graphics (dGPU)",
+                    "DEVICE_ARCHITECTURE": "12.55.8",
+                    "DEVICE_TYPE": _OvDevType.DISCRETE,
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": 6 * 1024**3,
+                    "SUPPORTED_PROPERTIES": {"DEVICE_TYPE": "RO", "GPU_DEVICE_TOTAL_MEM_SIZE": "RO"},
+                },
+                "GPU.3": {
+                    "FULL_DEVICE_NAME": "GPU Device 3",
+                    "DEVICE_ARCHITECTURE": "GPU: vendor=0x8086 arch=v20.4.0",
+                    "DEVICE_TYPE": "DISCRETE",
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": 12 * 1024**3,
+                    "SUPPORTED_PROPERTIES": {"DEVICE_TYPE": "RO", "GPU_DEVICE_TOTAL_MEM_SIZE": "RO"},
+                },
+                "GPU.4": {
+                    "FULL_DEVICE_NAME": "AMD Radeon RX 7900 XTX",
+                    "DEVICE_ARCHITECTURE": "0x1002",
+                    "DEVICE_TYPE": "DISCRETE",
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": 24 * 1024**3,
+                    "SUPPORTED_PROPERTIES": {"DEVICE_TYPE": "RO", "GPU_DEVICE_TOTAL_MEM_SIZE": "RO"},
+                },
+                "GPU.5": {
+                    "FULL_DEVICE_NAME": "Microsoft Basic Render Driver",
+                    "DEVICE_ARCHITECTURE": "0x1414",
+                    "SUPPORTED_PROPERTIES": {},
+                },
+                "GPU.6": {
+                    "FULL_DEVICE_NAME": "llvmpipe (LLVM 18.0)",
+                    "DEVICE_ARCHITECTURE": "sw",
+                    "SUPPORTED_PROPERTIES": {},
+                },
+            }
+        )
+        all_devs = ["CPU", "GPU.0", "GPU.1", "GPU.2", "GPU.3", "GPU.4", "GPU.5", "GPU.6"]
+        # GPU.3 (Intel via 0x8086, DISCRETE, 12 GiB) beats GPU.2 (dGPU 6 GiB), GPU.1 (iGPU 8 GiB), and skips NVIDIA/AMD/SW.
+        self.assertEqual(worker._resolve_intel_gpu_device(core, all_devs, "GPU"), "GPU.3")
+        # Explicit numbered GPU honors GPU.1 (Intel iGPU) and rejects GPU.0 (NVIDIA) / GPU.4 (AMD) / GPU.5 (Basic).
+        self.assertEqual(worker._resolve_intel_gpu_device(core, all_devs, "GPU.1"), "GPU.1")
+        self.assertIsNone(worker._resolve_intel_gpu_device(core, all_devs, "GPU.0"))
+        self.assertIsNone(worker._resolve_intel_gpu_device(core, all_devs, "GPU.4"))
+        self.assertIsNone(worker._resolve_intel_gpu_device(core, all_devs, "GPU.5"))
+        self.assertIsNone(worker._resolve_intel_gpu_device(core, all_devs, "GPU.6"))
+        # Only non-Intel GPUs -> None.
+        self.assertIsNone(worker._resolve_intel_gpu_device(core, ["CPU", "GPU.0", "GPU.4", "GPU.5"], "GPU"))
+
+    def test_dual_probe_npu_gpu_auto_and_cli_exit_codes(self) -> None:
+        class _DualCore:
+            def __init__(self, devices: list[str], props: dict[str, dict[str, Any]]) -> None:
+                self.available_devices = devices
+                self._props = props
+
+            def get_property(self, dev: str, prop: str) -> Any:
+                return self._props[dev][prop]
+
+        props_all = {
+            "NPU.0": {
+                "FULL_DEVICE_NAME": "Intel(R) AI Boost",
+                "DEVICE_ARCHITECTURE": "4000",
+                "NPU_DRIVER_VERSION": "32.0.100.3200",
+                "NPU_MAX_TILES": 6,
+                "NPU_DEVICE_TOTAL_MEM_SIZE": 8 * 1024**3,
+                "NPU_DEVICE_ALLOC_MEM_SIZE": 128 * 1024**2,
+                "OPTIMIZATION_CAPABILITIES": ["INT8", "FP16"],
+                "SUPPORTED_PROPERTIES": {
+                    "NPU_DRIVER_VERSION": "RO",
+                    "NPU_MAX_TILES": "RO",
+                    "NPU_DEVICE_TOTAL_MEM_SIZE": "RO",
+                    "NPU_DEVICE_ALLOC_MEM_SIZE": "RO",
+                    "OPTIMIZATION_CAPABILITIES": "RO",
+                },
+            },
+            "GPU.0": {
+                "FULL_DEVICE_NAME": "Intel(R) Arc(TM) Graphics (iGPU)",
+                "DEVICE_ARCHITECTURE": "12.70.4",
+                "DEVICE_TYPE": "INTEGRATED",
+                "GPU_DEVICE_TOTAL_MEM_SIZE": 8 * 1024**3,
+                "OPTIMIZATION_CAPABILITIES": ["FP32", "FP16", "INT8"],
+                "SUPPORTED_PROPERTIES": {
+                    "DEVICE_TYPE": "RO",
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": "RO",
+                    "OPTIMIZATION_CAPABILITIES": "RO",
+                },
+            },
+            "GPU.1": {
+                "FULL_DEVICE_NAME": "Intel(R) Arc(TM) B580 Graphics (dGPU)",
+                "DEVICE_ARCHITECTURE": "20.4.0",
+                "DEVICE_TYPE": "DISCRETE",
+                "GPU_DEVICE_TOTAL_MEM_SIZE": 12 * 1024**3,
+                "OPTIMIZATION_CAPABILITIES": ["FP32", "FP16", "INT8"],
+                "SUPPORTED_PROPERTIES": {
+                    "DEVICE_TYPE": "RO",
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": "RO",
+                    "OPTIMIZATION_CAPABILITIES": "RO",
+                },
+            },
+            "GPU.2": {
+                "FULL_DEVICE_NAME": "NVIDIA GeForce RTX 4070",
+                "DEVICE_ARCHITECTURE": "0x10de",
+                "DEVICE_TYPE": "DISCRETE",
+                "GPU_DEVICE_TOTAL_MEM_SIZE": 12 * 1024**3,
+                "SUPPORTED_PROPERTIES": {},
+            },
+        }
+
+        fake_ov = mock.MagicMock()
+        fake_ov.__version__ = "2026.5.0"
+        fake_tok = mock.MagicMock()
+
+        prev_handlers = {
+            sig: signal.getsignal(sig)
+            for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None))
+            if sig is not None
+        }
+        try:
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_OPENVINO_DEVICE": "", "DIGUP_NPU_OPENVINO_DEVICE": ""}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok}),
+            ):
+                # 1. Both NPU and Intel GPUs present -> default probe reports both, selects dGPU GPU.1 for GPU fields.
+                fake_ov.Core.return_value = _DualCore(["CPU", "GPU.0", "GPU.1", "GPU.2", "NPU.0"], props_all)
+                res = worker.probe_npu()
+                self.assertTrue(res["available"])
+                self.assertTrue(res["npu_available"])
+                self.assertTrue(res["gpu_available"])
+                self.assertEqual(res["device"], "NPU.0")
+                self.assertEqual(res["gpu_device"], "GPU.1")
+                self.assertEqual(res["gpu_name"], "Intel(R) Arc(TM) B580 Graphics (dGPU)")
+                self.assertEqual(res["gpu_arch"], "20.4.0")
+                self.assertEqual(res["gpu_type"], "DISCRETE")
+                self.assertEqual(res["gpu_total_mem_bytes"], 12 * 1024**3)
+                self.assertIsNone(res["gpu_error"])
+                self.assertIsNone(res["error"])
+
+                # 2. Intel GPU only (no NPU): default NPU probe available=False (rc=1), GPU/AUTO probe available=True (rc=0).
+                fake_ov.Core.return_value = _DualCore(["CPU", "GPU.0", "GPU.2"], props_all)
+                buf_npu = io.StringIO()
+                with mock.patch.object(worker.sys, "stdout", buf_npu):
+                    self.assertEqual(worker.main(["--probe"]), 1)
+                j_npu = json.loads(buf_npu.getvalue())
+                self.assertFalse(j_npu["available"])
+                self.assertFalse(j_npu["npu_available"])
+                self.assertTrue(j_npu["gpu_available"])
+                self.assertEqual(j_npu["gpu_device"], "GPU.0")
+                self.assertEqual(j_npu["gpu_type"], "INTEGRATED")
+
+                buf_auto = io.StringIO()
+                with mock.patch.object(worker.sys, "stdout", buf_auto):
+                    self.assertEqual(worker.main(["--probe", "--device", "AUTO"]), 0)
+                j_auto = json.loads(buf_auto.getvalue())
+                self.assertTrue(j_auto["available"])
+                self.assertFalse(j_auto["npu_available"])
+                self.assertTrue(j_auto["gpu_available"])
+                self.assertEqual(j_auto["device"], "GPU.0")
+
+                buf_gpu = io.StringIO()
+                with mock.patch.object(worker.sys, "stdout", buf_gpu):
+                    self.assertEqual(worker.main(["--probe", "--device", "GPU"]), 0)
+                j_gpu = json.loads(buf_gpu.getvalue())
+                self.assertTrue(j_gpu["available"])
+                self.assertEqual(j_gpu["device"], "GPU.0")
+
+                # 3. Only NVIDIA GPU (non-Intel) -> GPU & AUTO probes report available=False with actionable gpu_error.
+                fake_ov.Core.return_value = _DualCore(["CPU", "GPU.2"], props_all)
+                res_nv = worker.probe_npu(device="AUTO")
+                self.assertFalse(res_nv["available"])
+                self.assertFalse(res_nv["npu_available"])
+                self.assertFalse(res_nv["gpu_available"])
+                self.assertIsNone(res_nv["gpu_device"])
+                self.assertIn("non-Intel GPU skipped", res_nv["gpu_error"] or "")
+
+                # 4. NPU only -> --device GPU probe returns available=False (rc=1) while npu_available=True.
+                fake_ov.Core.return_value = _DualCore(["CPU", "NPU.0"], props_all)
+                buf_no_gpu = io.StringIO()
+                with mock.patch.object(worker.sys, "stdout", buf_no_gpu):
+                    self.assertEqual(worker.main(["--probe", "--device", "GPU"]), 1)
+                j_no_gpu = json.loads(buf_no_gpu.getvalue())
+                self.assertFalse(j_no_gpu["available"])
+                self.assertTrue(j_no_gpu["npu_available"])
+                self.assertFalse(j_no_gpu["gpu_available"])
+                self.assertIn("no Intel GPU", j_no_gpu["error"] or "")
+        finally:
+            for sig, h in prev_handlers.items():
+                signal.signal(sig, h)
+
+    def test_openvino_gpu_compile_config_fp32_hint_ro_mutability_and_device_health(self) -> None:
+        from enum import Enum
+
+        class _Mut(Enum):
+            RO = 0
+            RW = 1
+
+        compile_log: list[tuple[str, str, dict[str, Any]]] = []
+
+        class _GpuCore:
+            def __init__(self, devices: list[str], props: dict[str, dict[str, Any]]) -> None:
+                self.available_devices = devices
+                self._props = props
+
+            def get_property(self, dev: str, prop: str) -> Any:
+                return self._props[dev][prop]
+
+            def compile_model(self, path: str, device: str, config: dict[str, Any]) -> Any:
+                compile_log.append((Path(path).name, device, dict(config)))
+                req = mock.MagicMock()
+                v = np.zeros((1, worker.DIM), dtype=np.float32)
+                v[0, 0] = 1.0
+                req.get_tensor.return_value = mock.MagicMock(data=v)
+                comp = mock.MagicMock()
+                comp.create_infer_request.return_value = req
+                return comp
+
+        gpu_props = {
+            "GPU.0": {
+                "FULL_DEVICE_NAME": "Intel(R) Iris(R) Xe Graphics (iGPU)",
+                "DEVICE_ARCHITECTURE": "12.70.4",
+                "DEVICE_TYPE": "INTEGRATED",
+                "GPU_DEVICE_TOTAL_MEM_SIZE": 8 * 1024**3,
+                "SUPPORTED_PROPERTIES": {
+                    "PERFORMANCE_HINT": "RW",
+                    "INFERENCE_PRECISION_HINT": "RW",
+                    "WORKLOAD_TYPE": "RW",
+                    "NPU_TURBO": "RW",
+                    "CACHE_DIR": "RW",
+                    "CACHE_MODE": "RW",
+                    "DEVICE_TYPE": "RO",
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": "RO",
+                },
+            },
+            "GPU.1": {
+                "FULL_DEVICE_NAME": "Intel(R) Arc(TM) A770 Graphics (dGPU)",
+                "DEVICE_ARCHITECTURE": "12.55.8",
+                "DEVICE_TYPE": "DISCRETE",
+                "GPU_DEVICE_TOTAL_MEM_SIZE": 16 * 1024**3,
+                "SUPPORTED_PROPERTIES": {
+                    "PERFORMANCE_HINT": _Mut.RW,
+                    "INFERENCE_PRECISION_HINT": _Mut.RW,
+                    "WORKLOAD_TYPE": _Mut.RW,
+                    "NPU_TURBO": _Mut.RW,
+                    "CACHE_DIR": _Mut.RW,
+                    "CACHE_MODE": _Mut.RW,
+                    "DEVICE_TYPE": _Mut.RO,
+                    "GPU_DEVICE_TOTAL_MEM_SIZE": _Mut.RO,
+                },
+            },
+            "GPU.2": {
+                "FULL_DEVICE_NAME": "NVIDIA GeForce RTX 4090",
+                "DEVICE_ARCHITECTURE": "0x10de",
+                "DEVICE_TYPE": "DISCRETE",
+                "GPU_DEVICE_TOTAL_MEM_SIZE": 24 * 1024**3,
+                "SUPPORTED_PROPERTIES": {},
+            },
+        }
+
+        fake_ov = mock.MagicMock()
+        fake_ov.__version__ = "2026.5.0"
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=False)
+            cache_dir = root / "cache"
+
+            # 1. Default GPU precision is f32; WORKLOAD_TYPE & NPU_TURBO are strictly gated to NPU only!
+            fake_ov.Core.return_value = _GpuCore(["CPU", "GPU.0", "GPU.1", "GPU.2"], gpu_props)
+            with (
+                mock.patch.dict(
+                    worker.os.environ,
+                    {"DIGUP_NPU_TURBO": "1", "DIGUP_OV_GPU_PRECISION": "", "DIGUP_OPENVINO_CACHE_MODE": "OPTIMIZE_SIZE"},
+                ),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+            ):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=True, cache_dir=str(cache_dir), device="GPU")
+                self.assertEqual(emb.device, "GPU.1")
+                cfg = compile_log[-1][2]
+                self.assertEqual(cfg["PERFORMANCE_HINT"], "LATENCY")
+                self.assertEqual(cfg["INFERENCE_PRECISION_HINT"], "f32")
+                self.assertEqual(cfg["CACHE_MODE"], "OPTIMIZE_SIZE")
+                self.assertNotIn("WORKLOAD_TYPE", cfg)
+                self.assertNotIn("NPU_TURBO", cfg)
+
+                # Verify GPU metadata in device_health.
+                dh = emb.info["telemetry"]["device_health"]
+                self.assertEqual(dh["device"], "GPU.1")
+                self.assertEqual(dh["device_name"], "Intel(R) Arc(TM) A770 Graphics (dGPU)")
+                self.assertEqual(dh["device_type"], "DISCRETE")
+                self.assertEqual(dh["gpu_total_mem_bytes"], 16 * 1024**3)
+                emb.close()
+
+            # 2. DIGUP_OV_GPU_PRECISION overrides INFERENCE_PRECISION_HINT; AUTO selects Intel GPU when NPU absent.
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_OV_GPU_PRECISION": "bf16", "DIGUP_OPENVINO_CACHE_MODE": ""}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+            ):
+                emb_auto = worker.OpenVINONPUEmbedder(str(model_dir), text_only=True, device="AUTO")
+                self.assertEqual(emb_auto.device, "GPU.1")
+                self.assertEqual(compile_log[-1][2]["INFERENCE_PRECISION_HINT"], "bf16")
+                emb_auto.close()
+
+            # 3. Bug #10: RO properties in SUPPORTED_PROPERTIES are NEVER written into compile config.
+            ro_props = {
+                "NPU.0": {
+                    "FULL_DEVICE_NAME": "Intel(R) AI Boost",
+                    "DEVICE_ARCHITECTURE": "4000",
+                    "SUPPORTED_PROPERTIES": {
+                        "PERFORMANCE_HINT": "RO",
+                        "WORKLOAD_TYPE": _Mut.RO,
+                        "NPU_TURBO": "RO",
+                        "CACHE_DIR": "RO",
+                        "CACHE_MODE": "RO",
+                    },
+                },
+                "GPU.0": {
+                    "FULL_DEVICE_NAME": "Intel(R) Arc(TM) Graphics",
+                    "DEVICE_ARCHITECTURE": "12.70.4",
+                    "SUPPORTED_PROPERTIES": {
+                        "PERFORMANCE_HINT": "RO",
+                        "INFERENCE_PRECISION_HINT": _Mut.RO,
+                        "CACHE_DIR": "RO",
+                        "CACHE_MODE": "RO",
+                    },
+                },
+            }
+            fake_ov.Core.return_value = _GpuCore(["CPU", "NPU.0", "GPU.0"], ro_props)
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_NPU_TURBO": "1"}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}),
+            ):
+                emb_ro_npu = worker.OpenVINONPUEmbedder(
+                    str(model_dir), text_only=True, cache_dir=str(cache_dir), device="NPU"
+                )
+                self.assertEqual(compile_log[-1][2], {})
+                emb_ro_npu.close()
+
+                emb_ro_gpu = worker.OpenVINONPUEmbedder(
+                    str(model_dir), text_only=True, cache_dir=str(cache_dir), device="GPU"
+                )
+                self.assertEqual(compile_log[-1][2], {})
+                emb_ro_gpu.close()
+
+    def test_sliding_window_prefix_preserving_text_pooling_and_async_overlap(self) -> None:
+        self.assertEqual(worker.TEXT_MAX_TOKENS, 2048)
+        self.assertEqual(worker.TEXT_MAX_WINDOWS, 8)
+
+        # Deterministic word-to-ID tokenizer so every token has a unique, identifiable ID regardless of position.
+        class _VocabTokenizer(_FakeTokenizer):
+            def __init__(self) -> None:
+                super().__init__()
+                self._vocab: dict[str, int] = {}
+
+            def _id_for(self, word: str) -> int:
+                tid = self._vocab.get(word)
+                if tid is None:
+                    tid = 1000 + len(self._vocab)
+                    self._vocab[word] = tid
+                return tid
+
+            def encode(self, text: str, add_special_tokens: bool = True) -> _FakeEncoding:
+                ids = [self._id_for(w) for w in text.split()]
+                if add_special_tokens:
+                    ids = [2] + ids + [1]
+                return _FakeEncoding(ids)
+
+            def encode_batch(self, texts: list[str], add_special_tokens: bool = True) -> list[_FakeEncoding]:
+                return [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]
+
+        class _Tensor:
+            def __init__(self, shape: tuple[int, ...], dtype: Any) -> None:
+                self.data = np.zeros(shape, dtype=dtype)
+
+        tok = _VocabTokenizer()
+        recorded_windows: list[tuple[str, list[int], int]] = []
+        fail_token_id: dict[str, int | None] = {"value": None}
+
+        class _WindowReq:
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+                seq_len = worker.QUERY_LEN if fname == "model_text_q32.onnx" else worker.DOC_LEN
+                self.tensors: dict[Any, _Tensor] = {
+                    "input_ids": _Tensor((1, seq_len), np.int64),
+                    "attention_mask": _Tensor((1, seq_len), np.int64),
+                    "sentence_embedding": _Tensor((1, worker.DIM), np.float32),
+                }
+                self.infer_calls = 0
+                self.async_calls = 0
+                self.wait_calls = 0
+                self._in_flight = False
+
+            def get_tensor(self, port: Any) -> _Tensor:
+                return self.tensors[port]
+
+            def _compute(self) -> None:
+                ids = self.tensors["input_ids"].data[0]
+                mask = self.tensors["attention_mask"].data[0]
+                attended = [int(ids[i]) for i in range(len(ids)) if int(mask[i]) == 1]
+                recorded_windows.append((self.fname, attended, len(attended)))
+                out = self.tensors["sentence_embedding"].data
+                out.fill(0.0)
+                bad_tid = fail_token_id["value"]
+                if bad_tid is not None and bad_tid in attended:
+                    out.fill(float("nan"))
+                    return
+                # Encode presence of specific body regions into orthogonal axes so pooling is verifiable.
+                # Every window also reflects its last content token ID in a dedicated axis bucket.
+                out[0, 0] = 1.0 if tok._vocab.get("EARLY_MARKER") in attended else 0.0
+                out[0, 1] = 1.0 if tok._vocab.get("MID_MARKER") in attended else 0.0
+                out[0, 2] = 1.0 if tok._vocab.get("TAIL_MARKER") in attended else 0.0
+                if not np.any(out):
+                    out[0, 3] = 1.0
+
+            def infer(self, inputs: Any = None) -> None:
+                assert inputs is None
+                self.infer_calls += 1
+                self._compute()
+
+            def start_async(self) -> None:
+                self.async_calls += 1
+                self._in_flight = True
+                self._compute()
+
+            def wait(self) -> None:
+                assert self._in_flight
+                self._in_flight = False
+                self.wait_calls += 1
+
+        reqs: dict[str, _WindowReq] = {}
+
+        class _WindowCore:
+            available_devices = ["CPU", "NPU"]
+
+            def compile_model(self, path: str, _device: str, _config: dict) -> Any:
+                fname = Path(path).name
+
+                class _Comp:
+                    def create_infer_request(self) -> _WindowReq:
+                        r = _WindowReq(fname)
+                        reqs[fname] = r
+                        return r
+
+                    def output(self, key: Any) -> Any:
+                        return key
+
+                return _Comp()
+
+        fake_ov = mock.MagicMock()
+        fake_ov.Core.return_value = _WindowCore()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = tok
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=False)
+            with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=True)
+                recorded_windows.clear()
+
+                # 1. Fast path: <= 254 content tokens takes exactly 1 infer call on text_d256.
+                fit_text = "title: FitDoc | text: " + " ".join(f"f{i}" for i in range(200))
+                vecs_fit, errs_fit = emb.embed_texts([fit_text])
+                self.assertEqual(errs_fit, [None])
+                self.assertEqual(len(recorded_windows), 1)
+                self.assertEqual(recorded_windows[0][0], "model_text_d256.onnx")
+                self.assertAlmostEqual(float(np.linalg.norm(vecs_fit[0])), 1.0, places=5)
+
+                # 2. Overflow path (600 body tokens with "title: ... | text: " prefix):
+                # slides overlapping windows, preserves prefix on every window, captures tail token, and pools weighted mean!
+                recorded_windows.clear()
+                d256_req = reqs["model_text_d256.onnx"]
+                d256_req.infer_calls = 0
+                d256_req.async_calls = 0
+                d256_req.wait_calls = 0
+
+                body_words = [f"b{i}" for i in range(600)]
+                body_words[5] = "EARLY_MARKER"
+                body_words[300] = "MID_MARKER"
+                body_words[590] = "TAIL_MARKER"
+                long_doc = "title: Design Doc > Auth | text: " + " ".join(body_words)
+                expected_prefix_ids = tok.encode("title: Design Doc > Auth | text: ", add_special_tokens=False).ids
+
+                vecs_long, errs_long = emb.embed_texts([long_doc])
+                self.assertEqual(errs_long, [None])
+                self.assertIsNotNone(vecs_long[0])
+                self.assertAlmostEqual(float(np.linalg.norm(vecs_long[0])), 1.0, places=5)
+
+                # 600 body tokens with 7 prefix tokens -> win_body=247, stride=215 -> 3 windows: [0:247], [215:462], [430:600].
+                self.assertEqual(len(recorded_windows), 3)
+                self.assertEqual(d256_req.async_calls, 2)
+                self.assertEqual(d256_req.wait_calls, 2)
+                self.assertEqual(d256_req.infer_calls, 1)
+
+                # Every window starts with <bos> + prefix_ids and ends with <eos>, with 32-token body overlap!
+                window_bodies: list[list[int]] = []
+                for fname, attended, _n in recorded_windows:
+                    self.assertEqual(fname, "model_text_d256.onnx")
+                    self.assertEqual(attended[0], 2)
+                    self.assertEqual(attended[-1], 1)
+                    self.assertEqual(attended[1 : 1 + len(expected_prefix_ids)], expected_prefix_ids)
+                    window_bodies.append(attended[1 + len(expected_prefix_ids) : -1])
+                self.assertEqual(window_bodies[0][-worker.TEXT_WINDOW_OVERLAP :], window_bodies[1][: worker.TEXT_WINDOW_OVERLAP])
+                self.assertEqual(window_bodies[1][-worker.TEXT_WINDOW_OVERLAP :], window_bodies[2][: worker.TEXT_WINDOW_OVERLAP])
+
+                # Exact mathematical verification of token-weighted mean + L2-norm across the 3 orthogonal window embeddings:
+                # weights = [247, 247, 170] along axes [0, 1, 2].
+                w0, w1, w2 = float(len(window_bodies[0])), float(len(window_bodies[1])), float(len(window_bodies[2]))
+                expected_raw = np.array([w0, w1, w2], dtype=np.float64)
+                expected_norm = expected_raw / np.linalg.norm(expected_raw)
+                np.testing.assert_allclose(vecs_long[0][:3], expected_norm.astype(np.float32), atol=1e-5)
+                # Tail token (index 590, previously truncated!) is strongly represented on axis 2!
+                self.assertGreater(float(vecs_long[0][2]), 0.4)
+
+                # 3. Oversized title (> 48 tokens) caps prefix <= 48 tokens while keeping " | text: " separator.
+                recorded_windows.clear()
+                huge_title = "title: " + " ".join(f"t{i}" for i in range(70)) + " | text: " + " ".join(f"x{i}" for i in range(400))
+                p_ids, b_ids = worker._split_text_prefix_and_body(
+                    tok,
+                    huge_title,
+                    worker._encode_user_text(tok, huge_title, max_tokens=worker.TEXT_MAX_TOKENS),
+                    emb._forbidden_special_ids,
+                )
+                sep_ids = tok.encode(" | text: ", add_special_tokens=False).ids
+                self.assertLessEqual(len(p_ids), worker.TEXT_PREFIX_MAX_TOKENS)
+                self.assertEqual(p_ids[-len(sep_ids) :], sep_ids)
+                self.assertEqual(len(b_ids), 400)
+
+                # 4. Very long document (> 2048 tokens) is strictly capped at TEXT_MAX_WINDOWS = 8 passes.
+                recorded_windows.clear()
+                huge_doc = "title: Huge | text: " + " ".join(f"h{i}" for i in range(3000))
+                vecs_huge, errs_huge = emb.embed_texts([huge_doc])
+                self.assertEqual(errs_huge, [None])
+                self.assertEqual(len(recorded_windows), worker.TEXT_MAX_WINDOWS)
+
+                # 5. Mixed batch [short_query, failing_overflow, short_query2] isolates the overflow failure cleanly.
+                recorded_windows.clear()
+                bad_overflow = "title: Bad | text: " + " ".join(f"m{i}" for i in range(400)) + " POISON_TOK"
+                tok.encode("POISON_TOK", add_special_tokens=False)
+                fail_token_id["value"] = tok._vocab["POISON_TOK"]
+                vecs_mix, errs_mix = emb.embed_texts(["short q1", bad_overflow, "short q2"])
+                fail_token_id["value"] = None
+                self.assertIsNotNone(vecs_mix[0])
+                self.assertIsNone(errs_mix[0])
+                self.assertIsNone(vecs_mix[1])
+                self.assertIn("non-finite", errs_mix[1] or "")
+                self.assertIsNotNone(vecs_mix[2])
+                self.assertIsNone(errs_mix[2])
+                emb.close()
+
+    def test_bug2_tiff_exif_orientation_no_double_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tiff_path = Path(tmp) / "oriented.tiff"
+            # Raw 960x720 landscape (red top half, blue bottom half) with EXIF Orientation=6 (90° CW):
+            # Correct displayed image is 720x960 PORTRAIT with blue on the LEFT and red on the RIGHT.
+            arr = np.zeros((720, 960, 3), dtype=np.uint8)
+            arr[:360, :, :] = [255, 0, 0]
+            arr[360:, :, :] = [0, 0, 255]
+            ex = Image.Exif()
+            ex[274] = 6
+            Image.fromarray(arr, mode="RGB").save(tiff_path, format="TIFF", exif=ex)
+
+            from PIL import ImageOps as _ImageOps
+
+            with mock.patch("PIL.ImageOps.exif_transpose", wraps=_ImageOps.exif_transpose) as spy_et:
+                pv, pos, valid_tokens = worker.preprocess_image(str(tiff_path), 140)
+            # Pillow's TiffImageFile.load_end() may invoke exif_transpose(in_place=True) once; preprocess_image must NOT transpose a second time!
+            self.assertLessEqual(spy_et.call_count, 1)
+            for call in spy_et.call_args_list:
+                self.assertTrue(call.kwargs.get("in_place", False))
+            self.assertGreater(valid_tokens, 0)
+
+            real_mask = (pos[0] >= 0).all(axis=-1)
+            real_pos = pos[0][real_mask]
+            pw = int(real_pos[:, 0].max() + 1)
+            ph = int(real_pos[:, 1].max() + 1)
+            # Must be portrait (pw < ph), NOT double-rotated landscape (pw > ph)!
+            self.assertLess(pw, ph)
+
+            # Verify pixel orientation matches ImageOps.exif_transpose: left column is blue, right column is red.
+            patch_grid = pv[0, : pw * ph].reshape(ph, pw, worker.VISION_PATCH, worker.VISION_PATCH, 3)
+            left_col_rgb = patch_grid[:, 0].mean(axis=(0, 1, 2))
+            right_col_rgb = patch_grid[:, -1].mean(axis=(0, 1, 2))
+            self.assertGreater(float(left_col_rgb[2]), 0.9)   # Blue on left
+            self.assertLess(float(left_col_rgb[0]), 0.1)
+            self.assertGreater(float(right_col_rgb[0]), 0.9)  # Red on right
+            self.assertLess(float(right_col_rgb[2]), 0.1)
+
+    def test_bug3_dict_infer_and_restore_failure_invalidate_cached_input_views(self) -> None:
+        class _DetachingTensor:
+            def __init__(self, data: np.ndarray) -> None:
+                self.data = data
+
+        fail_restore = {"enabled": False}
+        force_vis_cpu = {"enabled": False}
+        omit_audio_feat_view = {"enabled": False}
+        seen_img_prompt_counts: list[int] = []
+        seen_aud_prompt_counts: list[int] = []
+
+        class _OpenVINOLikeReq:
+            """Mimics OpenVINO Python API: dict-form infer({...}) replaces live tensors, detaching old numpy views."""
+
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+                self.tensors: dict[Any, _DetachingTensor] = {}
+                if fname == "model_text_q32.onnx":
+                    self.tensors["input_ids"] = _DetachingTensor(np.zeros((1, worker.QUERY_LEN), dtype=np.int64))
+                    self.tensors["attention_mask"] = _DetachingTensor(np.zeros((1, worker.QUERY_LEN), dtype=np.int64))
+                    self.tensors["sentence_embedding"] = _DetachingTensor(np.zeros((1, worker.DIM), dtype=np.float32))
+                elif fname == "model_text_d256.onnx":
+                    self.tensors["input_ids"] = _DetachingTensor(np.zeros((1, worker.DOC_LEN), dtype=np.int64))
+                    self.tensors["attention_mask"] = _DetachingTensor(np.zeros((1, worker.DOC_LEN), dtype=np.int64))
+                    self.tensors["sentence_embedding"] = _DetachingTensor(np.zeros((1, worker.DIM), dtype=np.float32))
+                elif fname == "vision_encoder_static_140.onnx":
+                    self.tensors["pixel_values"] = _DetachingTensor(np.zeros((1, 140 * 9, 768), dtype=np.float32))
+                    self.tensors["pixel_position_ids"] = _DetachingTensor(np.zeros((1, 140 * 9, 2), dtype=np.int64))
+                    self.tensors[0] = _DetachingTensor(np.ones((1, 140, 256), dtype=np.float32))
+                elif fname == "model_image_140.onnx":
+                    self.tensors["input_ids"] = _DetachingTensor(np.zeros((1, worker.IMAGE_LEN[140]), dtype=np.int64))
+                    self.tensors["attention_mask"] = _DetachingTensor(np.zeros((1, worker.IMAGE_LEN[140]), dtype=np.int64))
+                    self.tensors["image_features"] = _DetachingTensor(np.zeros((1, 140, 256), dtype=np.float32))
+                    self.tensors["sentence_embedding"] = _DetachingTensor(np.zeros((1, worker.DIM), dtype=np.float32))
+                elif fname == "audio_encoder_static_10s_int8.onnx":
+                    self.tensors["input_features"] = _DetachingTensor(
+                        np.zeros((1, worker.AUDIO_FRAMES, worker.AUDIO_MELS), dtype=np.float32)
+                    )
+                    self.tensors["input_features_mask"] = _DetachingTensor(np.zeros((1, worker.AUDIO_FRAMES), dtype=bool))
+                    self.tensors["audio_features"] = _DetachingTensor(np.ones((1, 250, 256), dtype=np.float32))
+                elif fname == "model_audio_250.onnx":
+                    self.tensors["input_ids"] = _DetachingTensor(np.zeros((1, worker.AUDIO_LEN), dtype=np.int64))
+                    self.tensors["attention_mask"] = _DetachingTensor(np.zeros((1, worker.AUDIO_LEN), dtype=np.int64))
+                    self.tensors["audio_features"] = _DetachingTensor(np.zeros((1, 250, 256), dtype=np.float32))
+                    self.tensors["sentence_embedding"] = _DetachingTensor(np.zeros((1, worker.DIM), dtype=np.float32))
+
+            def get_tensor(self, port: Any) -> _DetachingTensor:
+                if self.fname == "model_audio_250.onnx" and port == "audio_features" and omit_audio_feat_view["enabled"]:
+                    raise RuntimeError("audio_features view not pre-allocated")
+                return self.tensors[port]
+
+            def set_tensor(self, port: Any, tensor: _DetachingTensor) -> None:
+                if fail_restore["enabled"] and self.fname == "model_image_140.onnx" and port == "image_features":
+                    raise RuntimeError("simulated restore set_tensor failure")
+                self.tensors[port] = tensor
+
+            def infer(self, inputs: dict[str, np.ndarray] | None = None) -> None:
+                if inputs is not None:
+                    # Detach every key in `inputs` with a brand-new tensor (exact OpenVINO behavior!).
+                    for k, v in inputs.items():
+                        self.tensors[k] = _DetachingTensor(np.array(v, copy=True))
+                if "sentence_embedding" in self.tensors:
+                    attended = int(np.sum(self.tensors["attention_mask"].data))
+                    out = self.tensors["sentence_embedding"].data
+                    out.fill(0.0)
+                    if self.fname == "model_image_140.onnx":
+                        seen_img_prompt_counts.append(attended)
+                        out[0, attended % worker.DIM] = 1.0
+                    elif self.fname == "model_audio_250.onnx":
+                        seen_aud_prompt_counts.append(attended)
+                        out[0, attended % worker.DIM] = 1.0
+                    else:
+                        out[0, 0] = 1.0
+
+        class _Core:
+            available_devices = ["CPU", "NPU"]
+
+            def compile_model(self, path: str, device: str, _config: dict) -> Any:
+                fname = Path(path).name
+                if force_vis_cpu["enabled"] and fname == "vision_encoder_static_140.onnx" and device == "NPU":
+                    raise RuntimeError("transient NPU OOM")
+
+                class _Comp:
+                    def create_infer_request(self) -> _OpenVINOLikeReq:
+                        return _OpenVINOLikeReq(fname)
+
+                    def output(self, key: Any) -> Any:
+                        return key
+
+                return _Comp()
+
+        fake_ov = mock.MagicMock()
+        fake_ov.Core.return_value = _Core()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+
+            # Two images with DIFFERENT aspect ratios -> DIFFERENT valid_tokens (prompt lengths)!
+            img_wide = root / "wide.png"
+            img_sq = root / "square.png"
+            Image.new("RGB", (1000, 100), color=(50, 100, 150)).save(img_wide, format="PNG")
+            Image.new("RGB", (600, 600), color=(150, 100, 50)).save(img_sq, format="PNG")
+            _, _, tok_wide = worker.preprocess_image(str(img_wide), 140)
+            _, _, tok_sq = worker.preprocess_image(str(img_sq), 140)
+            self.assertNotEqual(tok_wide, tok_sq)
+
+            # Two WAV clips with DIFFERENT durations -> DIFFERENT valid_tokens!
+            wav_short = root / "short.wav"
+            wav_long = root / "long.wav"
+            _write_custom_wav(wav_short, 1, 1, 16000, 16, np.zeros(16000, dtype="<i2").tobytes())
+            _write_custom_wav(wav_long, 1, 1, 16000, 16, np.zeros(16000 * 4, dtype="<i2").tobytes())
+
+            with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False)
+
+                # Step 1: Image on NPU+NPU binds zero-copy.
+                v1, e1 = emb.embed_images([str(img_wide)], budget=140)
+                self.assertEqual(e1, [None])
+                self.assertEqual(seen_img_prompt_counts[-1], tok_wide + 4)
+
+                # Step 2: Partial eviction of vision_140 with failing _restore_zero_copy_tensor invalidates image_text_140 views!
+                fail_restore["enabled"] = True
+                _, e_doc = emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                fail_restore["enabled"] = False
+                self.assertEqual(e_doc, [None])
+                self.assertNotIn("image_text_140", emb._stage_input_views)
+
+                # Step 3: Reload vision_140 on CPU -> dict-form txt_req.infer({...}) runs.
+                force_vis_cpu["enabled"] = True
+                v2, e2 = emb.embed_images([str(img_wide)], budget=140)
+                self.assertEqual(e2, [None])
+                self.assertEqual(seen_img_prompt_counts[-1], tok_wide + 4)
+                self.assertNotIn("image_text_140", emb._stage_input_views)
+
+                # Step 4: Evict CPU vision_140 and reload vision_140 back on NPU (same device as image_text_140).
+                # Embedding img_sq MUST deliver tok_sq + 4 attended tokens (NEVER stale tok_wide + 4)!
+                force_vis_cpu["enabled"] = False
+                emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                v3, e3 = emb.embed_images([str(img_sq)], budget=140)
+                self.assertEqual(e3, [None])
+                self.assertEqual(seen_img_prompt_counts[-1], tok_sq + 4)
+                self.assertAlmostEqual(float(v3[0][(tok_sq + 4) % worker.DIM]), 1.0, places=5)
+
+                # Step 5: Audio fusion stage without pre-allocated audio_features view runs dict-form infer({...}),
+                # which MUST invalidate audio_text_250 views so subsequent clips use live prompt lengths!
+                omit_audio_feat_view["enabled"] = True
+                va1, ea1 = emb.embed_audio([str(wav_short)])
+                self.assertEqual(ea1, [None])
+                self.assertNotIn("audio_text_250", emb._stage_input_views)
+                omit_audio_feat_view["enabled"] = False
+                va2, ea2 = emb.embed_audio([str(wav_long)])
+                self.assertEqual(ea2, [None])
+                self.assertNotEqual(seen_aud_prompt_counts[-2], seen_aud_prompt_counts[-1])
+                self.assertAlmostEqual(float(va2[0][seen_aud_prompt_counts[-1] % worker.DIM]), 1.0, places=5)
+                emb.close()
+
+    def test_bug4_numpy2_float32_overflow_finiteness_in_mel_resample_and_high_depth(self) -> None:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            # 1. compute_log_mel on large finite float32 samples (2e38) produces finite log-mel with 0 NaNs/warnings.
+            huge_samples = np.full(1600, 2.0e38, dtype=np.float32)
+            feats, mask, toks = worker.compute_log_mel(huge_samples)
+            self.assertEqual(toks, 3)
+            self.assertTrue(np.all(np.isfinite(feats)))
+            self.assertEqual(int(mask.sum()), 9)
+
+            # 2. _resample_audio and read_wav_mono_16k on large float32 WAVs across 48k / 44.1k / 96k.
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for sr in (48000, 44100, 96000):
+                    # Alternating +-3.2e38 (high-frequency content suppressed by low-pass) stays finite with 0 NaNs.
+                    alt = np.where(np.arange(sr // 10) % 2 == 0, 3.2e38, -3.2e38).astype("<f4")
+                    alt_wav = root / f"alt_{sr}.wav"
+                    _write_custom_wav(alt_wav, 3, 1, sr, 32, alt.tobytes())
+                    got_alt = worker.read_wav_mono_16k(str(alt_wav))
+                    self.assertTrue(np.all(np.isfinite(got_alt)))
+
+                    # Step [-3.2e38, +3.2e38] whose Kaiser-sinc overshoot exceeds FLT_MAX raises ValueError cleanly.
+                    step = np.concatenate(
+                        [np.full(sr // 20, -3.2e38, dtype="<f4"), np.full(sr // 20, 3.2e38, dtype="<f4")]
+                    )
+                    step_wav = root / f"step_{sr}.wav"
+                    _write_custom_wav(step_wav, 3, 1, sr, 32, step.tobytes())
+                    with self.assertRaises(ValueError):
+                        worker.read_wav_mono_16k(str(step_wav))
+
+            # 3. _normalize_high_depth_to_l on mode="F" spanning [-2e38, 2e38] maps min/mid/max -> 0/128/255 cleanly.
+            wide_f = np.zeros((16, 16), dtype=np.float32)
+            wide_f[0, :] = -2.0e38
+            wide_f[1, :] = 2.0e38
+            wide_img = Image.fromarray(wide_f, mode="F")
+            norm_u8 = np.asarray(worker._normalize_high_depth_to_l(wide_img))
+            self.assertEqual(int(norm_u8[0, 0]), 0)
+            self.assertEqual(int(norm_u8[8, 8]), 128)
+            self.assertEqual(int(norm_u8[1, 0]), 255)
+            wide_img.close()
+
+    def test_bug9_cold_compile_base_exception_purges_cache_and_audio_exits_without_fusion(self) -> None:
+        # Part 1: Cold compile interrupted by SystemExit(0) purges partial .blob; warm hit preserves valid .blob.
+        behavior = {"mode": "cold_sigterm"}
+
+        class _SigCore:
+            available_devices = ["CPU", "NPU"]
+
+            def compile_model(self, path: str, _device: str, config: dict) -> Any:
+                fname = Path(path).name
+                if fname == "model_text_d256.onnx":
+                    cdir = Path(config["CACHE_DIR"])
+                    if behavior["mode"] == "cold_sigterm":
+                        (cdir / "partial.blob").write_bytes(b"torn")
+                        raise SystemExit(0)
+                    if behavior["mode"] == "warm_sigterm":
+                        raise SystemExit(0)
+                    if behavior["mode"] == "retry_kbint":
+                        if (cdir / "corrupt.blob").exists():
+                            raise RuntimeError("corrupt cache")
+                        (cdir / "partial_retry.blob").write_bytes(b"torn-retry")
+                        raise KeyboardInterrupt()
+                req = mock.MagicMock()
+                v = np.zeros((1, worker.DIM), dtype=np.float32)
+                v[0, 0] = 1.0
+                req.get_tensor.return_value = mock.MagicMock(data=v)
+                comp = mock.MagicMock()
+                comp.create_infer_request.return_value = req
+                return comp
+
+        fake_ov = mock.MagicMock()
+        fake_ov.Core.return_value = _SigCore()
+        fake_tok_mod = mock.MagicMock()
+        fake_tok_mod.Tokenizer.from_file.return_value = _FakeTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+            cache_dir = root / "cache"
+            d256_cache = cache_dir / f"{worker.MODEL_REVISION[:12]}-NPU-text_d256"
+
+            with mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok_mod}):
+                emb = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False, cache_dir=str(cache_dir))
+
+                # 1a. Cold compile + SystemExit(0) -> partial.blob MUST be purged!
+                behavior["mode"] = "cold_sigterm"
+                with self.assertRaises(SystemExit):
+                    emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                self.assertFalse((d256_cache / "partial.blob").exists())
+
+                # 1b. Warm cache hit + SystemExit(0) -> pre-existing valid.blob MUST be preserved!
+                d256_cache.mkdir(parents=True, exist_ok=True)
+                (d256_cache / "valid.blob").write_bytes(b"good-blob")
+                behavior["mode"] = "warm_sigterm"
+                with self.assertRaises(SystemExit):
+                    emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                self.assertTrue((d256_cache / "valid.blob").exists())
+
+                # 1c. Corrupt cache retry + KeyboardInterrupt -> partial_retry.blob MUST be purged!
+                (d256_cache / "valid.blob").unlink()
+                (d256_cache / "corrupt.blob").write_bytes(b"bad")
+                behavior["mode"] = "retry_kbint"
+                with self.assertRaises(KeyboardInterrupt):
+                    emb.embed_texts([" ".join(f"w{i}" for i in range(40))])
+                self.assertFalse((d256_cache / "corrupt.blob").exists())
+                self.assertFalse((d256_cache / "partial_retry.blob").exists())
+                emb.close()
+
+        # Part 2: embed_audio SystemExit during overlapped compute_log_mel(chunks[1]) calls aud_req.wait()
+        # and exits immediately WITHOUT executing txt_req.infer()!
+        aud_state = {"waited": 0, "txt_infer": 0}
+
+        class _T:
+            def __init__(self, shape: tuple[int, ...], dtype: Any) -> None:
+                self.data = np.zeros(shape, dtype=dtype)
+
+        class _AudioSigReq:
+            def __init__(self, fname: str) -> None:
+                self.fname = fname
+                self.tensors: dict[Any, _T] = {}
+                if fname == "model_text_q32.onnx":
+                    self.tensors["input_ids"] = _T((1, worker.QUERY_LEN), np.int64)
+                    self.tensors["attention_mask"] = _T((1, worker.QUERY_LEN), np.int64)
+                    self.tensors["sentence_embedding"] = _T((1, worker.DIM), np.float32)
+                    self.tensors["sentence_embedding"].data[0, 0] = 1.0
+                elif fname == "audio_encoder_static_10s_int8.onnx":
+                    self.tensors["input_features"] = _T((1, worker.AUDIO_FRAMES, worker.AUDIO_MELS), np.float32)
+                    self.tensors["input_features_mask"] = _T((1, worker.AUDIO_FRAMES), bool)
+                    self.tensors["audio_features"] = _T((1, 250, 256), np.float32)
+                elif fname == "model_audio_250.onnx":
+                    self.tensors["input_ids"] = _T((1, worker.AUDIO_LEN), np.int64)
+                    self.tensors["attention_mask"] = _T((1, worker.AUDIO_LEN), np.int64)
+                    self.tensors["audio_features"] = _T((1, 250, 256), np.float32)
+                    self.tensors["sentence_embedding"] = _T((1, worker.DIM), np.float32)
+                    self.tensors["sentence_embedding"].data[0, 0] = 1.0
+
+            def get_tensor(self, port: Any) -> _T:
+                return self.tensors[port]
+
+            def set_tensor(self, port: Any, tensor: _T) -> None:
+                self.tensors[port] = tensor
+
+            def infer(self, _inputs: Any = None) -> None:
+                if self.fname == "model_audio_250.onnx":
+                    aud_state["txt_infer"] += 1
+
+            def start_async(self) -> None:
+                pass
+
+            def wait(self) -> None:
+                aud_state["waited"] += 1
+
+        class _AudioSigCore:
+            available_devices = ["CPU", "NPU"]
+
+            def compile_model(self, path: str, _device: str, _config: dict) -> Any:
+                fname = Path(path).name
+
+                class _Comp:
+                    def create_infer_request(self) -> _AudioSigReq:
+                        return _AudioSigReq(fname)
+
+                    def output(self, key: Any) -> Any:
+                        return key
+
+                return _Comp()
+
+        fake_ov_a = mock.MagicMock()
+        fake_ov_a.Core.return_value = _AudioSigCore()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "intel-npu"
+            _populate_model_dir(model_dir, include_multimodal=True)
+            wav_15s = root / "clip_15s.wav"
+            _write_custom_wav(wav_15s, 1, 1, 16000, 16, np.zeros(16000 * 15, dtype="<i2").tobytes())
+
+            orig_mel = worker.compute_log_mel
+            mel_calls = {"n": 0}
+
+            def _mel_sigterm_on_second(chunk: np.ndarray):
+                mel_calls["n"] += 1
+                if mel_calls["n"] == 2:
+                    raise SystemExit(0)
+                return orig_mel(chunk)
+
+            with (
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov_a, "tokenizers": fake_tok_mod}),
+                mock.patch.object(worker, "compute_log_mel", side_effect=_mel_sigterm_on_second),
+            ):
+                emb_a = worker.OpenVINONPUEmbedder(str(model_dir), text_only=False)
+                with self.assertRaises(SystemExit) as ctx:
+                    emb_a.embed_audio([str(wav_15s)])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertEqual(aud_state["waited"], 1)
+                self.assertEqual(aud_state["txt_infer"], 0)
+                emb_a.close()
+
 
 class DigUpMLXWorkerTests(unittest.TestCase):
     def test_sanitize_text_and_validate_rows(self) -> None:
