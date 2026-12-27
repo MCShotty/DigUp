@@ -74,7 +74,7 @@ func doctor(_ args: Arguments) throws {
     let shouldProbeOpenVINO = !fastMode && workerPython != nil
         && (detectedNPU != nil || detectedIntelGPU != nil || activeDevice == "npu" || activeDevice == "intel-gpu")
     let probe: IntelNPU.ProbeResult? = shouldProbeOpenVINO
-        ? IntelNPU.probe(workerDir: workerDir, environment: env, device: "AUTO")
+        ? IntelNPU.probe(workerDir: workerDir, environment: env, timeout: 25, device: "AUTO")
         : nil
 
     // 2. Models & OpenVINO compilation caches (NPU & Intel GPU)

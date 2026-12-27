@@ -149,7 +149,13 @@ private func runDownloadModel(_ args: Arguments) throws -> Int32 {
                     ProtocolOutput.writeJSON(["event": "npu_setup", "stage": stage, "hardware": hardwareLabel])
                 }
                 ProtocolOutput.writeJSON(["event": "npu_setup", "stage": "probing", "hardware": hardwareLabel])
-                let probe = IntelNPU.probe(workerDir: workerDir, environment: env, device: "AUTO")
+                var probe = IntelNPU.probe(workerDir: workerDir, environment: env, timeout: 90, device: "AUTO")
+                if !probe.npuAvailable && !probe.gpuAvailable && probe.error?.contains("timed out") == true {
+                    try? FileHandle.standardError.write(
+                        contentsOf: Data("openvino cold probe timed out (\(probe.error ?? "")); retrying once...\n".utf8)
+                    )
+                    probe = IntelNPU.probe(workerDir: workerDir, environment: env, timeout: 60, device: "AUTO")
+                }
                 if forcedDevice == "intel-gpu" && !probe.gpuAvailable {
                     let detail = probe.gpuError ?? gpuAccessError ?? probe.error
                         ?? "OpenVINO did not detect a usable Intel GPU"

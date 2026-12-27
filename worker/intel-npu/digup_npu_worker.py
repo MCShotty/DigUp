@@ -38,6 +38,7 @@ import shutil
 import signal
 import struct
 import sys
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -654,8 +655,10 @@ def _is_intel_gpu_vendor(full_name: str | None, arch: str | None) -> bool:
     return False
 
 
-def _resolve_intel_gpu_device(core: Any, available_devices: list[str], target: str = "GPU") -> str | None:
-    """Resolve an Intel GPU device from OpenVINO `available_devices`, verifying Intel vendor and preferring dGPU."""
+def _inspect_intel_gpu_device(
+    core: Any, available_devices: list[str], target: str = "GPU"
+) -> dict[str, Any] | None:
+    """Inspect OpenVINO `available_devices` for an Intel GPU (single pass, preferring discrete over integrated)."""
     target_norm = target.strip().upper()
     if not _is_gpu_device(target_norm):
         return None
@@ -668,7 +671,7 @@ def _resolve_intel_gpu_device(core: Any, available_devices: list[str], target: s
     if not candidates:
         return None
 
-    eligible: list[tuple[int, int, int, str]] = []
+    eligible: list[tuple[int, int, int, dict[str, Any]]] = []
     for idx, dev in enumerate(candidates):
         full_name: str | None = None
         arch: str | None = None
@@ -691,15 +694,51 @@ def _resolve_intel_gpu_device(core: Any, available_devices: list[str], target: s
         supported = _get_supported_properties(core, dev)
         dev_type = _read_device_type(core, dev, supported, full_name)
         total_mem = _read_gpu_total_mem_bytes(core, dev, supported)
+        opt_caps: list[str] | None = None
+        if "OPTIMIZATION_CAPABILITIES" in supported:
+            try:
+                opt_caps = _safe_str_list(core.get_property(dev, "OPTIMIZATION_CAPABILITIES"))
+            except Exception:
+                pass
 
         is_discrete = 1 if dev_type == "DISCRETE" else 0
         mem_score = total_mem if total_mem is not None and total_mem > 0 else 0
-        eligible.append((is_discrete, mem_score, -idx, dev))
+        eligible.append(
+            (
+                is_discrete,
+                mem_score,
+                -idx,
+                {
+                    "device": dev,
+                    "name": full_name or "Intel GPU",
+                    "arch": arch,
+                    "type": dev_type,
+                    "total_mem_bytes": total_mem,
+                    "optimization_capabilities": opt_caps,
+                },
+            )
+        )
 
     if not eligible:
         return None
     eligible.sort(reverse=True)
     return eligible[0][3]
+
+
+def _resolve_intel_gpu_device(core: Any, available_devices: list[str], target: str = "GPU") -> str | None:
+    """Resolve an Intel GPU device from OpenVINO `available_devices`, verifying Intel vendor and preferring dGPU."""
+    info = _inspect_intel_gpu_device(core, available_devices, target=target)
+    return info["device"] if info is not None else None
+
+
+def _probe_trace(stage: str, started: float) -> None:
+    """Write a flushed stderr breadcrumb during `--probe` so any timeout pinpoints the stalled step."""
+    try:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        sys.stderr.write(f"[intel-npu probe] {stage} ({elapsed_ms:.0f} ms)\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def probe_npu(device: str | None = None) -> dict[str, Any]:
@@ -731,6 +770,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
         "error": None,
     }
     try:
+        _probe_trace("import numpy", t0)
         try:
             _np()
         except Exception as error:
@@ -739,6 +779,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
             result["gpu_error"] = msg
             return result
 
+        _probe_trace("import PIL", t0)
         try:
             import PIL.Image  # noqa: F401
         except Exception as error:
@@ -747,6 +788,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
             result["gpu_error"] = msg
             return result
 
+        _probe_trace("import tokenizers", t0)
         try:
             import tokenizers  # noqa: F401
         except Exception as error:
@@ -755,6 +797,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
             result["gpu_error"] = msg
             return result
 
+        _probe_trace("import openvino", t0)
         try:
             import openvino as ov
         except Exception as error:
@@ -765,6 +808,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
 
         result["openvino_version"] = getattr(ov, "__version__", "unknown")
 
+        _probe_trace("ov.Core().available_devices", t0)
         try:
             core = ov.Core()
             devices = list(core.available_devices)
@@ -778,6 +822,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
         target = _resolve_requested_device(device)
 
         # Probe Intel NPU.
+        _probe_trace(f"query NPU (devices={devices})", t0)
         npu_target = target if _is_npu_device(target) else "NPU"
         resolved_npu = _resolve_openvino_device(devices, npu_target)
         npu_opt_caps: list[str] | None = None
@@ -830,41 +875,57 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
                 except Exception:
                     pass
 
-        # Probe Intel GPU (verifying Intel vendor and preferring discrete over integrated).
+        # Probe Intel GPU (verifying Intel vendor and preferring discrete over integrated) inside a bounded
+        # daemon thread so a slow/hung OpenCL or Level-Zero GPU driver never blocks NPU detection.
         gpu_target = target if _is_gpu_device(target) else "GPU"
-        resolved_gpu = _resolve_intel_gpu_device(core, devices, gpu_target)
+        gpu_info: dict[str, Any] | None = None
+        gpu_timed_out = False
+        gpu_timeout_env = os.environ.get("DIGUP_GPU_PROBE_TIMEOUT", "").strip()
+        try:
+            gpu_timeout = float(gpu_timeout_env) if gpu_timeout_env else (15.0 if result["npu_available"] else 25.0)
+        except ValueError:
+            gpu_timeout = 15.0 if result["npu_available"] else 25.0
+        gpu_timeout = max(0.05, gpu_timeout)
+
+        has_any_gpu = (
+            any(_is_gpu_device(d) for d in devices)
+            if gpu_target == "GPU"
+            else any(d.strip().upper() == gpu_target for d in devices)
+        )
+        if has_any_gpu:
+            _probe_trace(f"query GPU ({gpu_target})", t0)
+            gpu_holder: dict[str, Any] = {}
+
+            def _run_gpu_inspect() -> None:
+                try:
+                    gpu_holder["info"] = _inspect_intel_gpu_device(core, devices, gpu_target)
+                except Exception as exc:
+                    gpu_holder["error"] = str(exc)
+
+            gpu_thread = threading.Thread(target=_run_gpu_inspect, daemon=True)
+            gpu_thread.start()
+            gpu_thread.join(timeout=gpu_timeout)
+            if gpu_thread.is_alive():
+                gpu_timed_out = True
+                _probe_trace(f"GPU query timed out after {gpu_timeout:.1f}s", t0)
+            else:
+                gpu_info = gpu_holder.get("info")
+                if "error" in gpu_holder and gpu_info is None:
+                    result["gpu_error"] = f"OpenVINO Intel GPU probe failed: {gpu_holder['error']}"
+
+        resolved_gpu = gpu_info["device"] if gpu_info is not None else None
         gpu_opt_caps: list[str] | None = None
-        if resolved_gpu is not None:
+        if gpu_info is not None and resolved_gpu is not None:
             result["gpu_available"] = True
             result["gpu_device"] = resolved_gpu
-            gpu_name = "Intel GPU"
-            try:
-                val = core.get_property(resolved_gpu, "FULL_DEVICE_NAME")
-                if val is not None:
-                    gpu_name = str(val)
-            except Exception:
-                pass
-            result["gpu_name"] = gpu_name
-            try:
-                val = core.get_property(resolved_gpu, "DEVICE_ARCHITECTURE")
-                if val is not None:
-                    result["gpu_arch"] = str(val)
-            except Exception:
-                pass
-            gpu_supported = _get_supported_properties(core, resolved_gpu)
-            result["gpu_type"] = _read_device_type(core, resolved_gpu, gpu_supported, gpu_name)
-            result["gpu_total_mem_bytes"] = _read_gpu_total_mem_bytes(core, resolved_gpu, gpu_supported)
-            if "OPTIMIZATION_CAPABILITIES" in gpu_supported:
-                try:
-                    gpu_opt_caps = _safe_str_list(core.get_property(resolved_gpu, "OPTIMIZATION_CAPABILITIES"))
-                except Exception:
-                    pass
-        else:
-            has_any_gpu = (
-                any(_is_gpu_device(d) for d in devices)
-                if gpu_target == "GPU"
-                else any(d.strip().upper() == gpu_target for d in devices)
-            )
+            result["gpu_name"] = gpu_info["name"]
+            result["gpu_arch"] = gpu_info["arch"]
+            result["gpu_type"] = gpu_info["type"]
+            result["gpu_total_mem_bytes"] = gpu_info["total_mem_bytes"]
+            gpu_opt_caps = gpu_info["optimization_capabilities"]
+        elif gpu_timed_out:
+            result["gpu_error"] = f"OpenVINO Intel GPU probe timed out after {int(round(gpu_timeout))}s"
+        elif result["gpu_error"] is None:
             if has_any_gpu:
                 result["gpu_error"] = (
                     f"no Intel GPU reported by OpenVINO for '{gpu_target}' (non-Intel GPU skipped; devices: {devices})"
@@ -873,6 +934,7 @@ def probe_npu(device: str | None = None) -> dict[str, Any]:
                 result["gpu_error"] = f"no Intel GPU reported by OpenVINO (devices: {devices})"
             else:
                 result["gpu_error"] = f"OpenVINO GPU device '{gpu_target}' not reported (devices: {devices})"
+        _probe_trace("done", t0)
 
         # Determine top-level `available`, `device`, `optimization_capabilities`, and `error` for requested target.
         if _is_gpu_device(target):
@@ -3549,7 +3611,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, fast_probe_exit: bool = False) -> int:
     configure_stdio()
     _install_signal_handlers()
     args = parse_args(argv)
@@ -3558,7 +3620,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe:
             result = probe_npu(device=args.device)
             _safe_reply(result)
-            return 0 if result["available"] else 1
+            code = 0 if result["available"] else 1
+            if fast_probe_exit:
+                _close_protocol_stdout()
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                # On Windows (or when a GPU query thread timed out), Intel OpenCL / Level Zero DLL teardown
+                # during Py_Finalize can hang indefinitely after the JSON line has already been flushed.
+                if os.name == "nt" or "timed out" in str(result.get("gpu_error") or ""):
+                    os._exit(code)
+            return code
 
         if not args.model:
             _safe_reply({"ready": False, "error": "--model is required unless --probe is passed"})
@@ -3587,4 +3661,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(fast_probe_exit=True))

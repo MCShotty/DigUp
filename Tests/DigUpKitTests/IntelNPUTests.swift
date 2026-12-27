@@ -417,6 +417,19 @@ import Testing
         #expect(failed.available == false)
         #expect(failed.error?.contains("exit 2") == true)
         #expect(failed.error?.contains("missing libze_loader.so") == true)
+
+        // Stub executable that flushes valid JSON then hangs in driver/OpenCL teardown: probe must still succeed.
+        try Data(
+            "#!/bin/sh\nprintf '{\"available\":true,\"devices\":[\"CPU\",\"NPU\"],\"npu_available\":true,\"npu_name\":\"Intel(R) AI Boost\"}\\n'\nexec sleep 10\n".utf8
+        ).write(to: hangPython)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangPython.path)
+        let hangStart = Date()
+        let recovered = IntelNPU.probe(workerDir: probeDir, environment: [:], timeout: 8.0)
+        let hangElapsed = Date().timeIntervalSince(hangStart)
+        #expect(recovered.available == true)
+        #expect(recovered.npuAvailable == true)
+        #expect(recovered.npuName == "Intel(R) AI Boost")
+        #expect(hangElapsed < 5.0)
     }
     #endif
 

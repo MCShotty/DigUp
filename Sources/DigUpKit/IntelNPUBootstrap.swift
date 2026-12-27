@@ -539,12 +539,21 @@ public enum IntelNPUBootstrap {
         process.environment = IntelNPU.sanitizedSubprocessEnvironment(environment)
         let stdoutPipe = captureStdout ? Pipe() : nil
         let stderrPipe = Pipe()
+        #if os(Windows)
+        let stdinPipe = Pipe()
+        process.standardInput = stdinPipe
+        #else
         process.standardInput = FileHandle.nullDevice
+        #endif
         process.standardOutput = stdoutPipe ?? FileHandle.nullDevice
         process.standardError = stderrPipe
         do {
             try process.run()
         } catch {
+            #if os(Windows)
+            try? stdinPipe.fileHandleForReading.close()
+            try? stdinPipe.fileHandleForWriting.close()
+            #endif
             try? stdoutPipe?.fileHandleForReading.close()
             try? stdoutPipe?.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForReading.close()
@@ -552,6 +561,9 @@ public enum IntelNPUBootstrap {
             return ProcessOutcome(exitCode: -1, timedOut: false, stdout: Data(),
                                   stderrTail: error.localizedDescription, launchError: error)
         }
+        #if os(Windows)
+        try? stdinPipe.fileHandleForWriting.close()
+        #endif
 
         let job = IntelNPU.ProcessJob(pid: process.processIdentifier)
         defer { job.close() }

@@ -60,7 +60,7 @@ const EXPECTED_OPENVINO_RUNTIME: &str = "openvino-intel-npu-v2";
 /// TTL for cached `digup doctor --json` output (refreshed on demand or after device/benchmark changes).
 const DOCTOR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Hard wall-clock timeout for a single `digup doctor --json` invocation.
-const DOCTOR_TIMEOUT: Duration = Duration::from_secs(15);
+const DOCTOR_TIMEOUT: Duration = Duration::from_secs(35);
 /// TTL for cached `dir_size(models)` computation (invalidated on model download/file events).
 const MODELS_SIZE_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Coalescing window for high-rate indexing/download progress updates.

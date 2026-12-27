@@ -532,30 +532,60 @@ public enum IntelNPU {
         process.environment = sanitizedSubprocessEnvironment(environment)
         let stdout = Pipe()
         let stderr = Pipe()
+        #if os(Windows)
+        // Use an immediately-closed anonymous pipe instead of `FileHandle.nullDevice`: on Windows,
+        // `FileHandle.nullDevice` is non-inheritable and triggers `uv-trampoline` stdin inheritance warnings.
+        let stdinPipe = Pipe()
+        process.standardInput = stdinPipe
+        #else
         process.standardInput = FileHandle.nullDevice
+        #endif
         process.standardOutput = stdout
         process.standardError = stderr
 
         do {
             try process.run()
         } catch {
+            #if os(Windows)
+            try? stdinPipe.fileHandleForReading.close()
+            try? stdinPipe.fileHandleForWriting.close()
+            #endif
             try? stdout.fileHandleForReading.close()
             try? stdout.fileHandleForWriting.close()
             try? stderr.fileHandleForReading.close()
             try? stderr.fileHandleForWriting.close()
             return ProbeResult(available: false, error: "can't run Intel NPU probe: \(error)")
         }
+        #if os(Windows)
+        try? stdinPipe.fileHandleForWriting.close()
+        #endif
 
         let job = ProcessJob(pid: process.processIdentifier)
         defer { job.close() }
 
         let outBox = LockedDataBox()
         let errBox = LockedDataBox()
+        let decodedBox = LockedProbeBox()
         let readGroup = DispatchGroup()
         let exited = DispatchSemaphore(value: 0)
+        let wake = DispatchSemaphore(value: 0)
         let outReader = SendableBox(stdout.fileHandleForReading)
         let errReader = SendableBox(stderr.fileHandleForReading)
         let procBox = SendableBox(process)
+
+        @Sendable func decodeProbeJSON(from data: Data) -> ProbeResult? {
+            let lines = String(decoding: data, as: UTF8.self)
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                .reversed()
+            for rawLine in lines {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("{"),
+                   let decoded = try? JSONDecoder().decode(ProbeResult.self, from: Data(line.utf8)) {
+                    return decoded
+                }
+            }
+            return nil
+        }
 
         readGroup.enter()
         Thread.detachNewThread {
@@ -563,7 +593,25 @@ public enum IntelNPU {
                 try? outReader.value.close()
                 readGroup.leave()
             }
-            outBox.set(Self.readAllData(from: outReader.value, limit: 1 << 20))
+            var collected = Data()
+            var signaled = false
+            while true {
+                let chunk = Self.readChunk(from: outReader.value)
+                if chunk.isEmpty { break }
+                if collected.count < (1 << 20) {
+                    let room = (1 << 20) - collected.count
+                    collected.append(chunk.prefix(room))
+                    outBox.set(collected)
+                    if !signaled,
+                       collected.contains(0x0A),
+                       let decoded = decodeProbeJSON(from: collected) {
+                        signaled = true
+                        decodedBox.set(decoded)
+                        wake.signal()
+                    }
+                }
+            }
+            outBox.set(collected)
         }
         readGroup.enter()
         Thread.detachNewThread {
@@ -576,18 +624,90 @@ public enum IntelNPU {
         Thread.detachNewThread {
             procBox.value.waitUntilExit()
             exited.signal()
+            wake.signal()
         }
 
         let clampedTimeout = max(0.1, timeout)
-        let timedOut = exited.wait(timeout: .now() + clampedTimeout) == .timedOut
-        if timedOut {
-            job.terminate()
-            _ = exited.wait(timeout: .now() + 2.0)
+        let deadline = DispatchTime.now() + clampedTimeout
+        var processExited = false
+        var timedOut = false
+        while true {
+            if exited.wait(timeout: .now()) == .success {
+                processExited = true
+                break
+            }
+            if decodedBox.get() != nil {
+                // Valid JSON probe reply arrived; allow brief graceful exit, then terminate if OpenVINO
+                // hangs in driver/OpenCL teardown during interpreter shutdown.
+                if exited.wait(timeout: .now() + 2.0) == .success {
+                    processExited = true
+                } else {
+                    job.terminate()
+                    _ = exited.wait(timeout: .now() + 2.0)
+                }
+                break
+            }
+            if wake.wait(timeout: deadline) == .timedOut {
+                if exited.wait(timeout: .now()) == .success {
+                    processExited = true
+                } else if decodedBox.get() == nil {
+                    timedOut = true
+                    job.terminate()
+                    _ = exited.wait(timeout: .now() + 2.0)
+                }
+                break
+            }
         }
         _ = readGroup.wait(timeout: .now() + 2.0)
 
         let errTail = Self.stderrTail(errBox.get())
-        if timedOut {
+        let resolvedDecoded = decodedBox.get() ?? decodeProbeJSON(from: outBox.get())
+        if let decoded = resolvedDecoded {
+            #if os(Linux)
+            var topError = decoded.error
+            var gpuError = decoded.gpuError
+            var modified = false
+            if !decoded.npuAvailable, let permHint = Self.linuxAccessError() {
+                if topError?.contains(permHint) != true {
+                    topError = topError.map { "\($0) (\(permHint))" } ?? permHint
+                    modified = true
+                }
+            }
+            if !decoded.gpuAvailable, let gpuPermHint = Self.linuxGPUAccessError() {
+                if gpuError?.contains(gpuPermHint) != true {
+                    gpuError = gpuError.map { "\($0) (\(gpuPermHint))" } ?? gpuPermHint
+                    modified = true
+                }
+                if requestedDevice?.uppercased().hasPrefix("GPU") == true,
+                   !decoded.available,
+                   topError?.contains(gpuPermHint) != true {
+                    topError = topError.map { "\($0) (\(gpuPermHint))" } ?? gpuPermHint
+                    modified = true
+                }
+            }
+            if modified {
+                return ProbeResult(
+                    available: decoded.available,
+                    devices: decoded.devices,
+                    npuName: decoded.npuName,
+                    npuArch: decoded.npuArch,
+                    openvinoVersion: decoded.openvinoVersion,
+                    error: topError,
+                    npuAvailable: decoded.npuAvailable,
+                    gpuAvailable: decoded.gpuAvailable,
+                    gpuDevice: decoded.gpuDevice,
+                    gpuName: decoded.gpuName,
+                    gpuArch: decoded.gpuArch,
+                    gpuType: decoded.gpuType,
+                    gpuTotalMemBytes: decoded.gpuTotalMemBytes,
+                    gpuError: gpuError
+                )
+            }
+            #endif
+            return decoded
+        }
+
+        if timedOut && !processExited {
             let suffix = errTail.isEmpty ? "" : ": \(errTail)"
             return ProbeResult(
                 available: false,
@@ -595,57 +715,6 @@ public enum IntelNPU {
             )
         }
 
-        let outLines = String(decoding: outBox.get(), as: UTF8.self)
-            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
-            .reversed()
-        for rawLine in outLines {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("{"),
-               let decoded = try? JSONDecoder().decode(ProbeResult.self, from: Data(line.utf8)) {
-                #if os(Linux)
-                var topError = decoded.error
-                var gpuError = decoded.gpuError
-                var modified = false
-                if !decoded.npuAvailable, let permHint = Self.linuxAccessError() {
-                    if topError?.contains(permHint) != true {
-                        topError = topError.map { "\($0) (\(permHint))" } ?? permHint
-                        modified = true
-                    }
-                }
-                if !decoded.gpuAvailable, let gpuPermHint = Self.linuxGPUAccessError() {
-                    if gpuError?.contains(gpuPermHint) != true {
-                        gpuError = gpuError.map { "\($0) (\(gpuPermHint))" } ?? gpuPermHint
-                        modified = true
-                    }
-                    if requestedDevice?.uppercased().hasPrefix("GPU") == true,
-                       !decoded.available,
-                       topError?.contains(gpuPermHint) != true {
-                        topError = topError.map { "\($0) (\(gpuPermHint))" } ?? gpuPermHint
-                        modified = true
-                    }
-                }
-                if modified {
-                    return ProbeResult(
-                        available: decoded.available,
-                        devices: decoded.devices,
-                        npuName: decoded.npuName,
-                        npuArch: decoded.npuArch,
-                        openvinoVersion: decoded.openvinoVersion,
-                        error: topError,
-                        npuAvailable: decoded.npuAvailable,
-                        gpuAvailable: decoded.gpuAvailable,
-                        gpuDevice: decoded.gpuDevice,
-                        gpuName: decoded.gpuName,
-                        gpuArch: decoded.gpuArch,
-                        gpuType: decoded.gpuType,
-                        gpuTotalMemBytes: decoded.gpuTotalMemBytes,
-                        gpuError: gpuError
-                    )
-                }
-                #endif
-                return decoded
-            }
-        }
         let detail = errTail.isEmpty ? "" : ": \(errTail)"
         return ProbeResult(
             available: false,
@@ -873,11 +942,33 @@ public enum IntelNPU {
         #endif
     }
 
+    /// Reads a single available chunk from `handle`, returning empty `Data` on EOF.
+    /// Avoids `FileHandle.read(upToCount: N)` because `swift-corelibs-foundation` loops until N bytes or EOF,
+    /// which blocks incremental single-line JSON replies when a child lingers during driver teardown.
+    static func readChunk(from handle: FileHandle) -> Data {
+        #if os(Windows)
+        return handle.availableData
+        #else
+        let fd = handle.fileDescriptor
+        var raw = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = raw.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return 0 }
+                return read(fd, base, buf.count)
+            }
+            if n > 0 { return Data(raw[..<n]) }
+            if n < 0 && errno == EINTR { continue }
+            return Data()
+        }
+        #endif
+    }
+
     /// Drains `handle` to EOF without raising ObjC `NSException`, retaining at most `limit` bytes in memory.
     public static func readAllData(from handle: FileHandle, limit: Int) -> Data {
         var collected = Data()
         while true {
-            guard let chunk = try? handle.read(upToCount: 65_536), !chunk.isEmpty else { break }
+            let chunk = readChunk(from: handle)
+            if chunk.isEmpty { break }
             if collected.count < limit {
                 let room = limit - collected.count
                 collected.append(chunk.prefix(room))
@@ -933,6 +1024,13 @@ public enum IntelNPU {
         private var storage = Data()
         func set(_ data: Data) { lock.withLock { storage = data } }
         func get() -> Data { lock.withLock { storage } }
+    }
+
+    private final class LockedProbeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: ProbeResult?
+        func set(_ value: ProbeResult) { lock.withLock { storage = value } }
+        func get() -> ProbeResult? { lock.withLock { storage } }
     }
 
     // MARK: Platform hardware detection

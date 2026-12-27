@@ -2555,6 +2555,84 @@ class IntelNPUWorkerTests(unittest.TestCase):
             for sig, h in prev_handlers.items():
                 signal.signal(sig, h)
 
+    def test_probe_bounds_stalled_gpu_and_queries_gpu_properties_once(self) -> None:
+        import threading
+        import time
+
+        release = threading.Event()
+        query_counts: dict[tuple[str, str], int] = {}
+
+        class _SinglePassCore:
+            available_devices = ["CPU", "GPU", "NPU"]
+
+            def get_property(self, dev: str, prop: str) -> Any:
+                query_counts[(dev, prop)] = query_counts.get((dev, prop), 0) + 1
+                if dev == "NPU":
+                    return {
+                        "FULL_DEVICE_NAME": "Intel(R) AI Boost",
+                        "DEVICE_ARCHITECTURE": "4000",
+                        "SUPPORTED_PROPERTIES": {},
+                    }[prop]
+                if dev == "GPU":
+                    return {
+                        "FULL_DEVICE_NAME": "Intel(R) Arc(TM) 140V GPU",
+                        "DEVICE_ARCHITECTURE": "20.4.0",
+                        "DEVICE_TYPE": "INTEGRATED",
+                        "GPU_DEVICE_TOTAL_MEM_SIZE": 16 * 1024**3,
+                        "OPTIMIZATION_CAPABILITIES": ["FP32", "FP16"],
+                        "SUPPORTED_PROPERTIES": {
+                            "DEVICE_TYPE": "RO",
+                            "GPU_DEVICE_TOTAL_MEM_SIZE": "RO",
+                            "OPTIMIZATION_CAPABILITIES": "RO",
+                        },
+                    }[prop]
+                raise KeyError(prop)
+
+        class _StalledGPUCore:
+            available_devices = ["CPU", "GPU", "NPU"]
+
+            def get_property(self, dev: str, prop: str) -> Any:
+                if dev == "NPU":
+                    return {
+                        "FULL_DEVICE_NAME": "Intel(R) AI Boost",
+                        "DEVICE_ARCHITECTURE": "4000",
+                        "SUPPORTED_PROPERTIES": {},
+                    }[prop]
+                if dev == "GPU":
+                    release.wait(timeout=5.0)
+                    return "Intel(R) Arc(TM) 140V GPU"
+                raise KeyError(prop)
+
+        fake_ov = mock.MagicMock()
+        fake_ov.__version__ = "2026.5.0"
+        fake_tok = mock.MagicMock()
+        try:
+            with (
+                mock.patch.dict(worker.os.environ, {"DIGUP_OPENVINO_DEVICE": "", "DIGUP_GPU_PROBE_TIMEOUT": "0.15"}),
+                mock.patch.dict(worker.sys.modules, {"openvino": fake_ov, "tokenizers": fake_tok}),
+            ):
+                fake_ov.Core.return_value = _SinglePassCore()
+                res_fast = worker.probe_npu(device="AUTO")
+                self.assertTrue(res_fast["available"])
+                self.assertTrue(res_fast["npu_available"])
+                self.assertTrue(res_fast["gpu_available"])
+                # Each GPU property must be queried once (no duplicate lookup after _inspect_intel_gpu_device).
+                self.assertEqual(query_counts[("GPU", "FULL_DEVICE_NAME")], 1)
+                self.assertEqual(query_counts[("GPU", "SUPPORTED_PROPERTIES")], 1)
+
+                fake_ov.Core.return_value = _StalledGPUCore()
+                t0 = time.perf_counter()
+                res_stalled = worker.probe_npu(device="AUTO")
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 2.0)
+                self.assertTrue(res_stalled["available"])
+                self.assertTrue(res_stalled["npu_available"])
+                self.assertEqual(res_stalled["device"], "NPU")
+                self.assertFalse(res_stalled["gpu_available"])
+                self.assertIn("timed out", res_stalled["gpu_error"] or "")
+        finally:
+            release.set()
+
     def test_openvino_gpu_compile_config_fp32_hint_ro_mutability_and_device_health(self) -> None:
         from enum import Enum
 

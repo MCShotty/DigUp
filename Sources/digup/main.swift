@@ -1667,7 +1667,7 @@ func modelSpeed(_ args: Arguments) throws {
 
     let hasGGUF = LlamaModels.complete
     let openVINOProbe: IntelNPU.ProbeResult? = (npuDetectedAndReady || intelGpuDetectedAndReady)
-        ? IntelNPU.probe(environment: env, device: "AUTO")
+        ? IntelNPU.probe(environment: env, timeout: 60, device: "AUTO")
         : nil
     let npuCandidate = npuDetectedAndReady && (openVINOProbe?.npuAvailable == true)
     let intelGpuCandidate = intelGpuDetectedAndReady && (openVINOProbe?.gpuAvailable == true)
