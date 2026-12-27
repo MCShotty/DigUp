@@ -129,7 +129,7 @@ public enum AppPaths {
         #if os(macOS)
         return home.appendingPathComponent("Library/Application Support/DigUp")
         #elseif os(Windows)
-        if let local = environment["LOCALAPPDATA"], !local.isEmpty {
+        if let local = IntelNPUBootstrap.envValue("LOCALAPPDATA", in: environment), !local.isEmpty {
             return URL(fileURLWithPath: local).appendingPathComponent("DigUp")
         }
         return home.appendingPathComponent("AppData/Local/DigUp")

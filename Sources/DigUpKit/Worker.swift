@@ -102,17 +102,13 @@ public struct WorkerConfig: Sendable {
 
     /// The native OpenVINO Intel NPU/GPU Python worker in `folder` (`worker/intel-npu` or bundled `npu-worker`).
     public static func intelNPU(_ folder: URL, model: URL, cacheDir: URL? = nil,
-                                device: String? = nil) throws -> WorkerConfig {
-        if IntelNPU.samePath(folder, IntelNPU.installedWorkerDirectory),
-           IntelNPU.scriptSyncNeeded(in: folder) {
-            try? IntelNPUBootstrap.syncWorkerScriptLocked(into: folder)
-        }
-        guard let python = IntelNPU.pythonExecutable(in: folder) else {
+                                device: String? = nil,
+                                environment: [String: String] = ProcessInfo.processInfo.environment) throws -> WorkerConfig {
+        guard let python = IntelNPU.pythonExecutable(in: folder, environment: environment) else {
             throw WorkerError.notFound("Intel NPU worker Python environment missing in \(folder.path)")
         }
-        let script = folder.appendingPathComponent("digup_npu_worker.py")
-        guard FileManager.default.fileExists(atPath: script.path) else {
-            throw WorkerError.notFound("Intel NPU worker script missing: \(script.path)")
+        guard let script = IntelNPU.resolveWorkerScript(in: folder, environment: environment) else {
+            throw WorkerError.notFound("Intel NPU worker script missing: \(folder.appendingPathComponent("digup_npu_worker.py").path)")
         }
         // `-u` forces unbuffered stdio because `-I` (isolated mode) ignores `PYTHONUNBUFFERED=1`.
         var arguments = ["-I", "-u", script.path, "--model", model.path]

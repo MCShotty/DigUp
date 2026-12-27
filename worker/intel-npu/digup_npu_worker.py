@@ -2138,9 +2138,11 @@ class OpenVINONPUEmbedder:
         self._last_timing_ms = None
 
         self._load_seconds = round(time.perf_counter() - started, 2)
+        script_file = globals().get("__file__")
+        script_label = str(Path(script_file).resolve()) if script_file else "?"
         log(
             f"ready in {self._load_seconds} s ({'text-only' if text_only else 'full'}, "
-            f"device={self.device}, dir={self.model_dir.name}, cache={self.cache_root})"
+            f"device={self.device}, dir={self.model_dir.name}, cache={self.cache_root}, script={script_label})"
         )
 
     def _init_device_metadata(self) -> None:

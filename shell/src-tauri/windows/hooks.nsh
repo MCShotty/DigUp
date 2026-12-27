@@ -26,6 +26,26 @@
   ${EndIf}
 !macroend
 
+; Immediately sync the newly installed OpenVINO worker script into an already-bootstrapped %LOCALAPPDATA%\DigUp\npu-worker
+; so upgrades never leave a stale script behind for manual CLI invocations or existing installations.
+!macro NSIS_HOOK_POSTINSTALL
+  SetShellVarContext current
+  ${If} $LOCALAPPDATA != ""
+  ${AndIf} $INSTDIR != ""
+    ${If} ${FileExists} "$LOCALAPPDATA\DigUp\npu-worker\*.*"
+      ${If} ${FileExists} "$INSTDIR\helper\npu-worker\digup_npu_worker.py"
+        Delete "$LOCALAPPDATA\DigUp\npu-worker\digup_npu_worker.py"
+        CopyFiles /SILENT /FILESONLY "$INSTDIR\helper\npu-worker\digup_npu_worker.py" "$LOCALAPPDATA\DigUp\npu-worker"
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\helper\npu-worker\pyproject.toml"
+        Delete "$LOCALAPPDATA\DigUp\npu-worker\pyproject.toml"
+        CopyFiles /SILENT /FILESONLY "$INSTDIR\helper\npu-worker\pyproject.toml" "$LOCALAPPDATA\DigUp\npu-worker"
+      ${EndIf}
+      RMDir /r "$LOCALAPPDATA\DigUp\npu-worker\__pycache__"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; Stop stray helper processes before uninstall removes `$INSTDIR\helper`.
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro DIGUP_STOP_HELPERS

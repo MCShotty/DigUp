@@ -261,6 +261,31 @@ public enum IntelNPU {
         AppPaths.applicationSupport.appendingPathComponent("npu-worker")
     }
 
+    /// Path to the currently running `digup` executable (uses Win32 `GetModuleFileNameW` on Windows so it never
+    /// depends on `Bundle.main` initialization quirks).
+    static func currentExecutableURL() -> URL? {
+        #if os(Windows)
+        var capacity = Int(MAX_PATH)
+        while capacity <= 32_768 {
+            var buffer = [WCHAR](repeating: 0, count: capacity)
+            let written = buffer.withUnsafeMutableBufferPointer { ptr -> DWORD in
+                guard let base = ptr.baseAddress else { return 0 }
+                return GetModuleFileNameW(nil, base, DWORD(ptr.count))
+            }
+            if written == 0 { break }
+            if Int(written) < capacity - 1 {
+                let path = String(decoding: buffer[..<Int(written)], as: UTF16.self)
+                if !path.isEmpty {
+                    return URL(fileURLWithPath: path)
+                }
+                break
+            }
+            capacity *= 2
+        }
+        #endif
+        return Bundle.main.executableURL
+    }
+
     /// Candidate directories searched for the Intel NPU worker, in priority order.
     static func candidateWorkerDirectories(environment: [String: String] = ProcessInfo.processInfo.environment) -> [URL] {
         var candidates: [URL] = []
@@ -269,7 +294,7 @@ public enum IntelNPU {
            !chosen.isEmpty {
             candidates.append(URL(fileURLWithPath: chosen))
         }
-        if let executable = Bundle.main.executableURL {
+        if let executable = currentExecutableURL() {
             candidates.append(executable.deletingLastPathComponent().appendingPathComponent("npu-worker"))
         }
         candidates.append(installedWorkerDirectory)
@@ -290,7 +315,7 @@ public enum IntelNPU {
            !chosen.isEmpty {
             sources.append(URL(fileURLWithPath: chosen))
         }
-        if let executable = Bundle.main.executableURL {
+        if let executable = currentExecutableURL() {
             sources.append(executable.deletingLastPathComponent().appendingPathComponent("npu-worker"))
         }
         sources.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -321,9 +346,35 @@ public enum IntelNPU {
         return sourceData != destData
     }
 
+    /// Resolves the `digup_npu_worker.py` script to execute for `folder`.
+    /// When `folder` is the managed `installedWorkerDirectory` (or `managedDirectory` in tests) and a bundled
+    /// script exists alongside `digup` (or via `DIGUP_NPU_WORKER_DIR`), best-effort syncs it into `folder` and
+    /// executes the bundled script directly so a stale or locked copy in `<appSupport>/npu-worker` can never run.
+    public static func resolveWorkerScript(
+        in folder: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        managedDirectory: URL = installedWorkerDirectory
+    ) -> URL? {
+        if samePath(folder, managedDirectory),
+           let bundled = bundledWorkerScript(environment: environment, excluding: folder) {
+            if scriptSyncNeeded(in: folder, environment: environment) {
+                do {
+                    try IntelNPUBootstrap.syncWorkerScriptLocked(into: folder, environment: environment)
+                } catch {
+                    let msg = "[intel-npu] warning: failed to sync worker script into \(folder.path): \(error); running bundled script \(bundled.path)\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(msg.utf8))
+                }
+            }
+            return bundled
+        }
+        let local = folder.appendingPathComponent("digup_npu_worker.py")
+        return FileManager.default.fileExists(atPath: local.path) ? local : nil
+    }
+
     /// Where the OpenVINO Intel NPU worker (`digup_npu_worker.py`) lives.
-    /// Prefers a directory that already has BOTH `digup_npu_worker.py` and an executable Python runtime, so an
-    /// auto-bootstrapped runtime in `<appSupport>/npu-worker` is chosen ahead of a script-only `<exe>/npu-worker`.
+    /// Prefers a directory that already has BOTH `digup_npu_worker.py` (or a bundled script for the managed dir)
+    /// and an executable Python runtime, so an auto-bootstrapped runtime in `<appSupport>/npu-worker` is chosen
+    /// ahead of a script-only `<exe>/npu-worker`.
     /// Requires `.ready == IntelNPUBootstrap.runtimeStamp` before accepting `installedWorkerDirectory`.
     public static func workerDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
         let candidates = candidateWorkerDirectories(environment: environment)
@@ -331,18 +382,21 @@ public enum IntelNPU {
         func isAcceptableManaged(_ folder: URL) -> Bool {
             !samePath(folder, managed) || hasCurrentReadyStamp(in: folder)
         }
+        func hasScript(_ folder: URL) -> Bool {
+            let script = folder.appendingPathComponent("digup_npu_worker.py")
+            if FileManager.default.fileExists(atPath: script.path) { return true }
+            return samePath(folder, managed) && bundledWorkerScript(environment: environment, excluding: folder) != nil
+        }
         for folder in candidates {
             guard isAcceptableManaged(folder) else { continue }
-            let script = folder.appendingPathComponent("digup_npu_worker.py")
-            if FileManager.default.fileExists(atPath: script.path),
+            if hasScript(folder),
                pythonExecutable(in: folder, environment: environment) != nil {
                 return folder
             }
         }
         for folder in candidates {
             guard isAcceptableManaged(folder) else { continue }
-            let script = folder.appendingPathComponent("digup_npu_worker.py")
-            if FileManager.default.fileExists(atPath: script.path) {
+            if hasScript(folder) {
                 return folder
             }
         }
@@ -463,9 +517,8 @@ public enum IntelNPU {
         guard let python = pythonExecutable(in: folder, environment: environment) else {
             return ProbeResult(available: false, error: "Intel NPU worker Python environment missing in \(folder.path)")
         }
-        let script = folder.appendingPathComponent("digup_npu_worker.py")
-        guard FileManager.default.fileExists(atPath: script.path) else {
-            return ProbeResult(available: false, error: "missing \(script.path)")
+        guard let script = resolveWorkerScript(in: folder, environment: environment) else {
+            return ProbeResult(available: false, error: "missing \(folder.appendingPathComponent("digup_npu_worker.py").path)")
         }
 
         let process = Process()
@@ -743,19 +796,48 @@ public enum IntelNPU {
         return existing == IntelNPUBootstrap.runtimeStamp
     }
 
-    public static func samePath(_ a: URL, _ b: URL) -> Bool {
-        func normalize(_ url: URL) -> String {
-            var p = url.resolvingSymlinksInPath().standardizedFileURL.path
-            while p.count > 1 && (p.hasSuffix("/") || p.hasSuffix("\\")) {
+    static func normalizePathForComparison(_ raw: String, isWindows: Bool = {
+        #if os(Windows)
+        return true
+        #else
+        return false
+        #endif
+    }()) -> String {
+        var p = raw
+        if isWindows {
+            p = p.replacingOccurrences(of: "\\", with: "/")
+            if p.hasPrefix("//?/UNC/") || p.hasPrefix("//?/unc/") {
+                p = "//" + p.dropFirst(8)
+            } else if p.hasPrefix("//?/") || p.hasPrefix("//./") {
+                p = String(p.dropFirst(4))
+            }
+            if p.count >= 3, p.first == "/" {
+                let drive = p[p.index(after: p.startIndex)]
+                let colon = p[p.index(p.startIndex, offsetBy: 2)]
+                if drive.isASCII && drive.isLetter && colon == ":" {
+                    p.removeFirst()
+                }
+            }
+            while p.count > 1 && p.hasSuffix("/") {
+                if p.count == 3,
+                   let first = p.first, first.isASCII && first.isLetter,
+                   p[p.index(after: p.startIndex)] == ":" {
+                    break
+                }
                 p.removeLast()
             }
-            #if os(Windows)
             return p.lowercased()
-            #else
-            return p
-            #endif
         }
-        return normalize(a) == normalize(b)
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        return p
+    }
+
+    public static func samePath(_ a: URL, _ b: URL) -> Bool {
+        let normA = normalizePathForComparison(a.resolvingSymlinksInPath().standardizedFileURL.path)
+        let normB = normalizePathForComparison(b.resolvingSymlinksInPath().standardizedFileURL.path)
+        return normA == normB
     }
 
     /// Removes `$APPDIR` entries from `LD_LIBRARY_PATH` and `PYTHONPATH` (pure helper for Linux AppImage).

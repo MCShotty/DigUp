@@ -869,4 +869,69 @@ import Testing
         #expect(doneCalled.get() == false)
     }
     #endif
+
+    @Test func normalizePathForComparisonHandlesWindowsVariants() {
+        let a = IntelNPU.normalizePathForComparison(#"C:\Users\Alex\AppData\Local\DigUp\npu-worker\"#, isWindows: true)
+        let b = IntelNPU.normalizePathForComparison("/c:/users/alex/appdata/local/digup/npu-worker", isWindows: true)
+        let c = IntelNPU.normalizePathForComparison(#"\\?\C:\Users\Alex\AppData\Local\DigUp\npu-worker"#, isWindows: true)
+        let d = IntelNPU.normalizePathForComparison(#"\C:\Users\Alex\AppData\Local\DigUp\npu-worker/"#, isWindows: true)
+        #expect(a == "c:/users/alex/appdata/local/digup/npu-worker")
+        #expect(a == b)
+        #expect(a == c)
+        #expect(a == d)
+
+        let root = IntelNPU.normalizePathForComparison(#"C:\"#, isWindows: true)
+        #expect(root == "c:/")
+        let unc = IntelNPU.normalizePathForComparison(#"\\?\UNC\Server\Share\DigUp\"#, isWindows: true)
+        #expect(unc == "//server/share/digup")
+    }
+
+    @Test func resolveWorkerScriptPrefersBundledAndSyncsManagedDirectory() throws {
+        let bundledDir = folder.appendingPathComponent("bundled-npu-worker")
+        let managedDir = folder.appendingPathComponent("managed-npu-worker")
+        let customDir = folder.appendingPathComponent("custom-npu-worker")
+        try FileManager.default.createDirectory(at: bundledDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: managedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+
+        let bundledScript = bundledDir.appendingPathComponent("digup_npu_worker.py")
+        let managedScript = managedDir.appendingPathComponent("digup_npu_worker.py")
+        let customScript = customDir.appendingPathComponent("digup_npu_worker.py")
+        try Data("# fresh-v2\n".utf8).write(to: bundledScript)
+        try Data("# stale-v1\n".utf8).write(to: managedScript)
+        try Data("# custom-v1\n".utf8).write(to: customScript)
+
+        let env = ["DIGUP_NPU_WORKER_DIR": bundledDir.path]
+
+        // Managed directory runs bundled script directly AND syncs its local copy so manual CLI stays fresh.
+        let resolvedManaged = IntelNPU.resolveWorkerScript(
+            in: managedDir,
+            environment: env,
+            managedDirectory: managedDir
+        )
+        #expect(resolvedManaged != nil)
+        #expect(IntelNPU.samePath(resolvedManaged!, bundledScript))
+        #expect(try String(contentsOf: managedScript, encoding: .utf8) == "# fresh-v2\n")
+
+        // Even when the managed directory script is missing entirely, bundled script still resolves and repopulates it.
+        try FileManager.default.removeItem(at: managedScript)
+        let repopulated = IntelNPU.resolveWorkerScript(
+            in: managedDir,
+            environment: env,
+            managedDirectory: managedDir
+        )
+        #expect(repopulated != nil)
+        #expect(IntelNPU.samePath(repopulated!, bundledScript))
+        #expect(try String(contentsOf: managedScript, encoding: .utf8) == "# fresh-v2\n")
+
+        // Non-managed custom directory keeps using its own script untouched.
+        let resolvedCustom = IntelNPU.resolveWorkerScript(
+            in: customDir,
+            environment: env,
+            managedDirectory: managedDir
+        )
+        #expect(resolvedCustom != nil)
+        #expect(IntelNPU.samePath(resolvedCustom!, customScript))
+        #expect(try String(contentsOf: customScript, encoding: .utf8) == "# custom-v1\n")
+    }
 }
