@@ -554,7 +554,7 @@ extension VideoExtractor {
         let side = max(1, pixels)
         let rest = ["-an", "-sn", "-dn", "-frames:v", "1", "-vf",
                     "scale='min(iw,\(side))':'min(ih,\(side))':force_original_aspect_ratio=decrease",
-                    "-q:v", "3", "-y", out.path]
+                    "-q:v", "3", "-f", "image2", "-update", "1", "-y", out.path]
         let isTS = Rules.isMPEGTransportStream(url)
         func hasOutput() -> Bool {
             FileSystem.info(of: out.path).map { $0.isRegular && $0.size > 0 } ?? false

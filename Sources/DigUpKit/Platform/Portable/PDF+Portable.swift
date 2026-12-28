@@ -55,13 +55,6 @@ enum PDFium {
             .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
-    /// Runs `body` with `PDFium.lock` temporarily released (for pure Swift/stb work that touches no PDFium state).
-    static func unlocked<T>(_ body: () throws -> T) rethrows -> T {
-        lock.unlock()
-        defer { lock.lock() }
-        return try body()
-    }
-
     /// Fits a page's PDF point size into a `pixels` square, rejecting non-finite, non-positive, or oversized boxes.
     static func renderDimensions(width: Double, height: Double, pixels: Int) -> (width: Int, height: Int)? {
         guard pixels > 0, width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
@@ -126,10 +119,14 @@ extension PDFExtractor {
     /// text layer came out in glyph order are rendered.
     static func pages(of url: URL, range: (Int) -> Range<Int>, minText: Int, renderPixels: Int, to folder: URL)
         throws -> (pages: [Page], total: Int, title: String?) {
-        try PDFium.withDocument(url) { document in
+        enum CollectedPage {
+            case text(number: Int, text: String)
+            case rendered(number: Int, text: String, garbled: String?, image: RGBImage)
+        }
+        let collected = try PDFium.withDocument(url) { document -> (items: [CollectedPage], total: Int, title: String?) in
             let total = Int(FPDF_GetPageCount(document))
             guard total > 0 else { return ([], 0, PDFium.meta(document, "Title")) }
-            var pages: [Page] = []
+            var items: [CollectedPage] = []
             for index in range(total).clamped(to: 0..<total) {
                 var text = ""
                 var garbled: String?
@@ -142,7 +139,7 @@ extension PDFExtractor {
                     switch PageTextProblem.check(text) {
                     case .lostLetters, nil:
                         if text.count >= minText {
-                            pages.append(Page(number: index + 1, text: text, imagePath: nil))
+                            items.append(.text(number: index + 1, text: text))
                             skip = true
                         }
                     case .glyphOrder:
@@ -154,14 +151,23 @@ extension PDFExtractor {
                 }
                 if skip { continue }
                 guard let image = rendered else { continue }
-                let out = folder.appendingPathComponent(UUID().uuidString + ".png")
-                try PDFium.unlocked {
-                    try image.write(to: out, png: true)
-                }
-                pages.append(Page(number: index + 1, text: text, imagePath: out.path, garbled: garbled))
+                items.append(.rendered(number: index + 1, text: text, garbled: garbled, image: image))
             }
-            return (pages, total, PDFium.meta(document, "Title"))
+            return (items, total, PDFium.meta(document, "Title"))
         }
+        var pages: [Page] = []
+        pages.reserveCapacity(collected.items.count)
+        for item in collected.items {
+            switch item {
+            case .text(let number, let text):
+                pages.append(Page(number: number, text: text, imagePath: nil))
+            case .rendered(let number, let text, let garbled, let image):
+                let out = folder.appendingPathComponent(UUID().uuidString + ".png")
+                try image.write(to: out, png: true)
+                pages.append(Page(number: number, text: text, imagePath: out.path, garbled: garbled))
+            }
+        }
+        return (pages, collected.total, collected.title)
     }
 }
 

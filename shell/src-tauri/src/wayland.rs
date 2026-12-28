@@ -35,7 +35,6 @@ fn valid_area(area: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
 
 /// Validates floating-point coordinates from JS before converting to integer GTK coordinates: rejects NaN/infinity,
 /// negative origins, non-positive sizes, and values overflowing `i32`.
-#[allow(dead_code)]
 pub fn valid_area_f64(x: f64, y: f64, width: f64, height: f64) -> Option<(i32, i32, i32, i32)> {
     if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
         return None;

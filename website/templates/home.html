@@ -36,13 +36,13 @@
      {"kind": "Images", "rows": [{"img": "thumb-2214.jpg", "name": "IMG_2214.jpg", "where": "~/Pictures/Kenya 2025"},
                                 {"img": "thumb-2219.jpg", "name": "IMG_2219.jpg", "where": "~/Pictures/Kenya 2025"}]}],
    "media": "zebra.jpg", "title": "Masai Mara - day 2.mp4", "where": "~/Movies/Kenya 2025",
-   "meta": "Video · Aug 15, 2025 · 1:03 · 88.8 MB", "why": "Matches the frame at 0:42", "open": "Open at 0:42",
+   "meta": "Video · Aug 15, 2025 · 1:03 · 89 MB", "why": "Matches the frame at 0:42", "open": "Open at 0:42",
    "count": "3 results", "space": "Quick Look at 0:42"},
   {"id": "audio", "chip": "A minute in a podcast", "icon": "audio", "queries": ["where they talk about sleep"],
    "caption": "Jumps to the minute of the podcast where they talk about sleep.",
    "groups": [{"kind": "Audio", "rows": [{"img": "thumb-podcast.jpg", "name": "The Long Run - Ep 14.mp3", "where": "~/Music/Podcasts", "tag": "7:55", "on": true}]}],
-   "wave": true, "window": [57.7, 3.6], "range": "7:55 – 8:25 of 13:43", "title": "The Long Run - Ep 14.mp3", "where": "~/Music/Podcasts",
-   "meta": "Audio · Sep 30, 2026 · 13:43 · 13.2 MB", "why": "Matches what's heard at 7:55", "open": "Open",
+   "wave": true, "window": [57.7, 3.6], "range": "7:55–8:25 of 13:43", "title": "The Long Run - Ep 14.mp3", "where": "~/Music/Podcasts",
+   "meta": "Audio · Sep 30, 2026 · 13:43 · 13 MB", "why": "Matches what's heard at 7:55", "open": "Open",
    "count": "1 result", "space": "Quick Look at 7:55"},
   {"id": "pdf", "chip": "A page in a PDF", "icon": "doc", "queries": ["the clause about pets in the lease"],
    "caption": "Shows the page of the lease with the clause, among eight pages.",
@@ -87,7 +87,7 @@
 {% block main %}
 <section class="hero wrap">
   {% if releases %}{% set newest = releases[0] %}
-  <a class="announce" href="{{ url('changelog/') }}#{{ newest.tag }}"><span class="announce-dot" aria-hidden="true"></span><span>New: {{ newest.title }}</span>{{ icon('chevron') }}</a>
+  <a class="announce" href="{{ url('changelog/') }}#{{ newest.tag }}"><span class="announce-dot" aria-hidden="true"></span><span>New: {{ newest.title }}</span></a>
   {% endif %}
   <h1>Describe it.<br><span class="dig">Dig it up.</span></h1>
   <p class="hero-lede">Search your computer by what's in your files. DigUp runs {{ site.model.by }}'s {{ site.model.name }} on your own machine, so a few words find the photo, the PDF page, the minute in a recording or the moment in a video.</p>
@@ -102,7 +102,7 @@
   <p class="hero-req">
     <span class="os-mac-only">{% if latest.mac %}Version {{ latest.mac.version }} · {% endif %}Apple Silicon, macOS 14 or later</span>
     <span class="os-windows-only">{% if latest.windows %}Version {{ latest.windows.version }} · {% endif %}64-bit Windows 10 or 11 · in beta</span>
-    <span class="os-linux-only">{% if latest.linux_deb %}Version {{ latest.linux_deb.version }} · {% endif %}.deb or AppImage, x86-64 · in beta</span>
+    <span class="os-linux-only">{% if latest.linux_deb %}Version {{ latest.linux_deb.version }} · {% endif %}.deb or AppImage, 64-bit Intel or AMD · in beta</span>
     <span class="hero-req-free">Free and open source</span>
   </p>
 </section>
@@ -112,13 +112,13 @@
     <div class="desk-wall" aria-hidden="true"></div>
     <div class="desk-top" aria-hidden="true">
       <span class="desk-top-left"><span class="os-mac">Finder&nbsp;&nbsp; File&nbsp;&nbsp; Edit&nbsp;&nbsp; View&nbsp;&nbsp; Go&nbsp;&nbsp; Window</span><span class="os-linux-only">Activities</span></span>
-      <span class="desk-top-mid os-linux-only">Oct 22&nbsp; 9:41</span>
-      <span class="desk-top-right"><img src="{{ asset('img/icon.svg') }}" alt="" width="16" height="16"><span class="os-mac">Wed 9:41</span></span>
+      <span class="desk-top-mid os-linux-only">Oct 22, 2026 · 9:41</span>
+      <span class="desk-top-right"><img src="{{ asset('img/icon.svg') }}" alt="" width="16" height="16"><span class="os-mac">Oct 22, 2026 · 9:41</span><span class="desk-top-clock os-linux-only">9:41</span></span>
     </div>
     <div class="panel" data-panel>
       <div class="panel-field">{{ icon('search') }}<span class="panel-query" data-query dir="auto">{{ scenes[0].queries[0] }}</span><span class="panel-caret" aria-hidden="true"></span></div>
       {% for s in scenes %}
-      <div class="panel-scene" data-scene="{{ s.id }}" data-queries="{{ s.queries | tojson | forceescape }}"{% if not loop.first %} hidden{% endif %}>
+      <div class="panel-scene" id="scene-panel-{{ s.id }}" role="tabpanel" aria-labelledby="scene-tab-{{ s.id }}" tabindex="{{ '0' if loop.first else '-1' }}" data-scene="{{ s.id }}" data-queries="{{ s.queries | tojson | forceescape }}"{% if not loop.first %} hidden{% endif %}>
         <div class="panel-list">
           {% for g in s.groups %}
           <p class="panel-kind">{{ g.kind }}</p>
@@ -159,15 +159,15 @@ export async function <mark>retry</mark>&lt;T&gt;(
       </div>
       {% endfor %}
     </div>
-    <div class="desk-bottom os-windows-only" aria-hidden="true"><span class="tb-icons"><i></i><span class="tb-search">{{ icon('search') }} Search</span><i></i><i></i></span><span class="tb-tray"><img src="{{ asset('img/icon.svg') }}" alt="" width="16" height="16">9:41 AM</span></div>
+    <div class="desk-bottom os-windows-only" aria-hidden="true"><span class="tb-search">{{ icon('search') }} Search</span><span class="tb-tray"><img src="{{ asset('img/icon.svg') }}" alt="" width="16" height="16">9:41</span></div>
   </div>
 
   <div class="scenes" role="tablist" aria-label="Example searches">
     {% for s in scenes %}
-    <button class="scene-chip" type="button" role="tab" data-scene-chip="{{ s.id }}" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ icon(s.icon) }}{{ s.chip }}</button>
+    <button class="scene-chip" type="button" role="tab" id="scene-tab-{{ s.id }}" aria-controls="scene-panel-{{ s.id }}" tabindex="{{ '0' if loop.first else '-1' }}" data-scene-chip="{{ s.id }}" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ icon(s.icon) }}{{ s.chip }}</button>
     {% endfor %}
   </div>
-  <p class="scene-caption" data-caption aria-live="polite">{{ scenes[0].caption }}</p>
+  <p class="scene-caption" data-caption aria-live="off">{{ scenes[0].caption }}</p>
   {% for s in scenes %}<template data-caption-for="{{ s.id }}">{{ s.caption }}</template>{% endfor %}
   <p class="stage-foot"><span class="stage-shortcut">{{ keycaps(['⇧', '⌘', 'Space'], ['Ctrl', 'Shift', 'Space']) }} opens it from any app</span></p>
   <figure class="video-inline" data-yt>
@@ -177,7 +177,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
       <span class="video-play">{{ icon('play') }}</span>
       <span class="video-length">{{ site.video.length }}</span>
     </a>
-    <figcaption>The video plays from YouTube when you start it; nothing loads from YouTube before that. <a href="{{ site.video.url }}">Watch on YouTube</a></figcaption>
+    <figcaption>The video plays from YouTube when you start it; nothing loads from YouTube before that. <a class="ext-link" href="{{ site.video.url }}">Watch on YouTube<span aria-hidden="true"> ↗</span></a></figcaption>
   </figure>
 </section>
 
@@ -185,7 +185,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
   <div class="wrap">
     <header class="section-head">
       <h2>One model, one space for every kind of file</h2>
-      <p>{{ site.model.name }} is the embedding model {{ site.model.by }} released in {{ site.model.released }}. It turns text, pictures, sound and video into points in one shared space, where things that mean the same land close together, in {{ site.model.languages }} languages. It's open ({{ site.model.license }}) and small enough, at {{ site.model.params }} parameters, to run on a laptop.</p>
+      <p>{{ site.model.name }} is an open model {{ site.model.by }} released in {{ site.model.released }} that understands meaning across media. It maps text, pictures, sound and video into one shared space where things that mean the same land close together, in {{ site.model.languages }} languages. It's free to use ({{ site.model.license }}) and compact enough to run right on a laptop.</p>
     </header>
     {% if space %}
     {% set first = space.searches[0] %}
@@ -196,16 +196,14 @@ export async function <mark>retry</mark>&lt;T&gt;(
           {%- elif c.peaks %}<span class="sc-wave">{% for h in c.peaks %}<i style="height:{{ (h * 100) | round | int }}%"></i>{% endfor %}</span>{% if c.at %}<span class="sc-at">{{ c.at }}</span>{% endif %}
           {%- elif c.excerpt %}<span class="sc-text" dir="auto">{{ c.excerpt }}</span>{% endif -%}
         </div>
-        <p class="sc-foot"><span class="sc-role">{{ c.role }}</span><span class="sc-cos" title="cosine similarity">{{ '%.2f' % c.cos }}</span></p>
+        <p class="sc-foot"><span class="sc-role">{{ c.role }}</span><span class="sc-cos" title="match score (how closely the meanings align)">{{ '%.2f' % c.cos }}</span></p>
         <p class="sc-name" dir="auto">{{ c.name }}</p>
       </div>
     {%- endmacro %}
     <figure class="space" data-space>
-      <div class="space-plane">
+      <div class="space-plane" id="space-panel" role="tabpanel" aria-labelledby="space-tab-0" tabindex="0">
         <span class="space-glow" data-space-glow style="left:{{ first.x }}%;top:{{ first.y }}%"></span>
         <svg class="space-svg" viewBox="0 0 1600 900" preserveAspectRatio="none" aria-hidden="true">
-          <defs><pattern id="space-grid" width="100" height="100" patternUnits="userSpaceOnUse"><path d="M100 0H0V100" fill="none" stroke="#a2c78e" stroke-opacity="0.07" stroke-width="1"/></pattern></defs>
-          <rect width="1600" height="900" fill="url(#space-grid)"/>
           <g class="space-points">{% for p in space.points %}<circle class="pt k-{{ p.k }}" cx="{{ p.x * 16 }}" cy="{{ p.y * 9 }}" r="3.8"/>{% endfor %}</g>
           <g class="space-lines" data-space-lines>{% for c in first.cards %}<line x1="{{ first.x * 16 }}" y1="{{ first.y * 9 }}" x2="{{ c.px * 16 }}" y2="{{ c.py * 9 }}"/>{% endfor %}</g>
           <g class="space-leads" data-space-leads></g>
@@ -215,13 +213,13 @@ export async function <mark>retry</mark>&lt;T&gt;(
         <span class="space-query" data-space-query style="left:{{ first.x }}%;top:{{ first.y }}%"></span>
         <div class="space-cards" data-space-cards>{% for c in first.cards %}{{ space_card(c) }}{% endfor %}</div>
         <p class="space-search">{{ icon('search') }}<span data-space-q dir="auto">{{ first.q }}</span></p>
-        <p class="space-count"><span class="space-key"><span><i class="k-image"></i>pictures</span><span><i class="k-video"></i>video frames</span><span><i class="k-audio"></i>sound</span><span><i class="k-text"></i>text</span></span><span>{{ space.n }} real {{ site.model.name }} vectors<span class="space-of"> of the demo's files</span> ({{ space.dim }}-d, shown in 2-D)</span></p>
+        <p class="space-count"><span class="space-key"><span><i class="k-image"></i>pictures</span><span><i class="k-video"></i>video frames</span><span><i class="k-audio"></i>sound</span><span><i class="k-text"></i>text</span></span><span>{{ space.n }} real {{ site.model.name }} points<span class="space-of"> of the demo's files</span> ({{ space.dim }}-D, shown in 2-D)</span></p>
       </div>
       <div class="space-queries" role="tablist" aria-label="Try a search">
-        {% for s in space.searches %}<button type="button" role="tab" class="space-chip" dir="auto" aria-selected="{{ 'true' if loop.first else 'false' }}" data-space-chip="{{ loop.index0 }}">{{ s.q }}</button>{% endfor %}
+        {% for s in space.searches %}<button type="button" role="tab" id="space-tab-{{ loop.index0 }}" aria-controls="space-panel" tabindex="{{ '0' if loop.first else '-1' }}" class="space-chip" dir="auto" aria-selected="{{ 'true' if loop.first else 'false' }}" data-space-chip="{{ loop.index0 }}">{{ s.q }}</button>{% endfor %}
       </div>
       <ol class="space-results" data-space-results>{% for c in first.cards %}<li><span class="sr-role">{{ c.role }}</span> <span class="sr-name" dir="auto">{{ c.name }}</span> <span class="sr-cos">{{ '%.2f' % c.cos }}</span></li>{% endfor %}</ol>
-      <figcaption>Every point is a real vector: a picture, a PDF page, a passage, a video frame or 30 seconds of sound from the files in the demo, laid out in two dimensions. A search lands among what it finds, and the cards are DigUp's best matches with their cosine similarity. Try the Bengali one, or the rice pudding: a search in one language finds files written in another.</figcaption>
+      <figcaption>Every point represents a real item from the demo: a picture, a PDF page, a passage, a video frame or 30 seconds of sound, placed in two dimensions by meaning. A search lands near what it finds, and the cards show DigUp's closest matches with their match score. Try the Bengali one, or the rice pudding: a search in one language finds files written in another.</figcaption>
     </figure>
     <script type="application/json" id="space-data">{{ space | tojson }}</script>
     {% endif %}
@@ -247,7 +245,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
       <article class="card">
         <div class="mini mini-exact" aria-hidden="true">
           <p class="mx-query">{{ icon('search') }}INV-2047</p>
-          <p class="mx-doc"><span class="mx-name">{{ icon('doc') }}Invoice INV-2047.pdf</span><span class="mx-line">Amount due for <mark>INV-2047</mark> by Oct 30</span></p>
+          <p class="mx-doc"><span class="mx-name">{{ icon('doc') }}Invoice INV-2047.pdf</span><span class="mx-line">Amount due for <mark>INV-2047</mark> by Oct 30, 2026</span></p>
         </div>
         <h3>Exact words, too</h3>
         <p>Invoice numbers, error codes and names are matched as written, next to the meaning. On a Mac that includes the text inside screenshots and scans.</p>
@@ -260,7 +258,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
           <img class="ml-hit" src="{{ asset('img/demo/thumb-4133.jpg') }}" alt="" width="52" height="52">
         </div>
         <h3>In any of {{ site.model.languages }} languages</h3>
-        <p>A search in one language finds files written in another. The evals cover English, Bengali and Arabic; the model knows many more.</p>
+        <p>A search in one language finds files written in another. The tests cover English, Bengali and Arabic; the model knows many more.</p>
       </article>
       <article class="card wide">
         <div class="mini mini-code" aria-hidden="true">
@@ -293,7 +291,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
           <span class="mk-row"><span class="mk-time">9:41:13</span><span class="mk-found">{{ icon('find') }}Searchable</span></span>
         </div>
         <h3>Keeps up quietly</h3>
-        <p>After the first pass, DigUp reads only what's new or changed, a moment after it lands. The model runs in a helper that quits when it's done.</p>
+        <p>After the first pass, DigUp reads only what's new or changed, a moment after it lands. The model runs in a background process that quits when it's done.</p>
       </article>
     </div>
   </div>
@@ -320,7 +318,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
     <div class="private-text">
       <h2>Nothing you index leaves your computer</h2>
       <p>The model, the index and every search stay on your machine. DigUp goes online for two things only, and neither carries anything about your files. No account, no telemetry.</p>
-      <p><a class="more" href="{{ url('docs/privacy/') }}">Privacy and security, in detail {{ icon('arrow-right') }}</a></p>
+      <p><a class="more" href="{{ url('docs/privacy/') }}">Privacy and security, in detail</a></p>
     </div>
     <div class="private-diagram" role="img" aria-label="Your folders, DigUp with EmbeddingGemma 2, and the index all stay on your computer. Two connections leave it: the model download, once, and a daily update check that can be turned off.">
       <div class="pd-box">
@@ -366,7 +364,7 @@ export async function <mark>retry</mark>&lt;T&gt;(
       </article>
       {% endfor %}
     </div>
-    <p class="platforms-more"><a href="{{ asset('video/demo.mp4') }}" data-video-open="demo">Watch the same searches on each system</a><a href="{{ url('download/') }}#compare">What differs between them</a><a href="{{ site.releases }}">All releases on GitHub</a><a href="{{ url('docs/contributing/') }}#build-from-source">Build from source</a></p>
+    <p class="platforms-more"><a href="{{ asset('video/demo.mp4') }}" data-video-open="demo">Watch the same searches on each system</a><a href="{{ url('download/') }}#compare">What differs between them</a><a class="ext-link" href="{{ site.releases }}">All releases on GitHub<span aria-hidden="true"> ↗</span></a><a href="{{ url('docs/contributing/') }}#build-from-source">Build from source</a></p>
   </div>
 </section>
 

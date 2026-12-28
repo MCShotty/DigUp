@@ -11,8 +11,8 @@ Nothing you index leaves your computer. This page says exactly what DigUp does, 
 
 DigUp goes online for two things only.
 
-1. The model, once. On first launch it downloads the two model files ({{ site.model.download }}) from [Hugging Face]({{ site.model.gguf_url }}), checks their size and SHA-256 against values built into the app, and keeps them. On a Mac you can also hand it files downloaded elsewhere.
-2. An update check, once a day. It asks GitHub for a small file listing the current release. The request carries what any download does, like the app's version and your system type, and nothing about your files or searches. Turn it off in Settings → General; an update is installed only when you choose it.
+- The model, once. On first launch it downloads the two model files ({{ site.model.download }}) from [Hugging Face]({{ site.model.gguf_url }}), checks their size and SHA-256 checksum (file fingerprint) against values built into the app, and keeps them. On a Mac you can also hand it files downloaded elsewhere.
+- An update check, once a day. It asks GitHub for a small file listing the current release. The request carries what any download does, like the app's version and your system type, and nothing about your files or searches. Turn it off in Settings → General; an update is installed only when you choose it.
 
 There's no account, no telemetry, no crash reporting and no analytics. Your searches are read by the model on your computer and never sent anywhere.
 

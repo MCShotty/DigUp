@@ -53,35 +53,35 @@ function openVinoTargetLabel(model) {
   if (info.hasIntelNpu && info.hasIntelGpu) return "Intel NPU and GPU";
   if (info.hasIntelGpu) return "Intel GPU";
   if (info.hasIntelNpu) return "Intel NPU";
-  return "OpenVINO";
+  return "Intel hardware";
 }
 
 function getOpenVinoStage(stageKey, hwLabel) {
-  const target = hwLabel || "OpenVINO";
+  const target = hwLabel || "Intel hardware";
   const stages = {
     downloading_uv: {
       step: 1,
       short: "Downloading installer (1/4)",
-      label: "Downloading OpenVINO runtime installer",
-      note: "Step 1 of 4: Downloading the uv runtime tool once (verified by SHA-256).",
+      label: "Downloading hardware setup tool",
+      note: "Step 1 of 4: Downloading the one-time setup tool.",
     },
     installing_python: {
       step: 2,
-      short: "Installing Python (2/4)",
-      label: "Installing OpenVINO Python runtime",
-      note: `Step 2 of 4: Setting up an isolated Python environment for ${target}.`,
+      short: "Setting up runtime (2/4)",
+      label: `Setting up runtime for ${target}`,
+      note: `Step 2 of 4: Preparing a dedicated runtime for ${target}.`,
     },
     installing_packages: {
       step: 3,
-      short: "Installing OpenVINO (3/4)",
-      label: `Installing OpenVINO for ${target}`,
-      note: "Step 3 of 4: Installing OpenVINO and tokenizer packages. This may take a couple of minutes.",
+      short: "Installing support (3/4)",
+      label: `Installing acceleration for ${target}`,
+      note: "Step 3 of 4: Installing hardware acceleration files. This may take a couple of minutes.",
     },
     probing: {
       step: 4,
       short: "Checking hardware (4/4)",
-      label: `Checking ${target} hardware`,
-      note: `Step 4 of 4: Verifying OpenVINO access to ${target}.`,
+      label: `Checking ${target}`,
+      note: `Step 4 of 4: Verifying access to ${target}.`,
     },
   };
   return stages[stageKey] || null;
@@ -175,7 +175,7 @@ function showPageError(message, withRetry = false) {
   const textEl = $("page-error-text");
   const retryBtn = $("page-error-retry");
   if (!el || !textEl) return;
-  textEl.textContent = String(message || "");
+  textEl.textContent = message ? humanizeError(message, "Something went wrong. Try again.") : "";
   el.hidden = !message;
   if (retryBtn) retryBtn.hidden = !withRetry;
 }
@@ -430,7 +430,17 @@ function folderBox(row) {
   else if (part && Object.values(part.files).some((count) => count > 0)) text.append(element("div", "counts", countsText(part.files)));
   else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "No supported files in selected subfolders" : codeMode ? "No code files" : "No supported files") : native(row)));
   header.append(disclosure, check, text);
-  if (answer && !answer.failed && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
+  if (answer?.failed) {
+    const retryBtn = element("button", "btn btn-sm", "Retry");
+    retryBtn.type = "button";
+    retryBtn.setAttribute("aria-label", `Retry checking ${label}`);
+    retryBtn.onclick = (event) => {
+      event.stopPropagation();
+      estimates.delete(rowKey);
+      estimate([row]);
+    };
+    header.append(retryBtn);
+  } else if (answer && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
   else if (!answer) header.append(element("div", "time quiet", "Checking"));
   header.onclick = (event) => {
     if (event.target.closest("button, input") || hasTextSelection()) return;
@@ -525,18 +535,8 @@ function countsText(files) {
   ].filter(Boolean).join(", ") || "No supported files";
 }
 
-/// Formats a byte count into a rough human-readable unit (KB, MB, GB).
 function roughBytes(count) {
-  if (count < 1e6) return `${Math.max(1, Math.round(count / 1e3))} KB`;
-  if (count < 1e9) return `${Math.round(count / 1e6)} MB`;
-  return `${(count / 1e9).toFixed(1)} GB`;
-}
-
-/// "45 s", "4 min", "1.5 h": the precision an estimate deserves (the Mac app's roughDuration).
-function roughDuration(seconds) {
-  if (seconds < 90) return `${Math.round(seconds)} s`;
-  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
-  return `${(seconds / 3600).toFixed(1)} h`;
+  return bytes(count);
 }
 
 $("add-folder").addEventListener("click", async () => {
@@ -605,9 +605,19 @@ function renderCode() {
     else if (answer) subtitle = codeCount ? `${codeCount.toLocaleString()} ${codeCount === 1 ? "code file" : "code files"}` : "No code files";
     text.append(element("div", answer?.readable === false ? "counts problem" : (answer ? "counts" : "path"), subtitle));
     row.append(checkbox(on ? "on" : "off", toggle, `Include code folder ${label}`, `code:${fKey}`), text);
-    if (answer && !answer.failed && answer.readable !== false && codeCount && timesReady) {
+    if (answer?.failed) {
+      const retryBtn = element("button", "btn btn-sm", "Retry");
+      retryBtn.type = "button";
+      retryBtn.setAttribute("aria-label", `Retry checking ${label}`);
+      retryBtn.onclick = (event) => {
+        event.stopPropagation();
+        codeEstimates.delete(fKey);
+        estimateCode([folder]);
+      };
+      row.append(retryBtn);
+    } else if (answer && answer.readable !== false && codeCount && timesReady) {
       const time = element("div", "time" + (on ? "" : " quiet"),
-                           answer.seconds < 1 ? "under a second" : `about ${roughDuration(answer.seconds)}`);
+                           answer.seconds < 1 ? "< 1 s" : `about ${roughDuration(answer.seconds)}`);
       if (answer.bytes > 0) time.append(element("small", "", roughBytes(answer.bytes)));
       row.append(time);
     } else if (!answer) {
@@ -925,13 +935,7 @@ function setAttr(el, name, value) {
 }
 
 function formatPausedUntil(epochSec) {
-  const targetMs = Number(epochSec) * 1000;
-  if (!Number.isFinite(targetMs) || targetMs <= 0) return "";
-  const diffMin = Math.ceil((targetMs - Date.now()) / 60000);
-  if (diffMin <= 0) return "resumes soon";
-  if (diffMin < 60) return `resumes in ${diffMin}m`;
-  const d = new Date(targetMs);
-  return `resumes at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+  return fmtPauseClock(epochSec, Date.now(), { prefix: false }) || "";
 }
 
 function expectedModelSizeText() {
@@ -946,10 +950,10 @@ function renderWelcomePrivacy() {
   const size = expectedModelSizeText();
   const usesOv = info.usesOpenVino != null ? Boolean(info.usesOpenVino) : Boolean(info.hasIntelNpu || info.hasIntelGpu);
   if (size) {
-    const detail = usesOv ? `${size}, including OpenVINO support` : size;
-    el.textContent = `Everything stays on this computer. DigUp downloads its local model (${detail}) once, then works offline.`;
+    const detail = usesOv ? `${size}, including hardware acceleration` : size;
+    el.textContent = `Everything stays on this computer. DigUp downloads its search model (${detail}) once, then works offline.`;
   } else {
-    el.textContent = "Everything stays on this computer. DigUp downloads its local model once, then works offline.";
+    el.textContent = "Everything stays on this computer. DigUp downloads its search model once, then works offline.";
   }
 }
 
@@ -1021,34 +1025,36 @@ function renderProgress() {
   if (isOpenVinoSetupState(model.state)) {
     title = "Setting up DigUp";
     const stage = getOpenVinoStage(model.stage, hwLabel);
-    label = stage ? stage.label : `Setting up OpenVINO for ${hwLabel}`;
+    label = stage ? stage.label : `Setting up ${hwLabel}`;
     time = stage ? `Step ${stage.step} of 4` : "";
     busy = true;
     showStageTrack = Boolean(stage);
     note = stage
       ? stage.note
-      : `Installing the OpenVINO runtime once so DigUp can accelerate indexing on ${hwLabel}.`;
+      : `Setting up hardware acceleration once for ${hwLabel}.`;
   } else if (model.state === "checking") {
     title = "Setting up DigUp";
     const verifying = Number(model.total) > 0;
-    label = verifying ? "Verifying model download" : "Checking model files";
+    label = verifying ? "Checking downloaded files" : "Checking search model";
     busy = true;
     note = verifying
-      ? "Checking SHA-256 integrity of the downloaded model files."
-      : "Checking whether the local AI model is already installed.";
+      ? "Verifying that downloaded model files are complete and undamaged."
+      : "Checking whether the search model is already installed.";
   } else if (model.state === "downloading") {
     title = "Setting up DigUp";
-    label = "Downloading model";
-    fraction = model.total ? Math.max(0, Math.min(1, model.bytes / model.total)) : 0;
+    label = "Downloading search model";
+    const dlBytes = Number(model.bytes) || 0;
+    const dlTotal = Number(model.total) || 0;
+    fraction = dlTotal > 0 ? Math.max(0, Math.min(1, dlBytes / dlTotal)) : 0;
     const pct = Math.max(0, Math.min(100, Math.floor(fraction * 100)));
     const rate = downloadRate();
-    time = `${pct}%` + (rate > 0 && model.total && model.total > model.bytes
-      ? `, about ${roughDuration((model.total - model.bytes) / rate)} left` : "");
-    const sizeText = model.total ? roughBytes(model.total) : expectedModelSizeText();
+    time = `${pct}%` + (rate > 0 && dlTotal > dlBytes
+      ? `, about ${roughDuration((dlTotal - dlBytes) / rate)} left` : "");
+    const sizeText = dlTotal > 0 ? roughBytes(dlTotal) : expectedModelSizeText();
     note = sizeText
       ? `${sizeText}, one-time download. Indexing starts automatically once complete.`
       : "One-time download. Indexing starts automatically once complete.";
-    if (model.problem) note = `${model.problem}. Retrying automatically.`;
+    if (model.problem) note = `${humanizeError(model.problem)}. Retrying automatically.`;
   } else if (model.state === "waiting") {
     title = "Setting up DigUp";
     label = "Waiting for network";
@@ -1057,16 +1063,16 @@ function renderProgress() {
   } else if (model.state === "failed") {
     title = "Action needed";
     const isOvFailure = Boolean(model.stage) || /npu|openvino|intel.?gpu|python|\buv\b/i.test(model.message || "");
-    label = isOvFailure ? "OpenVINO setup could not finish" : "Model download stopped";
+    label = isOvFailure ? "Hardware setup could not finish" : "Model download stopped";
     isError = true;
     showRetryModel = true;
     showDiag = true;
-    note = model.message || "The setup step stopped before finishing. Check your connection and try again.";
+    note = model.message ? humanizeError(model.message) : "The setup step stopped before finishing. Check your connection and try again.";
   } else if (state.measuring) {
     title = "Setting up DigUp";
-    label = "Benchmarking compute hardware";
+    label = "Measuring hardware speed";
     busy = true;
-    note = "Timing available devices once to select the fastest backend and estimate indexing speed.";
+    note = "Timing available hardware once to pick the fastest option and estimate indexing time.";
   } else if (state.activity === "failed") {
     title = "Action needed";
     label = state.line || "Indexing stopped";
@@ -1074,7 +1080,7 @@ function renderProgress() {
     showRetryIdx = true;
     retryIdxLabel = "Retry indexing";
     showDiag = true;
-    note = state.lastError || "Open Settings > Diagnostics to inspect what went wrong.";
+    note = state.lastError ? humanizeError(state.lastError) : "Open Settings > Diagnostics to inspect what went wrong.";
   } else if (state.paused) {
     title = "Indexing paused";
     const resumeText = state.pausedUntil ? formatPausedUntil(state.pausedUntil) : "";
@@ -1300,12 +1306,14 @@ function showModel(model) {
     text = Number(next.total) > 0 ? "Verifying model download" : "Checking model files";
     isLive = true;
   } else if (isOpenVinoSetupState(next.state)) {
-    text = ovStage ? `OpenVINO setup: ${ovStage.short}` : `Setting up OpenVINO for ${hwLabel}`;
+    text = ovStage ? `Hardware setup: ${ovStage.short}` : `Setting up ${hwLabel}`;
     isLive = true;
   } else if (next.state === "downloading") {
-    const pct = next.total ? Math.max(0, Math.min(100, Math.floor((100 * next.bytes) / next.total))) : 0;
-    text = next.total
-      ? `Downloading model (${pct}% of ${roughBytes(next.total)})`
+    const dlBytes = Number(next.bytes) || 0;
+    const dlTotal = Number(next.total) || 0;
+    const pct = dlTotal > 0 ? Math.max(0, Math.min(100, Math.floor((100 * dlBytes) / dlTotal))) : 0;
+    text = dlTotal > 0
+      ? `Downloading model (${pct}% of ${roughBytes(dlTotal)})`
       : "Downloading model";
     if (next.problem) text += ` (${next.problem}, retrying)`;
     isLive = true;
@@ -1376,21 +1384,7 @@ tauri.event.listen("speed", () => {
 // MARK: The shortcut
 
 function hotkeyParts(hotkey) {
-  if (typeof splitHotkey === "function") return splitHotkey(hotkey);
-  const raw = String(hotkey || "").trim();
-  if (!raw) return [];
-  if (/^[⌃⌥⇧⌘]/.test(raw)) {
-    const signs = [...raw.replace(/[^⌃⌥⇧⌘]/g, "")];
-    const key = raw.replace(/[⌃⌥⇧⌘]/g, "");
-    return [...signs, ...(key ? [key] : [])];
-  }
-  if (!raw.includes("+")) return [raw];
-  if (raw === "+") return ["+"];
-  const trailingPlus = /\+\s*\+$/.test(raw);
-  const body = trailingPlus ? raw.replace(/\+\s*\+$/, "") : raw;
-  const parts = body.split("+").map((part) => part.trim()).filter(Boolean);
-  if (trailingPlus) parts.push("+");
-  return parts;
+  return splitHotkey(hotkey);
 }
 
 function showKeys(hotkey) {

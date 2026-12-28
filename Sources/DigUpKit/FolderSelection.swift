@@ -255,6 +255,32 @@ public struct FolderSelection: Equatable, Sendable {
         skipped.removeAll { Self.samePath($0, folder) }
     }
 
+    /// True when `path` is absolute on the target platform: POSIX `/...`, or on Windows `/...`, `\\...` (UNC/`\\?\`),
+    /// or drive-qualified `<letter>:\...` / `<letter>:/...` (rejecting drive-relative paths such as `C:foo.txt`).
+    public static func isAbsolutePath(_ path: String, isWindows: Bool = {
+        #if os(Windows)
+        return true
+        #else
+        return false
+        #endif
+    }()) -> Bool {
+        if path.hasPrefix("/") { return true }
+        if isWindows {
+            if path.hasPrefix("\\\\") { return true }
+            if path.count >= 3 {
+                let i0 = path.startIndex
+                let i1 = path.index(after: i0)
+                let i2 = path.index(after: i1)
+                let drive = path[i0]
+                let isDriveLetter = (drive >= "A" && drive <= "Z") || (drive >= "a" && drive <= "z")
+                if isDriveLetter && path[i1] == ":" && (path[i2] == "\\" || path[i2] == "/") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Normalizes separators (`\` → `/` on Windows), leading drive slashes (`/C:/` → `C:/`), bare drive roots
     /// (`C:` → `C:/`), and trims non-root trailing slashes (`"/a/"` → `"/a"`, preserving `"/"` and `"C:/"`).
     static func normalizedPath(_ path: String) -> String {

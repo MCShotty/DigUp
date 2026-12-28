@@ -18,6 +18,31 @@ import Testing
         try? FileManager.default.removeItem(at: folder)
     }
 
+    private static func writeStubExecutable(to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(Windows)
+        let systemRoot = IntelNPUBootstrap.envValue("SystemRoot") ?? "C:\\Windows"
+        let candidates = [
+            URL(fileURLWithPath: systemRoot).appendingPathComponent("System32\\hostname.exe"),
+            URL(fileURLWithPath: systemRoot).appendingPathComponent("System32\\where.exe"),
+            URL(fileURLWithPath: "C:\\Windows\\System32\\hostname.exe"),
+            URL(fileURLWithPath: "C:\\Windows\\System32\\where.exe"),
+        ]
+        guard let source = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw NSError(
+                domain: "IntelNPUTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "no System32 stub PE binary found"]
+            )
+        }
+        try? FileManager.default.removeItem(at: url)
+        try FileManager.default.copyItem(at: source, to: url)
+        #else
+        try Data("#!/bin/sh\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        #endif
+    }
+
     @Test func mapsPCIDeviceIDsToGenerations() {
         #expect(IntelNPU.generation(forPCIDeviceID: "0x7d1d") == .meteorLake)
         #expect(IntelNPU.generation(forPCIDeviceID: "AD1D") == .arrowLake)
@@ -143,10 +168,7 @@ import Testing
         #endif
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
         let python = binDir.appendingPathComponent(pythonName)
-        try Data("#!/bin/sh\n".utf8).write(to: python)
-        #if !os(Windows)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
-        #endif
+        try Self.writeStubExecutable(to: python)
         let script = workerDir.appendingPathComponent("digup_npu_worker.py")
         try Data("print('ok')\n".utf8).write(to: script)
         let model = folder.appendingPathComponent("intel-npu")
@@ -167,14 +189,8 @@ import Testing
         let venvPy = workerDir.appendingPathComponent(".venv/bin/python")
         let basePy = workerDir.appendingPathComponent("python/bin/python3")
         #endif
-        try FileManager.default.createDirectory(at: venvPy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: basePy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("#!/bin/sh\n".utf8).write(to: venvPy)
-        try Data("#!/bin/sh\n".utf8).write(to: basePy)
-        #if !os(Windows)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: venvPy.path)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: basePy.path)
-        #endif
+        try Self.writeStubExecutable(to: venvPy)
+        try Self.writeStubExecutable(to: basePy)
 
         // `.venv` must win over `python/`.
         #expect(IntelNPU.pythonExecutable(in: workerDir, environment: [:])?.path == venvPy.path)
@@ -228,10 +244,7 @@ import Testing
         #endif
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
         let python = binDir.appendingPathComponent(pythonName)
-        try Data("#!/bin/sh\n".utf8).write(to: python)
-        #if !os(Windows)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
-        #endif
+        try Self.writeStubExecutable(to: python)
         try Data("print('worker')\n".utf8).write(to: target.appendingPathComponent("digup_npu_worker.py"))
         try Data((IntelNPUBootstrap.runtimeStamp + "\n").utf8).write(to: target.appendingPathComponent(".ready"))
 
@@ -362,22 +375,24 @@ import Testing
     }
 
     @Test func findOnPathHandlesCaseInsensitiveQuotedWindowsPathAndSkipsDirectories() throws {
+        #if os(Windows)
+        let toolName = "mytool.exe"
+        #else
+        let toolName = "mytool"
+        #endif
         let binDir = folder.appendingPathComponent("quoted bin")
-        let fakeDirTool = folder.appendingPathComponent("dir-collision/mytool")
+        let fakeDirTool = folder.appendingPathComponent("dir-collision/\(toolName)")
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: fakeDirTool, withIntermediateDirectories: true)
-        let realTool = binDir.appendingPathComponent("mytool")
-        try Data("#!/bin/sh\n".utf8).write(to: realTool)
-        #if !os(Windows)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realTool.path)
-        #endif
+        let realTool = binDir.appendingPathComponent(toolName)
+        try Self.writeStubExecutable(to: realTool)
 
         // Case-insensitive Path lookup with empty PATH, quoted folder, and colliding directory earlier on Path.
         let winEnv = [
             "PATH": "",
             "Path": "\"\(folder.appendingPathComponent("dir-collision").path)\";\"\(binDir.path)\"",
         ]
-        let found = IntelNPUBootstrap.findOnPath("mytool", environment: winEnv, isWindows: true)
+        let found = IntelNPUBootstrap.findOnPath(toolName, environment: winEnv, isWindows: true)
         #expect(found?.path == realTool.path)
     }
 
@@ -658,10 +673,7 @@ import Testing
         #endif
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
         let python = binDir.appendingPathComponent(pythonName)
-        try Data("#!/bin/sh\n".utf8).write(to: python)
-        #if !os(Windows)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
-        #endif
+        try Self.writeStubExecutable(to: python)
         let script = workerDir.appendingPathComponent("digup_npu_worker.py")
         try Data("print('ok')\n".utf8).write(to: script)
         let model = folder.appendingPathComponent("intel-npu")
@@ -946,5 +958,56 @@ import Testing
         #expect(resolvedCustom != nil)
         #expect(IntelNPU.samePath(resolvedCustom!, customScript))
         #expect(try String(contentsOf: customScript, encoding: .utf8) == "# custom-v1\n")
+    }
+
+    @Test func resolveWorkerScriptReadOnlyDoesNotSyncOrCreateLock() throws {
+        let bundledDir = folder.appendingPathComponent("ro-bundled-worker")
+        let managedDir = folder.appendingPathComponent("ro-managed-worker")
+        try FileManager.default.createDirectory(at: bundledDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: managedDir, withIntermediateDirectories: true)
+
+        let bundledScript = bundledDir.appendingPathComponent("digup_npu_worker.py")
+        let managedScript = managedDir.appendingPathComponent("digup_npu_worker.py")
+        let lockFile = managedDir.appendingPathComponent(".bootstrap.lock")
+        try Data("# bundled-v2\n".utf8).write(to: bundledScript)
+        try Data("# managed-v1\n".utf8).write(to: managedScript)
+
+        let resolved = IntelNPU.resolveWorkerScript(
+            in: managedDir,
+            environment: ["DIGUP_NPU_WORKER_DIR": bundledDir.path],
+            managedDirectory: managedDir,
+            allowSync: false
+        )
+        #expect(resolved != nil)
+        #expect(IntelNPU.samePath(resolved!, bundledScript))
+        #expect(try String(contentsOf: managedScript, encoding: .utf8) == "# managed-v1\n")
+        #expect(!FileManager.default.fileExists(atPath: lockFile.path))
+    }
+
+    @Test func cwdWorkerIsIgnoredByDefaultAndOptInFollowsInstalledDirectory() throws {
+        let untrustedCWD = folder.appendingPathComponent("untrusted-cwd")
+        let cwdWorkerDir = untrustedCWD.appendingPathComponent("worker/intel-npu")
+        try FileManager.default.createDirectory(at: cwdWorkerDir, withIntermediateDirectories: true)
+        let hijackScript = cwdWorkerDir.appendingPathComponent("digup_npu_worker.py")
+        try Data("# untrusted\n".utf8).write(to: hijackScript)
+
+        // Default environment must ignore <cwd>/worker/intel-npu completely.
+        let defaultCandidates = IntelNPU.candidateWorkerDirectories(environment: [:], currentDirectory: untrustedCWD.path)
+        #expect(!defaultCandidates.contains { IntelNPU.samePath($0, cwdWorkerDir) })
+        let defaultBundled = IntelNPU.bundledWorkerScript(
+            environment: [:],
+            excluding: IntelNPU.installedWorkerDirectory,
+            currentDirectory: untrustedCWD.path
+        )
+        if let defaultBundled {
+            #expect(!IntelNPU.samePath(defaultBundled, hijackScript))
+        }
+
+        // Explicit opt-in places <cwd>/worker/intel-npu strictly AFTER installedWorkerDirectory.
+        let optInEnv = ["DIGUP_NPU_ALLOW_CWD_WORKER": "1"]
+        let optInCandidates = IntelNPU.candidateWorkerDirectories(environment: optInEnv, currentDirectory: untrustedCWD.path)
+        let installedIdx = try #require(optInCandidates.firstIndex { IntelNPU.samePath($0, IntelNPU.installedWorkerDirectory) })
+        let cwdIdx = try #require(optInCandidates.firstIndex { IntelNPU.samePath($0, cwdWorkerDir) })
+        #expect(cwdIdx > installedIdx)
     }
 }

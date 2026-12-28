@@ -70,7 +70,7 @@ extension Rules {
     }
 }
 
-enum FileSystem {
+public enum FileSystem {
     /// What the crawl asks of each URL. Not iCloud's download status: in a File Provider folder (iCloud Drive, Google
     /// Drive, OneDrive…) that's a round trip to the provider for every entry, about 1.2 ms against 0.02 ms without, which
     /// made a sync over a few hundred thousand entries take ten minutes. A file that isn't downloaded is `dataless`

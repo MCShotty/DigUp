@@ -52,16 +52,8 @@ private func shouldSwitchToCurlImmediately(_ message: String) -> Bool {
 /// after SHA-256 verification do not abort the download.
 private func promotePartialFile(from partial: URL, to final: URL) throws {
     #if os(Windows)
-    func windowsNativePath(_ path: String) -> String {
-        var native = path.replacingOccurrences(of: "/", with: "\\")
-        if native.count >= 3, native.first == "\\",
-           native[native.index(native.startIndex, offsetBy: 2)] == ":" {
-            native.removeFirst()
-        }
-        return native
-    }
-    let from = windowsNativePath(partial.path)
-    let to = windowsNativePath(final.path)
+    let from = FileSystem.win32Path(partial.path)
+    let to = FileSystem.win32Path(final.path)
     let flags = DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH)
     var lastError: DWORD = 0
     for attempt in 0..<40 {
@@ -206,15 +198,17 @@ private func runDownloadModel(_ args: Arguments) throws -> Int32 {
     for file in missing {
         let final = folder.appendingPathComponent(file.name)
         try FileManager.default.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let cached = ModelFiles.cachedCopy(of: file, environment: env),
-           (try? ModelFiles.sha256(of: cached)) == file.sha256 {
-            ProtocolOutput.writeJSON(["event": "file", "name": file.name, "bytes": file.bytes, "from": "cache"])
-            let partial = folder.appendingPathComponent(file.name + ".partial")
-            try? FileManager.default.removeItem(at: partial)
-            try FileManager.default.copyItem(at: cached, to: partial)
-            try promotePartialFile(from: partial, to: final)
-            done += file.bytes
-            continue
+        if let cached = ModelFiles.cachedCopy(of: file, environment: env) {
+            let source = cached.resolvingSymlinksInPath()
+            if (try? ModelFiles.sha256(of: source)) == file.sha256 {
+                ProtocolOutput.writeJSON(["event": "file", "name": file.name, "bytes": file.bytes, "from": "cache"])
+                let partial = folder.appendingPathComponent(file.name + ".partial")
+                try? FileManager.default.removeItem(at: partial)
+                try FileManager.default.copyItem(at: source, to: partial)
+                try promotePartialFile(from: partial, to: final)
+                done += file.bytes
+                continue
+            }
         }
         ProtocolOutput.writeJSON(["event": "file", "name": file.name, "bytes": file.bytes, "from": "download"])
         var failures = 0
@@ -363,17 +357,30 @@ private func fetchWithCurlHTTP11(curl: URL, file: ModelFiles.File, folder: URL,
     let stderr = Pipe()
     process.standardOutput = stdout
     process.standardError = stderr
+    #if os(Windows)
+    // Use an immediately-closed anonymous pipe instead of `FileHandle.nullDevice` (non-inheritable on Windows).
+    let stdinPipe = Pipe()
+    process.standardInput = stdinPipe
+    #else
     process.standardInput = FileHandle.nullDevice
+    #endif
 
     do {
         try process.run()
     } catch {
+        #if os(Windows)
+        try? stdinPipe.fileHandleForReading.close()
+        try? stdinPipe.fileHandleForWriting.close()
+        #endif
         try? stdout.fileHandleForReading.close()
         try? stdout.fileHandleForWriting.close()
         try? stderr.fileHandleForReading.close()
         try? stderr.fileHandleForWriting.close()
         return .failed("curl fallback failed to start: \(error.localizedDescription)", retry: true)
     }
+    #if os(Windows)
+    try? stdinPipe.fileHandleForWriting.close()
+    #endif
 
     let job = IntelNPU.ProcessJob(pid: process.processIdentifier)
     ParentWatch.registerChild(job)
@@ -420,10 +427,50 @@ private func fetchWithCurlHTTP11(curl: URL, file: ModelFiles.File, folder: URL,
         errBox.set(IntelNPU.readAllData(from: errHandle.handle, limit: 256 << 10))
     }
 
-    process.waitUntilExit()
-    readGroup.wait()
+    let exited = DispatchSemaphore(value: 0)
+    let procBox = SendableProcess(process)
+    Thread.detachNewThread {
+        procBox.process.waitUntilExit()
+        exited.signal()
+    }
+
+    let maxWallTime: TimeInterval = 1800
+    let maxStallTime: TimeInterval = 120
+    let startedAt = ProcessInfo.processInfo.systemUptime
+    var lastProgressAt = startedAt
+    var lastBytes = existing
+    var timedOut = false
+    var stallTimedOut = false
+    while exited.wait(timeout: .now() + 1.0) == .timedOut {
+        let now = ProcessInfo.processInfo.systemUptime
+        let currentBytes = FileFetcher.size(of: partial)
+        if currentBytes > lastBytes {
+            lastBytes = currentBytes
+            lastProgressAt = now
+        }
+        if now - startedAt >= maxWallTime {
+            timedOut = true
+            job.terminate()
+            _ = exited.wait(timeout: .now() + 2.0)
+            break
+        }
+        if now - lastProgressAt >= maxStallTime {
+            stallTimedOut = true
+            job.terminate()
+            _ = exited.wait(timeout: .now() + 2.0)
+            break
+        }
+    }
+    _ = readGroup.wait(timeout: .now() + 2.0)
     stopPoll.stop()
     pollDone.wait()
+
+    if timedOut {
+        return .failed("curl timed out downloading \(file.name) after \(Int(maxWallTime))s", retry: true)
+    }
+    if stallTimedOut {
+        return .failed("curl stalled downloading \(file.name) for \(Int(maxStallTime))s", retry: true)
+    }
 
     let finalWritten = FileFetcher.size(of: partial)
     ProtocolOutput.writeJSON(["event": "progress", "name": file.name, "bytes": finalWritten, "total": file.bytes,
@@ -460,6 +507,11 @@ private final class OutcomeBox: @unchecked Sendable {   // written once, before 
 private struct SendableHandle: @unchecked Sendable {
     let handle: FileHandle
     init(_ handle: FileHandle) { self.handle = handle }
+}
+
+private struct SendableProcess: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
 }
 
 private final class LockedDataBox: @unchecked Sendable {

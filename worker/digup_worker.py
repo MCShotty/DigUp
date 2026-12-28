@@ -44,6 +44,44 @@ _WS_SPACES_RE = re.compile(r"[ \t]{4,}")
 _WS_NEWLINES_RE = re.compile(r"\n{4,}")
 _DISALLOWED_URI_PREFIXES = ("http://", "https://", "file://", "data:", "ftp://")
 
+# Default Gemma 4 / EmbeddingGemma 2 special token IDs (looked up from the tokenizer first).
+DEFAULT_SPECIAL_IDS = {
+    "<bos>": 2,
+    "<eos>": 1,
+    "<pad>": 0,
+    "<|image>": 255999,
+    "<|image|>": 258880,
+    "<image|>": 258882,
+    "<|audio>": 256000,
+    "<|audio|>": 258881,
+    "<audio|>": 258883,
+}
+_SPECIAL_LITERAL_RE = re.compile(
+    "|".join(re.escape(tok) for tok in sorted(DEFAULT_SPECIAL_IDS.keys(), key=len, reverse=True))
+)
+
+
+def _neutralize_special_literals(text: str) -> str:
+    """Break literal control tokens like `<bos>` or `<|image|>` into `< bos>` / `< |image|>`."""
+    return _SPECIAL_LITERAL_RE.sub(lambda m: m.group(0)[0] + " " + m.group(0)[1:], text)
+
+
+def _resolve_tokenizer_special_ids(tokenizer: Any) -> dict[str, int]:
+    ids: dict[str, int] = {}
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    token_to_id = getattr(tokenizer, "token_to_id", None)
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    for token, fallback in DEFAULT_SPECIAL_IDS.items():
+        tid = None
+        if callable(token_to_id):
+            tid = token_to_id(token)
+        elif callable(convert):
+            candidate = convert(token)
+            if isinstance(candidate, int) and (token == "<unk>" or candidate != unk_id):
+                tid = candidate
+        ids[token] = int(tid) if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0 else fallback
+    return ids
+
 
 def configure_stdio() -> None:
     """Force UTF-8 and LF newlines on stdio streams."""
@@ -405,6 +443,7 @@ class Embedder:
                 self.tokenizer.split_special_tokens = True
             except Exception:
                 pass
+        self._forbidden_special_ids = frozenset(_resolve_tokenizer_special_ids(self.tokenizer).values())
 
         mx.eval(self.model.parameters())
         mx.set_cache_limit(512 * 1024 * 1024)
@@ -491,9 +530,146 @@ class Embedder:
         raw = np.array(output.text_embeds.astype(self.mx.float32))
         return validate_and_normalize_rows(raw, DIM)
 
+    def _special_token_role_ids(self) -> tuple[frozenset[int], int, int | None, int | None]:
+        forbidden_ids = getattr(self, "_forbidden_special_ids", None)
+        if forbidden_ids is None:
+            forbidden_ids = frozenset(_resolve_tokenizer_special_ids(self.tokenizer).values())
+            self._forbidden_special_ids = forbidden_ids
+        raw_pad = getattr(self.tokenizer, "pad_token_id", None)
+        pad_id = (
+            int(raw_pad)
+            if isinstance(raw_pad, int) and not isinstance(raw_pad, bool) and raw_pad >= 0
+            else DEFAULT_SPECIAL_IDS["<pad>"]
+        )
+        raw_bos = getattr(self.tokenizer, "bos_token_id", None)
+        bos_id = (
+            int(raw_bos)
+            if isinstance(raw_bos, int) and not isinstance(raw_bos, bool) and raw_bos >= 0
+            else DEFAULT_SPECIAL_IDS["<bos>"]
+        )
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        eos_id = (
+            int(raw_eos)
+            if isinstance(raw_eos, int) and not isinstance(raw_eos, bool) and raw_eos >= 0
+            else DEFAULT_SPECIAL_IDS["<eos>"]
+        )
+        return forbidden_ids, pad_id, bos_id, eos_id
+
+    @staticmethod
+    def _row_has_injected_special(
+        ids: np.ndarray,
+        mask: np.ndarray | None,
+        forbidden_ids: frozenset[int],
+        bos_id: int | None,
+        eos_id: int | None,
+    ) -> list[int]:
+        if not forbidden_ids or ids.size == 0:
+            return []
+        active = np.flatnonzero(mask != 0) if mask is not None else np.arange(ids.size)
+        if active.size == 0:
+            return []
+        first_pos = int(active[0])
+        last_pos = int(active[-1])
+        bad: list[int] = []
+        for pos in active:
+            p = int(pos)
+            tid = int(ids[p])
+            if tid not in forbidden_ids:
+                continue
+            if p == first_pos and bos_id is not None and tid == bos_id:
+                continue
+            if p == last_pos and eos_id is not None and tid == eos_id:
+                continue
+            bad.append(p)
+        return bad
+
+    def _tokenize_text_batch(self, clean_batch: list[str], max_length: int = 2048) -> dict[str, Any]:
+        tokens = self.tokenizer(
+            clean_batch, padding=True, truncation=True, max_length=max_length, return_tensors="np"
+        )
+        raw_ids = tokens.get("input_ids") if isinstance(tokens, dict) or hasattr(tokens, "get") else None
+        if raw_ids is None:
+            return tokens
+        forbidden_ids, pad_id, bos_id, eos_id = self._special_token_role_ids()
+        if not forbidden_ids:
+            return tokens
+
+        input_ids = np.asarray(raw_ids)
+        if input_ids.ndim != 2:
+            return tokens
+        raw_mask = tokens.get("attention_mask")
+        attention_mask = np.asarray(raw_mask) if raw_mask is not None else None
+
+        flagged: list[int] = []
+        for row_idx in range(input_ids.shape[0]):
+            row_mask = attention_mask[row_idx] if attention_mask is not None else None
+            if self._row_has_injected_special(input_ids[row_idx], row_mask, forbidden_ids, bos_id, eos_id):
+                flagged.append(row_idx)
+        if not flagged:
+            return tokens
+
+        # Fallback if tokenizer.json marks media/control tokens as non-special added tokens
+        # or if a tokenizer implementation ignores `split_special_tokens`.
+        updated_batch = list(clean_batch)
+        neutralized_any = False
+        for row_idx in flagged:
+            neutralized = _neutralize_special_literals(updated_batch[row_idx])
+            if neutralized != updated_batch[row_idx]:
+                updated_batch[row_idx] = neutralized
+                neutralized_any = True
+        if neutralized_any:
+            tokens = self.tokenizer(
+                updated_batch, padding=True, truncation=True, max_length=max_length, return_tensors="np"
+            )
+            input_ids = np.asarray(tokens["input_ids"])
+            raw_mask = tokens.get("attention_mask")
+            attention_mask = np.asarray(raw_mask) if raw_mask is not None else None
+
+        left_pad = getattr(self.tokenizer, "padding_side", "right") == "left"
+        filtered_ids = np.array(input_ids, copy=True)
+        filtered_mask = np.array(attention_mask, copy=True) if attention_mask is not None else None
+        changed = False
+        for row_idx in range(filtered_ids.shape[0]):
+            row_mask = filtered_mask[row_idx] if filtered_mask is not None else None
+            bad_positions = self._row_has_injected_special(
+                filtered_ids[row_idx], row_mask, forbidden_ids, bos_id, eos_id
+            )
+            if not bad_positions:
+                continue
+            changed = True
+            bad_set = set(bad_positions)
+            seq_len = filtered_ids.shape[1]
+            kept_ids: list[int] = []
+            kept_mask: list[int] = []
+            for pos in range(seq_len):
+                if pos in bad_set:
+                    continue
+                if row_mask is not None and row_mask[pos] == 0:
+                    continue
+                kept_ids.append(int(filtered_ids[row_idx, pos]))
+                kept_mask.append(int(row_mask[pos]) if row_mask is not None else 1)
+            pad_len = seq_len - len(kept_ids)
+            if left_pad:
+                new_ids = ([pad_id] * pad_len) + kept_ids
+                new_mask = ([0] * pad_len) + kept_mask
+            else:
+                new_ids = kept_ids + ([pad_id] * pad_len)
+                new_mask = kept_mask + ([0] * pad_len)
+            filtered_ids[row_idx] = np.asarray(new_ids, dtype=filtered_ids.dtype)
+            if filtered_mask is not None:
+                filtered_mask[row_idx] = np.asarray(new_mask, dtype=filtered_mask.dtype)
+
+        if changed:
+            out_tokens = dict(tokens)
+            out_tokens["input_ids"] = filtered_ids
+            if filtered_mask is not None:
+                out_tokens["attention_mask"] = filtered_mask
+            return out_tokens
+        return tokens
+
     def _text_batch(self, batch: list[Any], *, pre_sanitized: bool = False) -> np.ndarray:
         clean_batch = batch if pre_sanitized else [sanitize_text(item, max_chars=MAX_TEXT_CHARS) for item in batch]
-        tokens = self.tokenizer(clean_batch, padding=True, truncation=True, max_length=2048, return_tensors="np")
+        tokens = self._tokenize_text_batch(clean_batch, max_length=2048)
         return self._vectors(self.model(**{k: self.mx.array(v) for k, v in tokens.items()}))
 
     def text(self, inputs: list[Any]) -> tuple[np.ndarray, list[str | None]]:

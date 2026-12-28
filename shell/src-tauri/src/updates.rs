@@ -118,13 +118,14 @@ pub fn start(app: &AppHandle) {
         return;
     }
     let app = app.clone();
+    let timer_gen = shell.timers_gen.load(Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         let initial_delay = Duration::from_secs(if debug { 2 } else { 60 });
         if tokio::time::timeout(initial_delay, shell.shutdown_notify.notified()).await.is_ok() {
             return;
         }
         loop {
-            if shell.quitting.load(Ordering::SeqCst) {
+            if shell.quitting.load(Ordering::SeqCst) || shell.timers_gen.load(Ordering::SeqCst) != timer_gen {
                 return;
             }
             let due = debug || {
@@ -134,7 +135,7 @@ pub fn start(app: &AppHandle) {
             if due {
                 check(&app, false).await;
             }
-            if debug {
+            if debug || shell.quitting.load(Ordering::SeqCst) || shell.timers_gen.load(Ordering::SeqCst) != timer_gen {
                 return;
             }
             if tokio::time::timeout(Duration::from_secs(60 * 60), shell.shutdown_notify.notified())
@@ -339,12 +340,26 @@ pub async fn install(app: &AppHandle) {
 }
 
 /// If `on_before_exit` marked the shell as quitting before `update.install` returned an error, restore normal
-/// operation so indexing, searching, and folder watching keep working.
+/// operation so indexing, searching, folder watching, quiet hours, timed pauses, update checks, and model setup keep
+/// working without duplicate timers.
 fn recover_after_failed_install(app: &AppHandle, shell: &Arc<Shell>) {
     if shell.quitting.swap(false, Ordering::SeqCst) {
         shell.search.set_quitting(false);
         crate::start_ui_worker(app, shell);
         crate::watch_folders(app);
+        crate::watch_hours(app);
+        start(app);
+        if !shell.model_ready() {
+            let retry_app = app.clone();
+            let retry_shell = shell.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if !retry_shell.quitting.load(Ordering::SeqCst) && !retry_shell.model_ready() {
+                    if let Err(error) = retry_shell.model.run(&retry_shell.download_launch()) {
+                        crate::model_event(&retry_app, json!({"event": "error", "message": error}));
+                    }
+                }
+            });
+        }
     }
 }
 

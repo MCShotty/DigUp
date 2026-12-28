@@ -127,7 +127,7 @@ group = "performance"
 home = true
 title = "Will it slow my computer down?"
 body = """
-Only the first pass is heavy, and it happens once. After that DigUp reads only what's new or changed. The model runs in a separate helper that quits when it's done, and the search side only loads while you search. On a Mac, Low Power Mode and a hot Mac make the first pass wait, and Index only at set hours can keep it to the night.
+Only the first pass is heavy, and it happens once. After that DigUp reads only what's new or changed. The model runs in a separate background process that quits when it's done, and the search side only loads while you search. On a Mac, Low Power Mode and a hot Mac make the first pass wait, and Index only at set hours can keep it to the night.
 """
 
 [[question]]
@@ -143,7 +143,7 @@ id = "index-size"
 group = "performance"
 title = "How big does the index get?"
 body = """
-It depends on what your files are more than on how much space they take. Measured on the project's test files: a photo adds about 1.6 KB, a screenshot about 3 KB with its text, a PDF page about 6 KB, an hour of audio about 0.25 MB, an hour of video 1 to 2 MB, and documents 2 to 3 times the size of their text. So 100,000 photos come to about 160 MB, and text is what adds up: about 2 MB for a 300-page book. The model is {{ site.model.download }} on top.
+It depends on what your files are more than on how much space they take. Measured on the project's test files: a photo adds about 1.6 KB, a screenshot about 3 KB with its text, a PDF page about 6 KB, an hour of audio about 250 KB, an hour of video 1 to 2 MB, and documents 2 to 3 times the size of their text. So 100,000 photos come to about 160 MB, and text is what adds up: about 2 MB for a 300-page book. The model is {{ site.model.download }} on top.
 """
 
 [[question]]
@@ -159,7 +159,7 @@ id = "memory"
 group = "performance"
 title = "How much memory does it use?"
 body = """
-On a Mac the app idles at about {{ site.numbers.idle_mac }}. While you search, a helper holds the text part of the model, about 250 MB, and quits after ten minutes without a search. During the first pass the indexing helper uses up to about 2 GB on a Mac, and quits when it's done.
+On a Mac the app idles at about {{ site.numbers.idle_mac }}. While you search, a background process holds the text part of the model, about 250 MB, and quits after ten minutes without a search. During the first pass the indexing process uses up to about 2 GB on a Mac, and quits when it's done.
 """
 
 [[question]]

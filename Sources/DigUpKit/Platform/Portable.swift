@@ -30,23 +30,83 @@ public func autoreleasepool<Result>(invoking body: () throws -> Result) rethrows
 }
 #endif
 
-#if os(Windows)
-private func windowsNativePath(_ path: String) -> String {
-    var native = path.replacingOccurrences(of: "/", with: "\\")
-    if native.count >= 3, native.first == "\\",
-       native[native.index(native.startIndex, offsetBy: 2)] == ":" {
-        native.removeFirst()
+extension FileSystem {
+    /// Normalizes a Windows path for Win32 wide APIs (`\\?\` or `\\?\UNC\`), trimming non-root trailing backslashes.
+    public static func win32Path(_ path: String) -> String {
+        guard !path.isEmpty else { return path }
+        var native = path.replacingOccurrences(of: "/", with: "\\")
+        func normalizeSegments(_ tail: Substring, preservePrefixCount: Int) -> [Substring] {
+            var parts: [Substring] = []
+            for segment in tail.split(separator: "\\", omittingEmptySubsequences: true) {
+                if segment == "." { continue }
+                if segment == ".." {
+                    if parts.count > preservePrefixCount { parts.removeLast() }
+                    continue
+                }
+                parts.append(segment)
+            }
+            return parts
+        }
+        func isDrivePrefix(_ text: Substring) -> Bool {
+            guard text.count >= 2 else { return false }
+            let i0 = text.startIndex
+            let i1 = text.index(after: i0)
+            let c0 = text[i0]
+            guard ((c0 >= "A" && c0 <= "Z") || (c0 >= "a" && c0 <= "z")), text[i1] == ":" else { return false }
+            if text.count == 2 { return true }
+            let i2 = text.index(after: i1)
+            return text[i2] == "\\"
+        }
+        if native.first == "\\", isDrivePrefix(native.dropFirst()) {
+            native.removeFirst()
+        }
+        if native.count >= 8, native.prefix(8).lowercased() == "\\\\?\\unc\\" {
+            let rest = native.dropFirst(8)
+            let parts = normalizeSegments(rest, preservePrefixCount: 2)
+            return parts.count >= 2 ? "\\\\?\\UNC\\" + parts.joined(separator: "\\") : native
+        }
+        if native.hasPrefix("\\\\?\\") {
+            let rest = native.dropFirst(4)
+            if isDrivePrefix(rest) {
+                let drive = rest.prefix(2)
+                let tail = rest.count > 3 ? rest.dropFirst(3) : Substring()
+                let parts = normalizeSegments(tail, preservePrefixCount: 0)
+                return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
+            }
+            var trimmed = native
+            while trimmed.count > 4, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+            return trimmed
+        }
+        if native.hasPrefix("\\\\.\\") {
+            var trimmed = native
+            while trimmed.count > 4, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+            return trimmed
+        }
+        if native.hasPrefix("\\\\") {
+            let parts = normalizeSegments(native.dropFirst(2), preservePrefixCount: 2)
+            if parts.count >= 2 { return "\\\\?\\UNC\\" + parts.joined(separator: "\\") }
+            var trimmed = native
+            while trimmed.count > 2, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+            return trimmed
+        }
+        if isDrivePrefix(native[...]) {
+            let drive = native.prefix(2)
+            let tail = native.count > 3 ? native.dropFirst(3) : Substring()
+            let parts = normalizeSegments(tail, preservePrefixCount: 0)
+            return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
+        }
+        var trimmed = native
+        while trimmed.count > 1, trimmed.hasSuffix("\\") { trimmed.removeLast() }
+        return trimmed
     }
-    return native
 }
-#endif
 
 /// Cross-process advisory exclusive lock backed by a lock file (`flock` on POSIX, `LockFileEx` on Windows).
 enum FileLock {
     static func withLock<T>(at url: URL, _ body: () throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         #if os(Windows)
-        let native = windowsNativePath(url.path)
+        let native = FileSystem.win32Path(url.path)
         let handle = native.withCString(encodedAs: UTF16.self) {
             CreateFileW(
                 $0,
@@ -59,12 +119,22 @@ enum FileLock {
             )
         }
         guard let handle, handle != INVALID_HANDLE_VALUE else {
-            throw CocoaError(.fileWriteUnknown)
+            let err = GetLastError()
+            throw NSError(
+                domain: "DigUp.Win32",
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: "CreateFileW failed for lock \(url.lastPathComponent) (Win32 error \(err))"]
+            )
         }
         defer { CloseHandle(handle) }
         var overlapped = OVERLAPPED()
         guard LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK), 0, 1, 0, &overlapped) else {
-            throw CocoaError(.fileWriteUnknown)
+            let err = GetLastError()
+            throw NSError(
+                domain: "DigUp.Win32",
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: "LockFileEx failed for lock \(url.lastPathComponent) (Win32 error \(err))"]
+            )
         }
         defer { _ = UnlockFileEx(handle, 0, 1, 0, &overlapped) }
         return try body()
@@ -93,14 +163,15 @@ extension Data {
     public func writeReplacing(_ url: URL) throws {
         #if os(Windows)
         let folder = url.deletingLastPathComponent()
-        let temp = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let temp = folder.appendingPathComponent(".digup-\(UUID().uuidString).tmp")
         try write(to: temp)
         var moved = false
         defer { if !moved { try? FileManager.default.removeItem(at: temp) } }
-        let from = windowsNativePath(temp.path)
-        let to = windowsNativePath(url.path)
+        let from = FileSystem.win32Path(temp.path)
+        let to = FileSystem.win32Path(url.path)
         let flags = DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH)
-        for _ in 0..<20 {
+        var lastError: DWORD = 0
+        for attempt in 0..<40 {
             let ok = from.withCString(encodedAs: UTF16.self) { src in
                 to.withCString(encodedAs: UTF16.self) { dst in
                     MoveFileExW(src, dst, flags)
@@ -110,9 +181,22 @@ extension Data {
                 moved = true
                 return
             }
-            Thread.sleep(forTimeInterval: 0.05)
+            lastError = GetLastError()
+            if lastError != DWORD(ERROR_SHARING_VIOLATION),
+               lastError != DWORD(ERROR_LOCK_VIOLATION),
+               lastError != DWORD(ERROR_ACCESS_DENIED) {
+                break
+            }
+            if attempt < 39 {
+                let delay = Swift.min(0.1, 0.01 * Double(attempt + 1))
+                Thread.sleep(forTimeInterval: delay)
+            }
         }
-        throw CocoaError(.fileWriteUnknown)
+        throw NSError(
+            domain: "DigUp.Win32",
+            code: Int(lastError),
+            userInfo: [NSLocalizedDescriptionKey: "MoveFileExW failed for \(url.lastPathComponent) (Win32 error \(lastError))"]
+        )
         #else
         try write(to: url, options: .atomic)
         #endif

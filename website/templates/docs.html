@@ -111,10 +111,10 @@
     {% endif %}
 
     <footer class="doc-foot">
-      <p class="doc-meta">{% if page.updated %}<span>Updated {{ page.updated }}</span>{% endif %}<a href="{{ page.edit }}">{{ icon('external') }}Edit this page on GitHub</a></p>
+      <p class="doc-meta">{% if page.updated %}<span>Updated {{ page.updated }}</span>{% endif %}<a class="ext-link" href="{{ page.edit }}">Edit this page on GitHub<span aria-hidden="true"> ↗</span></a></p>
       <nav class="pager" aria-label="More docs">
-        {% if page.prev %}<a class="pager-prev" href="{{ url(page.prev.url) }}"><span>{{ icon('arrow-left') }}Previous</span><b>{{ page.prev.title }}</b></a>{% else %}<span></span>{% endif %}
-        {% if page.next %}<a class="pager-next" href="{{ url(page.next.url) }}"><span>Next{{ icon('arrow-right') }}</span><b>{{ page.next.title }}</b></a>{% endif %}
+        {% if page.prev %}<a class="pager-prev" href="{{ url(page.prev.url) }}"><span>Previous</span><b>{{ page.prev.title }}</b></a>{% else %}<span></span>{% endif %}
+        {% if page.next %}<a class="pager-next" href="{{ url(page.next.url) }}"><span>Next</span><b>{{ page.next.title }}</b></a>{% endif %}
       </nav>
     </footer>
   </article>

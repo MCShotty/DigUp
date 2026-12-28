@@ -5,10 +5,11 @@
 <div class="file">
   <div class="file-main">
     <a class="btn {{ 'btn-primary' if primary else 'btn-quiet' }} btn-lg" href="{{ file.url if file else site.releases }}">{{ icon('download') }}{{ label }}</a>
-    {% if file %}<p class="file-meta"><span>{{ file.name }}</span><span>{{ file.size }}</span><span>{{ file.date }}</span></p>{% endif %}
+    {% if file %}<p class="file-meta"><span>{{ file.name }}</span><span>{{ file.size }}</span><span>{{ file.date }}</span></p>
+    {% else %}<p class="file-meta file-missing"><span>Latest file info wasn't available when this page was built. See <a href="{{ site.releases }}">GitHub Releases</a> for the current download.</span></p>{% endif %}
   </div>
   {% if file and file.sha256 %}
-  <div class="sha"><span class="sha-label">SHA-256</span><code class="sha-value">{{ file.sha256 }}</code><button class="copy" type="button" data-copy="{{ file.sha256 }}" aria-label="Copy the SHA-256">{{ icon('copy') }}</button></div>
+  <div class="sha"><span class="sha-label" title="File checksum (SHA-256 fingerprint)">SHA-256</span><code class="sha-value">{{ file.sha256 }}</code><button class="copy" type="button" data-copy="{{ file.sha256 }}" aria-label="Copy the SHA-256 checksum">{{ icon('copy') }}</button></div>
   {% endif %}
 </div>
 {% endmacro %}
@@ -19,7 +20,7 @@
 <section class="page-hero wrap">
   <h1>Download DigUp</h1>
   <p class="page-lede">Free and open source. The app is small; the model ({{ site.model.download }}) downloads once, on first launch, while you pick the folders to search.</p>
-  <aside class="callout callout-note"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><div class="callout-body"><p>DigUp is published only here and on its <a href="{{ site.releases }}">GitHub Releases</a> page. Other sites offering DigUp aren't the project's; don't download from them.</p></div></aside>
+  <aside class="callout callout-note">{{ icon('info') }}<div class="callout-body"><p>DigUp is published only here and on its <a href="{{ site.releases }}">GitHub Releases</a> page. Other sites offering DigUp aren't the project's; don't download from them.</p></div></aside>
 </section>
 
 <section class="wrap dl" aria-label="Downloads">
@@ -119,7 +120,7 @@
 <section class="wrap dl-more">
   <div>
     <h2>{{ icon('shield') }}Checking a download</h2>
-    <p>Every file comes from <a href="{{ site.releases }}">GitHub Releases</a>, which shows each one's SHA-256; the ones above are copied from there. Compare with <code>shasum -a 256</code> on a Mac or Linux, or <code>certutil -hashfile &lt;file&gt; SHA256</code> on Windows. Updates are signed, and an installed copy refuses one that isn't.</p>
+    <p>Every file comes from <a href="{{ site.releases }}">GitHub Releases</a>, which shows each one's SHA-256 checksum (a unique fingerprint that confirms the file wasn't changed); the ones above are copied from there. Compare with <code>shasum -a 256</code> on a Mac or Linux, or <code>certutil -hashfile &lt;file&gt; SHA256</code> on Windows. Updates are signed, and an installed copy refuses one that isn't.</p>
   </div>
   <div>
     <h2>{{ icon('refresh') }}Updates</h2>

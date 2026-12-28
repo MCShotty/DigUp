@@ -13,13 +13,20 @@ final class Thumbnails {
         cache.totalCostLimit = 24 << 20
     }
 
-    /// Keyed by size too: the panel's 44 pt rows and the main window's grid ask for different ones.
-    func cached(_ url: URL, side: CGFloat) -> NSImage? {
-        cache.object(forKey: "\(Int(side)) \(url.path)" as NSString)
+    /// Keyed by size, display scale, and modification time so Retina changes and edited files never serve stale art.
+    static func cacheKey(_ url: URL, side: CGFloat, scale: CGFloat, modified: TimeInterval? = nil) -> NSString {
+        let mtime = modified ?? (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? 0
+        return "\(Int(side))|\(scale)|\(mtime)|\(url.path)" as NSString
     }
 
-    func load(_ url: URL, side: CGFloat, scale: CGFloat) async -> NSImage? {
-        if let image = cached(url, side: side) { return image }
+    func cached(_ url: URL, side: CGFloat, scale: CGFloat, modified: TimeInterval? = nil) -> NSImage? {
+        cache.object(forKey: Self.cacheKey(url, side: side, scale: scale, modified: modified))
+    }
+
+    func load(_ url: URL, side: CGFloat, scale: CGFloat, modified: TimeInterval? = nil) async -> NSImage? {
+        let key = Self.cacheKey(url, side: side, scale: scale, modified: modified)
+        if let image = cache.object(forKey: key) { return image }
         inFlight += 1
         defer {
             inFlight -= 1
@@ -28,8 +35,7 @@ final class Thumbnails {
         guard let cgImage = await Self.generate(url, side: side, scale: scale) else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(cgImage.width) / scale,
                                                            height: CGFloat(cgImage.height) / scale))
-        cache.setObject(image, forKey: "\(Int(side)) \(url.path)" as NSString,
-                        cost: cgImage.bytesPerRow * cgImage.height)
+        cache.setObject(image, forKey: key, cost: cgImage.bytesPerRow * cgImage.height)
         return image
     }
 

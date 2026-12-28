@@ -263,7 +263,7 @@ public enum IntelNPU {
 
     /// Path to the currently running `digup` executable (uses Win32 `GetModuleFileNameW` on Windows so it never
     /// depends on `Bundle.main` initialization quirks).
-    static func currentExecutableURL() -> URL? {
+    public static func currentExecutableURL() -> URL? {
         #if os(Windows)
         var capacity = Int(MAX_PATH)
         while capacity <= 32_768 {
@@ -286,8 +286,17 @@ public enum IntelNPU {
         return Bundle.main.executableURL
     }
 
+    /// True only when the user explicitly opts in to loading `worker/intel-npu` from the current working directory.
+    static func allowCWDWorker(environment: [String: String]) -> Bool {
+        IntelNPUBootstrap.envValue("DIGUP_NPU_ALLOW_CWD_WORKER", in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+    }
+
     /// Candidate directories searched for the Intel NPU worker, in priority order.
-    static func candidateWorkerDirectories(environment: [String: String] = ProcessInfo.processInfo.environment) -> [URL] {
+    static func candidateWorkerDirectories(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        currentDirectory: String = FileManager.default.currentDirectoryPath
+    ) -> [URL] {
         var candidates: [URL] = []
         if let chosen = IntelNPUBootstrap.envValue("DIGUP_NPU_WORKER_DIR", in: environment)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -298,8 +307,10 @@ public enum IntelNPU {
             candidates.append(executable.deletingLastPathComponent().appendingPathComponent("npu-worker"))
         }
         candidates.append(installedWorkerDirectory)
-        candidates.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("worker/intel-npu"))
+        if allowCWDWorker(environment: environment) {
+            candidates.append(URL(fileURLWithPath: currentDirectory)
+                .appendingPathComponent("worker/intel-npu"))
+        }
         return candidates
     }
 
@@ -308,6 +319,18 @@ public enum IntelNPU {
     public static func bundledWorkerScript(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         excluding: URL? = nil
+    ) -> URL? {
+        bundledWorkerScript(
+            environment: environment,
+            excluding: excluding,
+            currentDirectory: FileManager.default.currentDirectoryPath
+        )
+    }
+
+    static func bundledWorkerScript(
+        environment: [String: String],
+        excluding: URL?,
+        currentDirectory: String
     ) -> URL? {
         var sources: [URL] = []
         if let chosen = IntelNPUBootstrap.envValue("DIGUP_NPU_WORKER_DIR", in: environment)?
@@ -318,9 +341,11 @@ public enum IntelNPU {
         if let executable = currentExecutableURL() {
             sources.append(executable.deletingLastPathComponent().appendingPathComponent("npu-worker"))
         }
-        sources.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("worker/intel-npu"))
         sources.append(installedWorkerDirectory)
+        if allowCWDWorker(environment: environment) {
+            sources.append(URL(fileURLWithPath: currentDirectory)
+                .appendingPathComponent("worker/intel-npu"))
+        }
         for folder in sources {
             if let excluding, samePath(folder, excluding) { continue }
             let script = folder.appendingPathComponent("digup_npu_worker.py")
@@ -348,16 +373,18 @@ public enum IntelNPU {
 
     /// Resolves the `digup_npu_worker.py` script to execute for `folder`.
     /// When `folder` is the managed `installedWorkerDirectory` (or `managedDirectory` in tests) and a bundled
-    /// script exists alongside `digup` (or via `DIGUP_NPU_WORKER_DIR`), best-effort syncs it into `folder` and
-    /// executes the bundled script directly so a stale or locked copy in `<appSupport>/npu-worker` can never run.
+    /// script exists alongside `digup` (or via `DIGUP_NPU_WORKER_DIR`), best-effort syncs it into `folder` (unless
+    /// `allowSync` is `false`, e.g. read-only `digup doctor`) and executes the bundled script directly so a stale
+    /// or locked copy in `<appSupport>/npu-worker` can never run.
     public static func resolveWorkerScript(
         in folder: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        managedDirectory: URL = installedWorkerDirectory
+        managedDirectory: URL = installedWorkerDirectory,
+        allowSync: Bool = true
     ) -> URL? {
         if samePath(folder, managedDirectory),
            let bundled = bundledWorkerScript(environment: environment, excluding: folder) {
-            if scriptSyncNeeded(in: folder, environment: environment) {
+            if allowSync && scriptSyncNeeded(in: folder, environment: environment) {
                 do {
                     try IntelNPUBootstrap.syncWorkerScriptLocked(into: folder, environment: environment)
                 } catch {
@@ -510,14 +537,15 @@ public enum IntelNPU {
     public static func probe(workerDir: URL? = nil,
                              environment: [String: String] = ProcessInfo.processInfo.environment,
                              timeout: TimeInterval = 30,
-                             device: String? = nil) -> ProbeResult {
+                             device: String? = nil,
+                             allowSync: Bool = true) -> ProbeResult {
         guard let folder = workerDir ?? workerDirectory(environment: environment) else {
             return ProbeResult(available: false, error: "Intel NPU worker directory not found")
         }
         guard let python = pythonExecutable(in: folder, environment: environment) else {
             return ProbeResult(available: false, error: "Intel NPU worker Python environment missing in \(folder.path)")
         }
-        guard let script = resolveWorkerScript(in: folder, environment: environment) else {
+        guard let script = resolveWorkerScript(in: folder, environment: environment, allowSync: allowSync) else {
             return ProbeResult(available: false, error: "missing \(folder.appendingPathComponent("digup_npu_worker.py").path)")
         }
 
@@ -735,7 +763,13 @@ public enum IntelNPU {
         public init(pid: Int32) {
             self.pid = pid
             #if os(Windows)
-            guard pid > 0, let job = CreateJobObjectW(nil, nil) else { return }
+            guard pid > 0 else { return }
+            guard let job = CreateJobObjectW(nil, nil) else {
+                let err = GetLastError()
+                let msg = "[process-job] warning: CreateJobObjectW failed for pid \(pid) (Win32 error \(err))\n"
+                try? FileHandle.standardError.write(contentsOf: Data(msg.utf8))
+                return
+            }
             var info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
             info.BasicLimitInformation.LimitFlags = DWORD(0x0000_2000) // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             let configured = SetInformationJobObject(
@@ -745,17 +779,28 @@ public enum IntelNPU {
                 DWORD(MemoryLayout<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>.size)
             )
             guard configured else {
+                let err = GetLastError()
+                let msg = "[process-job] warning: SetInformationJobObject failed for pid \(pid) (Win32 error \(err))\n"
+                try? FileHandle.standardError.write(contentsOf: Data(msg.utf8))
                 _ = CloseHandle(job)
                 return
             }
             let access: DWORD = 0x0100 | 0x0001 // PROCESS_SET_QUOTA | PROCESS_TERMINATE
             guard let procHandle = OpenProcess(access, false, DWORD(pid)) else {
+                let err = GetLastError()
+                if err != DWORD(ERROR_INVALID_PARAMETER) {
+                    let msg = "[process-job] warning: OpenProcess failed for pid \(pid) (Win32 error \(err))\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(msg.utf8))
+                }
                 _ = CloseHandle(job)
                 return
             }
             let assigned = AssignProcessToJobObject(job, procHandle)
+            let assignErr = assigned ? 0 : GetLastError()
             _ = CloseHandle(procHandle)
             guard assigned else {
+                let msg = "[process-job] warning: AssignProcessToJobObject failed for pid \(pid) (Win32 error \(assignErr))\n"
+                try? FileHandle.standardError.write(contentsOf: Data(msg.utf8))
                 _ = CloseHandle(job)
                 return
             }
@@ -768,6 +813,10 @@ public enum IntelNPU {
         public func terminate() {
             guard pid > 0 else { return }
             #if os(Windows)
+            let rootPID = DWORD(pid)
+            // Snapshot descendants before terminating the root so processes spawned by a uv trampoline
+            // prior to AssignProcessToJobObject completing cannot escape as orphans.
+            let descendants = IntelNPU.windowsDescendantPIDs(of: rootPID)
             let handle = lock.withLock { () -> HANDLE? in
                 let h = jobHandle
                 jobHandle = nil
@@ -776,11 +825,15 @@ public enum IntelNPU {
             if let handle {
                 _ = TerminateJobObject(handle, UINT(1))
                 _ = CloseHandle(handle)
-                return
-            }
-            if let procHandle = OpenProcess(DWORD(0x0001), false, DWORD(pid)) { // PROCESS_TERMINATE
+            } else if let procHandle = OpenProcess(DWORD(0x0001), false, rootPID) { // PROCESS_TERMINATE
                 _ = TerminateProcess(procHandle, UINT(1))
                 _ = CloseHandle(procHandle)
+            }
+            for child in descendants {
+                if let procHandle = OpenProcess(DWORD(0x0001), false, child) { // PROCESS_TERMINATE
+                    _ = TerminateProcess(procHandle, UINT(1))
+                    _ = CloseHandle(procHandle)
+                }
             }
             #else
             let descendants = IntelNPU.descendantPIDs(of: pid)
@@ -813,7 +866,68 @@ public enum IntelNPU {
         }
     }
 
-    #if !os(Windows)
+    #if os(Windows)
+    static func windowsDescendantPIDs(of rootPID: DWORD, maxDepth: Int = 4) -> [DWORD] {
+        guard rootPID > 0, maxDepth > 0 else { return [] }
+        typealias CreateSnapshotFn = @convention(c) (DWORD, DWORD) -> HANDLE?
+        typealias ProcessWalkFn = @convention(c) (HANDLE, UnsafeMutableRawPointer) -> Int32
+        guard let kernel32 = "kernel32.dll".withCString(encodedAs: UTF16.self, { GetModuleHandleW($0) }),
+              let snapSym = GetProcAddress(kernel32, "CreateToolhelp32Snapshot"),
+              let firstSym = GetProcAddress(kernel32, "Process32FirstW"),
+              let nextSym = GetProcAddress(kernel32, "Process32NextW") else {
+            return []
+        }
+        let createSnapshot = unsafeBitCast(snapSym, to: CreateSnapshotFn.self)
+        let processFirst = unsafeBitCast(firstSym, to: ProcessWalkFn.self)
+        let processNext = unsafeBitCast(nextSym, to: ProcessWalkFn.self)
+
+        guard let snapshot = createSnapshot(DWORD(0x0000_0002), 0), // TH32CS_SNAPPROCESS
+              snapshot != INVALID_HANDLE_VALUE else {
+            return []
+        }
+        defer { _ = CloseHandle(snapshot) }
+
+        // PROCESSENTRY32W binary layout (TlHelp32.h):
+        // x64/arm64 (8-byte ULONG_PTR): size = 568, th32ProcessID @ 8, th32ParentProcessID @ 32.
+        // x86 (4-byte ULONG_PTR):       size = 556, th32ProcessID @ 8, th32ParentProcessID @ 24.
+        let is64Bit = MemoryLayout<ULONG_PTR>.size == 8
+        let entrySize = is64Bit ? 568 : 556
+        let parentOffset = is64Bit ? 32 : 24
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: entrySize, alignment: 8)
+        defer { raw.deallocate() }
+        _ = raw.initializeMemory(as: UInt8.self, repeating: 0, count: entrySize)
+        raw.storeBytes(of: DWORD(entrySize), toByteOffset: 0, as: DWORD.self)
+
+        var childrenByParent: [DWORD: [DWORD]] = [:]
+        if processFirst(snapshot, raw) != 0 {
+            repeat {
+                let child = raw.load(fromByteOffset: 8, as: DWORD.self)
+                let parent = raw.load(fromByteOffset: parentOffset, as: DWORD.self)
+                if child > 0, parent > 0, child != parent {
+                    childrenByParent[parent, default: []].append(child)
+                }
+            } while processNext(snapshot, raw) != 0
+        }
+
+        var visited: Set<DWORD> = [rootPID, GetCurrentProcessId()]
+        var frontier: [DWORD] = [rootPID]
+        var result: [DWORD] = []
+        for _ in 0..<maxDepth {
+            var nextFrontier: [DWORD] = []
+            for parent in frontier {
+                for child in childrenByParent[parent] ?? [] {
+                    if visited.insert(child).inserted {
+                        result.append(child)
+                        nextFrontier.append(child)
+                    }
+                }
+            }
+            if nextFrontier.isEmpty { break }
+            frontier = nextFrontier
+        }
+        return result
+    }
+    #else
     static func descendantPIDs(of rootPID: Int32, maxDepth: Int = 4) -> [Int32] {
         #if os(Linux)
         guard rootPID > 0, maxDepth > 0 else { return [] }

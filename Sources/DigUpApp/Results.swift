@@ -67,14 +67,14 @@ struct ResultRow: Identifiable, Equatable {
         return words
     }
 
-    /// The page or moment that matched, as metadata: "p. 3", "0:06", "L12–40" (code).
+    /// The page or moment that matched, as metadata: "p. 3", "0:06", "L12-40" (code).
     var place: String? {
         guard let loc, loc.isFinite else { return nil }
         let end = (locEnd.flatMap { $0.isFinite ? $0 : nil }) ?? loc
         switch segment {
         case .page, .pageImage: return "p. \(Int(loc))"
         case .frame, .audio: return Self.clock(loc)
-        case .lines: return Int(loc) == Int(end) ? "L\(Int(loc))" : "L\(Int(loc))–\(Int(end))"
+        case .lines: return Int(loc) == Int(end) ? "L\(Int(loc))" : "L\(Int(loc))-\(Int(end))"
         case .cells: return span
         default: return nil
         }
@@ -86,14 +86,14 @@ struct ResultRow: Identifiable, Equatable {
     /// Optional SF Symbol paired with `place` metadata.
     var placeSymbol: String? { isVideoAudio ? "waveform" : nil }
 
-    /// The lines (or a notebook's cells) of code that matched: "lines 12–40", "cell 3".
+    /// The lines (or a notebook's cells) of code that matched: "lines 12-40", "cell 3".
     var span: String? {
         guard let loc, loc.isFinite else { return nil }
         let end = (locEnd.flatMap { $0.isFinite ? $0 : nil }) ?? loc
         let (first, last) = (Int(loc), Int(end))
         switch segment {
-        case .lines: return first == last ? "line \(first)" : "lines \(first)–\(last)"
-        case .cells: return first == last ? "cell \(first)" : "cells \(first)–\(last)"
+        case .lines: return first == last ? "line \(first)" : "lines \(first)-\(last)"
+        case .cells: return first == last ? "cell \(first)" : "cells \(first)-\(last)"
         default: return nil
         }
     }
@@ -121,32 +121,33 @@ struct ResultRow: Identifiable, Equatable {
         }
     }
 
-    /// "Screenshot, Oct 1, 2026, 1440 × 900, 2.1 MB", "PDF, …, 463 pages (120 read so far), 23 MB",
-    /// "Python, 63 lines, Oct 1, 2026, 2 KB"
+    /// "Screenshot · Oct 1, 2026 · 1440 × 900 · 2.1 MB", "PDF · … · 463 pages, 120 read so far · 23 MB",
+    /// "Python · Oct 1, 2026 · 63 lines · 2 KB"
     var details: String {
         if kind == .code {
-            var parts = [CodeExtractor.language(of: url.path)]
+            var parts = [CodeExtractor.language(of: url.path),
+                         modified.formatted(date: .abbreviated, time: .omitted)]
             if let cells = info["cells"].flatMap(Int.init) {
-                parts.append(cells == 1 ? "1 cell" : "\(cells) cells")
+                parts.append(cells == 1 ? "1 cell" : "\(cells.formatted()) cells")
             } else if let lines = info["lines"].flatMap(Int.init) {
                 parts.append(lines == 1 ? "1 line" : "\(lines.formatted()) lines")
             }
-            parts.append(modified.formatted(date: .abbreviated, time: .omitted))
             if size > 0 { parts.append(bytes(size)) }
-            return parts.joined(separator: ", ")
+            return parts.joined(separator: " · ")
         }
         var parts = [kind.title, modified.formatted(date: .abbreviated, time: .omitted)]
         if let width = info["width"], let height = info["height"] { parts.append("\(width) × \(height)") }
         // A long file still being read (`Indexer.finishLongFiles`): what isn't read yet can't match.
         let readTo = info["read_to"].flatMap(Int.init)
         if let pages = info["pages"].flatMap(Int.init) {
-            parts.append((pages == 1 ? "1 page" : "\(pages) pages") + (readTo.map { " (\($0) read so far)" } ?? ""))
+            parts.append((pages == 1 ? "1 page" : "\(pages.formatted()) pages")
+                + (readTo.map { ", \($0.formatted()) read so far" } ?? ""))
         } else if readTo != nil {
             parts.append("partly read so far")
         }
         if let duration { parts.append(Self.clock(duration)) }
         if size > 0 { parts.append(bytes(size)) }
-        return parts.joined(separator: ", ")
+        return parts.joined(separator: " · ")
     }
 
     static func clock(_ seconds: Double) -> String {

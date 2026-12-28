@@ -234,11 +234,7 @@ public enum IntelNPUBootstrap {
         let deadline = ProcessInfo.processInfo.systemUptime + max(0.1, timeout)
         var notifiedWaiting = false
         #if os(Windows)
-        var native = lockFile.path.replacingOccurrences(of: "/", with: "\\")
-        if native.count >= 3, native.first == "\\",
-           native[native.index(native.startIndex, offsetBy: 2)] == ":" {
-            native.removeFirst()
-        }
+        let native = FileSystem.win32Path(lockFile.path)
         let desiredAccess: DWORD = 0x8000_0000 | 0x4000_0000 // GENERIC_READ | GENERIC_WRITE
         let handle = native.withCString(encodedAs: UTF16.self) { path in
             CreateFileW(

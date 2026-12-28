@@ -915,7 +915,9 @@ pub struct IndexService {
 
 struct Indexing {
     child: Child,
-    stdin: ChildStdin,
+    /// Separate lock from `running` and `lifecycle` so `stop_if` can kill a wedged indexer without blocking on a full
+    /// stdin pipe write.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     guard: ProcessGuard,
     canonical_args: Vec<String>,
     env: Vec<(String, String)>,
@@ -926,12 +928,25 @@ struct Indexing {
     owed_code_since: Arc<Mutex<Option<f64>>>,
 }
 
+fn stop_indexing(mut indexing: Indexing) {
+    let maybe_stdin = indexing.stdin.try_lock().ok().and_then(|mut g| g.take());
+    if let Some(stdin) = maybe_stdin {
+        stop(indexing.child, stdin, "stop", indexing.guard);
+    } else {
+        // A pipe writer is currently blocked on `stdin`: kill the child immediately so the broken pipe unblocks the
+        // writer instead of deadlocking `stop()` / `stop_if()`.
+        kill_tree(&mut indexing.child, &indexing.guard);
+        let _ = indexing.child.wait();
+        drop(indexing.guard);
+    }
+}
+
 impl IndexService {
     pub fn new(on_event: impl Fn(Value) + Send + Sync + 'static) -> IndexService {
         IndexService { lifecycle: Mutex::new(()), running: Arc::default(), on_event: Arc::new(on_event) }
     }
 
-    /// Current running `index-service` PID, if any. Never blocks on `stop()`.
+    /// Current running `index-service` PID, if any. Never blocks on `stop()` or a wedged stdin write.
     pub fn pid(&self) -> Option<u32> {
         self.running.lock().unwrap().as_ref().map(|indexing| indexing.child.id())
     }
@@ -968,8 +983,9 @@ impl IndexService {
             return Ok(());
         };
         let (canonical, needs_prune) = canonical_index_args(&launch.args);
-        let old = {
+        let (sync_target, old) = {
             let mut running = self.running.lock().unwrap();
+            let mut sync_target = None;
             if let Some(indexing) = running.as_mut() {
                 if matches!(indexing.child.try_wait(), Ok(None))
                     && !needs_prune
@@ -982,21 +998,68 @@ impl IndexService {
                         ("sync", &indexing.owed_since)
                     };
                     *slot.lock().unwrap() = Some(epoch_secs_f64());
-                    if writeln!(indexing.stdin, "{cmd}").and_then(|_| indexing.stdin.flush()).is_ok() {
-                        return Ok(());
-                    }
-                    // BrokenPipe / write failure as the helper exited: fall through to stop & spawn anew.
+                    sync_target = Some((cmd, indexing.stdin.clone(), indexing.number));
                 }
             }
-            if let Some(old_ref) = running.as_ref() {
-                old_ref.superseded.store(true, Ordering::SeqCst);
+            if sync_target.is_some() {
+                (sync_target, None)
+            } else {
+                if let Some(old_ref) = running.as_ref() {
+                    old_ref.superseded.store(true, Ordering::SeqCst);
+                }
+                (None, running.take())
             }
-            running.take()
         };
-        // Stop any previous helper outside `self.running` so reader EOF and `pid()` never stall.
-        if let Some(Indexing { child, stdin, guard, .. }) = old {
-            stop(child, stdin, "stop", guard);
+
+        if let Some((cmd, stdin_arc, target_number)) = sync_target {
+            // Release `self.lifecycle` (and `self.running`, already dropped above) before writing to stdin so a
+            // wedged helper whose pipe buffer filled never blocks `pid()` or `stop()`.
+            drop(_lifecycle);
+            let write_res = {
+                let mut stdin_guard = stdin_arc.lock().unwrap();
+                match stdin_guard.as_mut() {
+                    Some(stdin) => writeln!(stdin, "{cmd}").and_then(|_| stdin.flush()),
+                    None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "helper stopped")),
+                }
+            };
+            if write_res.is_ok() {
+                return Ok(());
+            }
+            // Write failed (BrokenPipe as the helper exited or was stopped). Re-check under `lifecycle` and only
+            // respawn if `target_number` is still the active entry — if `stop_if` or a newer launch already replaced
+            // it, do not override that decision.
+            let _lifecycle = self.lifecycle.lock().unwrap();
+            let old = {
+                let mut running = self.running.lock().unwrap();
+                if running.as_ref().is_some_and(|idx| idx.number == target_number) {
+                    if let Some(old_ref) = running.as_ref() {
+                        old_ref.superseded.store(true, Ordering::SeqCst);
+                    }
+                    running.take()
+                } else {
+                    return Ok(());
+                }
+            };
+            if let Some(old) = old {
+                stop_indexing(old);
+            }
+            return self.spawn_locked(&launch, prune_gen, canonical);
         }
+
+        // Stop any previous helper outside `self.running` (while keeping `lifecycle` held so `prune_gen` is never
+        // dropped by a racing caller).
+        if let Some(old) = old {
+            stop_indexing(old);
+        }
+        self.spawn_locked(&launch, prune_gen, canonical)
+    }
+
+    fn spawn_locked(
+        &self,
+        launch: &Launch,
+        prune_gen: Option<u64>,
+        canonical: Vec<String>,
+    ) -> Result<(), String> {
         let (child, stdin, stdout, guard) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let superseded = Arc::new(AtomicBool::new(false));
@@ -1004,7 +1067,7 @@ impl IndexService {
         let owed_code_since: Arc<Mutex<Option<f64>>> = Arc::default();
         *self.running.lock().unwrap() = Some(Indexing {
             child,
-            stdin,
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             guard,
             canonical_args: canonical,
             env: launch.env.clone(),
@@ -1090,7 +1153,7 @@ impl IndexService {
             running.take()
         };
         if let Some(indexing) = taken {
-            stop(indexing.child, indexing.stdin, "stop", indexing.guard);
+            stop_indexing(indexing);
         }
         true
     }
@@ -1483,5 +1546,39 @@ mod tests {
             assert_eq!(service.pid(), None);
         });
         assert!(events.lock().unwrap().iter().any(|e| e["event"] == "exit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_service_stop_does_not_block_on_wedged_stdin_writer() {
+        let launch = Launch {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 30".into()],
+            env: Vec::new(),
+            log: None,
+            background: false,
+        };
+        let service = IndexService::new(|_| {});
+        service.run(&launch).unwrap();
+        let pid = service.pid().expect("index-service running");
+        let stdin_arc = service.running.lock().unwrap().as_ref().unwrap().stdin.clone();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _guard = stdin_arc.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        assert_eq!(service.pid(), Some(pid));
+        let started = Instant::now();
+        service.stop();
+        assert!(started.elapsed() < Duration::from_secs(5), "stop() blocked for {:?}", started.elapsed());
+        assert_eq!(service.pid(), None);
+
+        let _ = release_tx.send(());
+        writer.join().unwrap();
     }
 }

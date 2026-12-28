@@ -49,6 +49,7 @@ final class SearchService: @unchecked Sendable {
     }
 
     private static let maxRenderedPreviews = 500
+    private static let renderEvictionGrace: TimeInterval = 5.0
     private static let maxCachedVectors = 256
     private static let maxSearchLimit = 1000
     private static let encoderRetryBackoff: TimeInterval = 30
@@ -79,6 +80,7 @@ final class SearchService: @unchecked Sendable {
     private var encoderState = "stopped"
     private var encoderRunning = false
     private var encoderFailedAt: TimeInterval?
+    private var encoderCrashCount = 0
     private var vectorsResident = false
     private var hasCodeRoots: Bool
     private var vectorCache: [String: QueryVec] = [:]
@@ -93,6 +95,7 @@ final class SearchService: @unchecked Sendable {
     /// Renders for previews: two at a time off the stdin loop, deduplicated in-flight, bounded LRU with disk eviction.
     private let previews: URL
     private var rendered: [String: RenderEntry] = [:]
+    private var pendingDeletes: [(path: String, deleteAfter: TimeInterval)] = []
     private var renderTick: UInt64 = 0
     private var inFlightRenders: [String: [@Sendable (Result<String, any Error>) -> Void]] = [:]
     private let renderLock = NSLock()
@@ -769,10 +772,17 @@ final class SearchService: @unchecked Sendable {
             }
             #if os(Windows)
             if fileID == nil {
-                try targetStore.db.query("""
-                    SELECT id, path, kind, size, mtime, indexed_at, state, detail, info
-                    FROM files WHERE LOWER(replace(path, '\\', '/')) = ? LIMIT 1
-                    """, [.text(Self.asciiLowercased(norm))], row: readFileRow)
+                var folded: [String] = []
+                for candidate in [Self.asciiLowercased(norm), Self.asciiLowercased(real)]
+                    where !folded.contains(candidate) {
+                    folded.append(candidate)
+                }
+                for candidate in folded where fileID == nil {
+                    try targetStore.db.query("""
+                        SELECT id, path, kind, size, mtime, indexed_at, state, detail, info
+                        FROM files WHERE LOWER(replace(path, '\\', '/')) = ? LIMIT 1
+                        """, [.text(candidate)], row: readFileRow)
+                }
             }
             #endif
             guard let id = fileID else { return }
@@ -1148,7 +1158,9 @@ final class SearchService: @unchecked Sendable {
     }
 
     private func finishRender(key: String, baseKey: String, modified: Double, result: Result<String, any Error>) {
-        var evicted: [String] = []
+        var immediateDeletes: [String] = []
+        var readyDeletes: [String] = []
+        let now = Self.now()
         var deliveryResult = result
         let waiters: [@Sendable (Result<String, any Error>) -> Void] = renderLock.withLock {
             let callbacks = inFlightRenders.removeValue(forKey: key) ?? []
@@ -1160,11 +1172,13 @@ final class SearchService: @unchecked Sendable {
                     renderTick += 1
                     newerEntry.usedAt = renderTick
                     rendered[newerPair.key] = newerEntry
-                    if image != newerEntry.path { evicted.append(image) }
+                    if image != newerEntry.path { immediateDeletes.append(image) }
                     deliveryResult = .success(newerEntry.path)
                 } else {
                     for (oldKey, entry) in rendered where entry.baseKey == baseKey && oldKey != key {
-                        if entry.path != image { evicted.append(entry.path) }
+                        if entry.path != image {
+                            pendingDeletes.append((entry.path, now + Self.renderEvictionGrace))
+                        }
                         rendered.removeValue(forKey: oldKey)
                     }
                     renderTick += 1
@@ -1172,13 +1186,32 @@ final class SearchService: @unchecked Sendable {
                     while rendered.count > Self.maxRenderedPreviews,
                           let oldest = rendered.min(by: { $0.value.usedAt < $1.value.usedAt }) {
                         rendered.removeValue(forKey: oldest.key)
-                        if oldest.value.path != image { evicted.append(oldest.value.path) }
+                        if oldest.value.path != image {
+                            pendingDeletes.append((oldest.value.path, now + Self.renderEvictionGrace))
+                        }
                     }
                 }
             }
+            if pendingDeletes.contains(where: { $0.deleteAfter <= now }) {
+                let livePaths = Set(rendered.values.map(\.path))
+                var remaining: [(path: String, deleteAfter: TimeInterval)] = []
+                remaining.reserveCapacity(pendingDeletes.count)
+                var expired: [String] = []
+                for item in pendingDeletes {
+                    if livePaths.contains(item.path) { continue }
+                    if item.deleteAfter <= now {
+                        expired.append(item.path)
+                    } else {
+                        remaining.append(item)
+                    }
+                }
+                let deferredPaths = Set(remaining.map(\.path))
+                readyDeletes = Array(Set(expired.filter { !deferredPaths.contains($0) }))
+                pendingDeletes = remaining
+            }
             return callbacks
         }
-        for path in evicted {
+        for path in immediateDeletes + readyDeletes {
             try? FileManager.default.removeItem(atPath: path)
         }
         for waiter in waiters {
@@ -1198,10 +1231,23 @@ final class SearchService: @unchecked Sendable {
         do {
             let values = try encoder.embedTexts([code ? Prompts.codeQuery(text) : Prompts.query(text)]).first ?? []
             guard values.count == expectedDim, values.allSatisfy(\.isFinite) else { return nil }
+            stateLock.withLock { encoderCrashCount = 0 }
             return storeCachedVector(values, source: source, forKey: key)
         } catch {
             try? FileHandle.standardError.write(contentsOf: Data("encoder: \(error)\n".utf8))
-            stopEncoder(clearCache: true)   // encoder crashed; clear cache & start fresh next query
+            let shouldBackoff: Bool = stateLock.withLock {
+                encoderCrashCount += 1
+                if encoderCrashCount >= 2 {
+                    encoderState = "unavailable"
+                    encoderFailedAt = Self.now()
+                    return true
+                }
+                return false
+            }
+            stopEncoder(clearCache: true)   // encoder crashed; clear cache & start fresh next query (with backoff if repeated)
+            if shouldBackoff {
+                write(["event": "encoder", "state": "unavailable", "error": String("\(error)".prefix(900))])
+            }
             return nil
         }
     }

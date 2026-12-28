@@ -41,7 +41,7 @@ platforms = ["windows"]
 body = """
 The installer isn't code-signed yet, so Microsoft Defender SmartScreen stops it the first time. Choose **More info**, then **Run anyway**.
 
-Download the installer only from the [download page](/download/#windows) or GitHub Releases. The download page shows its SHA-256, so you can check the file you have.
+Download the installer only from the [download page](/download/#windows) or GitHub Releases. The download page shows its SHA-256 checksum (file fingerprint), so you can check the file you have.
 """
 
 [[problem]]
@@ -70,7 +70,7 @@ platforms = ["mac", "windows", "linux"]
 body = """
 DigUp downloads two files from Hugging Face, once ({{ site.model.download }} together). Some networks block Hugging Face, and a firewall or a proxy can stop the download. A download that only stopped partway resumes where it left off when DigUp opens again.
 
-On a Mac, download the two files on another network and choose them with **Use Files…** in Settings → Storage; **Copy Links** there copies their addresses. DigUp checks each file's size and SHA-256 before it uses it.
+On a Mac, download the two files on another network and choose them with **Use Files…** in Settings → Storage; **Copy Links** there copies their addresses. DigUp checks each file's size and SHA-256 checksum (file fingerprint) before it uses it.
 
 On every system, DigUp also takes the files from the Hugging Face cache on your computer when they're there. With the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli), on a network that reaches Hugging Face:
 
@@ -185,7 +185,7 @@ title = "DigUp keeps memory in use while idle"
 platforms = ["mac", "linux"]
 fixed = { linux = "0.7.0-beta.3" }
 body = """
-While you search, a helper keeps the text part of the model in memory (about 250 MB) so results come fast, and quits after ten minutes without a search. On Linux the search helper used to stay; it quits the same way since 0.7.0-beta.3. The app itself stays small, about {{ site.numbers.idle_mac }} on a Mac while idle. During the first pass the indexing helper uses more, up to about 2 GB on a Mac, and quits when it's done.
+While you search, a background process keeps the text part of the model in memory (about 250 MB) so results come fast, and quits after ten minutes without a search. On Linux that search process used to stay; it quits the same way since 0.7.0-beta.3. The app itself stays small, about {{ site.numbers.idle_mac }} on a Mac while idle. During the first pass the indexing process uses more, up to about 2 GB on a Mac, and quits when it's done.
 """
 
 [[problem]]

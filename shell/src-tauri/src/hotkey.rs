@@ -666,6 +666,7 @@ mod copilot_state {
         mods: AtomicU8,
         mods_at_ms: AtomicU32,
         suppressed: AtomicBool,
+        consume_next_f23_up: AtomicBool,
         suppressed_at_ms: AtomicU32,
     }
 
@@ -675,6 +676,7 @@ mod copilot_state {
                 mods: AtomicU8::new(0),
                 mods_at_ms: AtomicU32::new(0),
                 suppressed: AtomicBool::new(false),
+                consume_next_f23_up: AtomicBool::new(false),
                 suppressed_at_ms: AtomicU32::new(0),
             }
         }
@@ -683,6 +685,7 @@ mod copilot_state {
             self.mods.store(0, Ordering::SeqCst);
             self.mods_at_ms.store(0, Ordering::SeqCst);
             self.suppressed.store(false, Ordering::SeqCst);
+            self.consume_next_f23_up.store(false, Ordering::SeqCst);
             self.suppressed_at_ms.store(0, Ordering::SeqCst);
         }
 
@@ -717,6 +720,8 @@ mod copilot_state {
                     let prev = self.mods.fetch_and(!bit, Ordering::SeqCst);
                     let now = prev & !bit;
                     if (now & WIN_MASK) == 0 || (now & SHIFT_MASK) == 0 {
+                        // Clear active hold suppression so a quick subsequent Copilot press triggers cleanly, while
+                        // keeping `consume_next_f23_up` armed briefly so a trailing `F23↑` is still consumed.
                         self.suppressed.store(false, Ordering::SeqCst);
                     }
                 }
@@ -759,10 +764,20 @@ mod copilot_state {
                     }
                     self.suppressed_at_ms.store(time_ms, Ordering::SeqCst);
                     self.suppressed.store(true, Ordering::SeqCst);
+                    self.consume_next_f23_up.store(true, Ordering::SeqCst);
                     return Action::TriggerAndConsume;
                 }
-            } else if self.suppressed.swap(false, Ordering::SeqCst) {
-                return Action::Consume;
+                self.consume_next_f23_up.store(false, Ordering::SeqCst);
+            } else {
+                let was_suppressed = self.suppressed.swap(false, Ordering::SeqCst);
+                let had_trailing = self.consume_next_f23_up.swap(false, Ordering::SeqCst);
+                if was_suppressed
+                    || (had_trailing
+                        && time_ms.wrapping_sub(self.suppressed_at_ms.load(Ordering::SeqCst))
+                            < STALE_SUPPRESSED_MS)
+                {
+                    return Action::Consume;
+                }
             }
             Action::Pass
         }
@@ -1039,6 +1054,44 @@ mod tests {
         assert_eq!(s.on_key_with_probe(VK_LWIN, true, 2_000, |_| true), Action::Pass);
         assert_eq!(s.on_key_with_probe(VK_LSHIFT, true, 2_001, |_| true), Action::Pass);
         assert_eq!(s.on_key_with_probe(VK_F23, true, 2_700, |_| true), Action::TriggerAndConsume);
+    }
+
+    #[test]
+    fn copilot_state_consumes_one_trailing_f23_up_after_modifiers_release_first() {
+        use copilot_state::{Action, State, VK_F23, VK_LSHIFT, VK_LWIN};
+        let s = State::new();
+        // Modifiers release before F23↑: the single matching trailing F23↑ must still be consumed.
+        assert_eq!(s.on_key(VK_LWIN, true, 100), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 101), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 102), Action::TriggerAndConsume);
+        assert_eq!(s.on_key(VK_LSHIFT, false, 110), Action::Pass);
+        assert_eq!(s.on_key(VK_LWIN, false, 111), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, false, 120), Action::Consume);
+        // A second stray F23↑ passes through.
+        assert_eq!(s.on_key(VK_F23, false, 130), Action::Pass);
+
+        // If F23↑ is lost and the user later presses a bare F23, bare F23↓ clears the armed flag so its F23↑ passes.
+        assert_eq!(s.on_key(VK_LWIN, true, 200), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 201), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 202), Action::TriggerAndConsume);
+        assert_eq!(s.on_key(VK_LSHIFT, false, 210), Action::Pass);
+        assert_eq!(s.on_key(VK_LWIN, false, 211), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 250), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, false, 260), Action::Pass);
+
+        // If modifiers stay held past STALE_SUPPRESSED_MS (2000ms), F23↑ is still consumed while chord is held.
+        assert_eq!(s.on_key(VK_LWIN, true, 1_000), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 1_001), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 1_002), Action::TriggerAndConsume);
+        assert_eq!(s.on_key(VK_F23, false, 4_000), Action::Consume);
+
+        // A stale trailing F23↑ after modifiers released >= 2000ms earlier passes through.
+        assert_eq!(s.on_key(VK_LWIN, true, 5_000), Action::Pass);
+        assert_eq!(s.on_key(VK_LSHIFT, true, 5_001), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, true, 5_002), Action::TriggerAndConsume);
+        assert_eq!(s.on_key(VK_LSHIFT, false, 5_010), Action::Pass);
+        assert_eq!(s.on_key(VK_LWIN, false, 5_011), Action::Pass);
+        assert_eq!(s.on_key(VK_F23, false, 7_500), Action::Pass);
     }
 
     #[cfg(target_os = "linux")]

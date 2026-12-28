@@ -47,7 +47,8 @@ const state = {
   navigated: false,      // the arrow keys or a click moved the selection since the last edit
   encoder: "stopped",
   height: FIELD_HEIGHT,
-  error: null,
+  searchError: null,
+  actionError: null,
   warning: null,
   warningDismissed: false,
   totalMatches: null,
@@ -103,7 +104,7 @@ function applyHistory(data) {
   if (state.launchpad) {
     if (!recent.length && !pinned.length) closeLaunchpad();
     else render();
-  } else if (state.phase !== "empty" && !state.error) {
+  } else if (state.phase !== "empty" && !state.searchError) {
     // Refresh pin badges in place without wiping selection.
     syncPinBadges();
   }
@@ -172,7 +173,8 @@ function queryChanged(event) {
   const generation = ++state.generation;
   clearTimeout(state.timer);
   state.navigated = false;
-  state.error = null;
+  state.searchError = null;
+  state.actionError = null;
   state.warning = null;
   state.warningDismissed = false;
   state.launchpad = false;
@@ -220,6 +222,7 @@ function queryChanged(event) {
     })
     .catch((error) => {
       if (generation === state.generation && state.finalGeneration !== generation) {
+        clearTimeout(state.timer);
         setLoading(false);
         failed(error, true);
       }
@@ -249,7 +252,7 @@ function show(reply, text, phase) {
   const strong = Math.min(reply.strong ?? hits.length, hits.length);
   state.text = text;
   state.phase = phase;
-  state.error = null;
+  state.searchError = null;
   state.warning = reply.warning || null;
   state.totalMatches = reply.total_matches ?? null;
   state.lastMs = formatSearchTiming(reply);
@@ -275,9 +278,12 @@ function show(reply, text, phase) {
 }
 
 function failed(error, isSearch = false) {
-  state.error = String(error);
+  const message = humanizeError(error, isSearch
+    ? "Search did not respond. Click Retry search to try again."
+    : "That action could not be completed. Try again.");
   setLoading(false);
   if (isSearch) {
+    state.searchError = message;
     // Clear stale results from an earlier query so the error + Retry CTA always surfaces for this query.
     state.strong = [];
     state.weaker = [];
@@ -287,10 +293,8 @@ function failed(error, isSearch = false) {
     render();
     return;
   }
-  if (state.phase === "empty") {
-    render();
-    return;
-  }
+  state.actionError = message;
+  renderWarning();
   renderFooter();
 }
 
@@ -481,9 +485,8 @@ function togglePinSelected() {
   })
     .then((res) => {
       if (res?.history) applyHistory(res.history);
-      flashCopyFeedback(true, res?.pinned ? "Pinned file" : "Unpinned file");
     })
-    .catch((err) => flashCopyFeedback(false, String(err)));
+    .catch((err) => flashCopyFeedback(false, humanizeError(err, "Could not update pin.")));
 }
 
 function copySelectedPath() {
@@ -584,7 +587,7 @@ function applySuggest(index) {
 // MARK: Drawing
 
 function targetHeight() {
-  const empty = state.phase === "empty" && !state.error && !state.launchpad;
+  const empty = state.phase === "empty" && !state.searchError && !state.actionError && !state.launchpad;
   return empty ? FIELD_HEIGHT : $big.hidden ? PANEL_HEIGHT : BIG_HEIGHT;
 }
 
@@ -621,25 +624,30 @@ function syncHeight() {
 }
 
 function renderWarning() {
-  const showWarn = Boolean(state.warning && !state.warningDismissed && state.phase !== "empty");
+  const showActionError = Boolean(state.actionError);
+  const showWarn = showActionError || Boolean(state.warning && !state.warningDismissed && state.phase !== "empty");
   $warningBanner.hidden = !showWarn;
+  $warningBanner.classList.toggle("is-error", showActionError);
+  $warningBanner.setAttribute("role", showActionError ? "alert" : "status");
   if (!showWarn) return;
   $warningBanner.replaceChildren();
-  $warningBanner.append(element("span", "warning-text", state.warning));
+  $warningBanner.append(element("span", "warning-text", showActionError ? state.actionError : state.warning));
   const dismiss = element("button");
   dismiss.type = "button";
   dismiss.innerHTML = iconSvg("close");
-  dismiss.setAttribute("aria-label", "Dismiss warning");
+  dismiss.setAttribute("aria-label", showActionError ? "Dismiss error" : "Dismiss warning");
   dismiss.onmousedown = (e) => e.preventDefault();
   dismiss.onclick = () => {
-    state.warningDismissed = true;
-    $warningBanner.hidden = true;
+    if (showActionError) state.actionError = null;
+    else state.warningDismissed = true;
+    renderWarning();
+    syncHeight();
   };
   $warningBanner.append(dismiss);
 }
 
 function render() {
-  const empty = state.phase === "empty" && !state.error && !state.launchpad;
+  const empty = state.phase === "empty" && !state.searchError && !state.actionError && !state.launchpad;
   syncHeight();
   $body.hidden = empty;
   $footer.hidden = empty;
@@ -1006,11 +1014,11 @@ function renderPreview({ debounceHeavy = false } = {}) {
     return;
   }
   if (!state.strong.length && !state.weaker.length) {
-    if (state.phase === "error" || state.error) {
+    if (state.phase === "error" || state.searchError) {
       const box = element("div", "message");
       box.append(
         element("strong", "", "Search failed"),
-        element("span", "error-detail", state.error || "The search service did not respond."),
+        element("span", "error-detail", state.searchError || "Search did not respond. Click Retry search to try again."),
       );
       const retry = element("button", "primary", "Retry search");
       retry.type = "button";
@@ -1282,8 +1290,8 @@ function renderFooter() {
   if (copyFeedback) {
     $summary.textContent = copyFeedback.text;
     $summary.classList.add(copyFeedback.ok ? "copied" : "error");
-  } else if (state.error) {
-    $summary.textContent = `Search error: ${state.error}`;
+  } else if (state.searchError) {
+    $summary.textContent = `Search failed: ${state.searchError}`;
     $summary.classList.add("error");
   } else if (state.launchpad) {
     const total = state.history.pinned.length + state.history.recent.length;
@@ -1292,11 +1300,11 @@ function renderFooter() {
     const mode = element("span", "badge-warn warming");
     mode.append(element("span", "live-dot"), "Keywords only");
     const txt = element("span", "summary-text",
-      state.encoder === "starting" ? "Warming up semantic search" : "Running semantic search");
+      state.encoder === "starting" ? "Getting search by meaning ready" : "Searching by meaning");
     $summary.append(mode, txt);
   } else if (state.phase === "wordsOnly") {
     const mode = element("span", "badge-warn", "Keywords only");
-    $summary.append(mode, element("span", "summary-text", "Semantic search unavailable"));
+    $summary.append(mode, element("span", "summary-text", "Search by meaning unavailable"));
   } else if (state.phase === "codeHint") {
     $summary.textContent = "Search code";
   } else {
@@ -1369,7 +1377,7 @@ function closeBig({ restoreFocus = true } = {}) {
   $big.hidden = true;
   $big.replaceChildren();   // its video or sound stops with it
   syncHeight();
-  if (state.phase !== "empty" && !state.error) renderPreview();
+  if (state.phase !== "empty" && !state.searchError) renderPreview();
   if (restoreFocus) $query.focus();
 }
 
@@ -1459,6 +1467,10 @@ $query.addEventListener("compositionend", () => {
   queryChanged();
 });
 $query.addEventListener("mousedown", () => { state.navigated = false; });
+$query.addEventListener("click", () => {
+  state.navigated = false;
+  updateSuggestions();
+});
 $query.addEventListener("select", () => { state.navigated = false; });
 $query.addEventListener("keydown", (event) => {
   const modifier = isMac ? event.metaKey : event.ctrlKey;
@@ -1466,6 +1478,11 @@ $query.addEventListener("keydown", (event) => {
       || (event.shiftKey && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))
       || (!event.altKey && !modifier && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))) {
     state.navigated = false;
+  }
+});
+$query.addEventListener("keyup", (event) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+    updateSuggestions();
   }
 });
 

@@ -81,7 +81,8 @@ const state = {
   generation: 0,
   timer: null,
   composing: false,
-  error: null,
+  searchError: null,
+  actionError: null,
   lastAll: null,        // cached unfiltered reply { key, isUnfiltered, reply }
   info: { folders: [], hotkey: null, copilotKey: false, hasCode: false },
   app: {},              // indexing and the model, from the shell (status.rs)
@@ -110,6 +111,7 @@ let lastCountSig = null;
 let indexedSeq = 0;
 let currentPreviewText = null;
 let narrowAutoHidden = false;
+let narrowManualOverride = false;
 const fileInfoCache = new Map();
 
 // Dynamic popovers (appended to body so minimal test DOMs work cleanly)
@@ -294,7 +296,8 @@ function run({ immediate = false, fromFilter = false } = {}) {
   clearTimeout(state.timer);
   cancelDwellRecord();
   state.navigated = false;
-  state.error = null;
+  state.searchError = null;
+  state.actionError = null;
   state.warning = null;
   state.warningDismissed = false;
   state.pdfPage = null;
@@ -471,7 +474,7 @@ function run({ immediate = false, fromFilter = false } = {}) {
       setLoading(false);
       // Clear stale results from an earlier query so error banner + Retry CTA always surface clearly.
       Object.assign(state, {
-        error: String(error),
+        searchError: humanizeError(error, "Search did not respond. Click Retry search to try again."),
         ranked: [],
         weaker: [],
         hasResults: false,
@@ -487,6 +490,20 @@ function run({ immediate = false, fromFilter = false } = {}) {
 
   if (immediate) execute();
   else state.timer = setTimeout(execute, TYPING_PAUSE);
+}
+
+function stripInlineOperators(raw, keysToStrip) {
+  const targets = new Set(keysToStrip.map((k) => k.toLowerCase()));
+  const text = String(raw ?? "");
+  const tokenRe = /(?:([a-zA-Z]+):(?:"([^"]*)"|'([^']*)'|(\S*))|("[^"]*"|'[^']*'|\S+))/g;
+  const kept = [];
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    const [full, rawKey] = match;
+    if (rawKey && targets.has(rawKey.toLowerCase())) continue;
+    kept.push(full);
+  }
+  return kept.join(" ").trim();
 }
 
 function setQuery(text, { immediate = false } = {}) {
@@ -514,13 +531,26 @@ function setFilter(key) {
   if (key === effectiveFilter()) return;
   const wasCode = isCode();
   state.filter = key;
-  if (key !== "code" && /^code:/i.test(state.query.trim())) {
-    // Leaving code for files: "code:" goes from the field.
-    $query.value = state.query.trim().slice(5).trim();
-    state.query = $query.value;
+  // Strip conflicting inline kind:/type: (and code: when leaving code) operators so UI chips stay in sync.
+  const toStrip = key !== "code" ? ["kind", "type", "code"] : ["kind", "type"];
+  const stripped = stripInlineOperators(state.query, toStrip);
+  if (stripped !== state.query.trim()) {
+    $query.value = stripped;
+    state.query = stripped;
     $("clear").hidden = !state.query;
   }
   run({ immediate: true, fromFilter: !wasCode && key !== "code" });
+}
+
+function clearKindFilter({ rerun = true } = {}) {
+  state.filter = null;
+  const stripped = stripInlineOperators(state.query, ["kind", "type", "code"]);
+  if (stripped !== state.query.trim()) {
+    $query.value = stripped;
+    state.query = stripped;
+    $("clear").hidden = !state.query;
+  }
+  if (rerun) run({ immediate: true, fromFilter: true });
 }
 
 function clearAllFilters({ rerun = true } = {}) {
@@ -842,19 +872,23 @@ function renderSimilarBanner() {
 }
 
 function renderWarningBanner() {
-  const showWarn = Boolean(state.warning && !state.warningDismissed && state.hasResults);
+  const showActionError = Boolean(state.actionError);
+  const showWarn = showActionError || Boolean(state.warning && !state.warningDismissed && state.hasResults);
   $warningBanner.hidden = !showWarn;
+  $warningBanner.classList.toggle("is-error", showActionError);
+  $warningBanner.setAttribute("role", showActionError ? "alert" : "status");
   if (!showWarn) return;
   $warningBanner.replaceChildren();
-  $warningBanner.append(element("span", "warning-text", state.warning));
+  $warningBanner.append(element("span", "warning-text", showActionError ? state.actionError : state.warning));
   const dismiss = element("button");
   dismiss.type = "button";
   dismiss.innerHTML = iconSvg("close");
-  dismiss.setAttribute("aria-label", "Dismiss warning");
+  dismiss.setAttribute("aria-label", showActionError ? "Dismiss error" : "Dismiss warning");
   dismiss.onmousedown = (e) => e.preventDefault();
   dismiss.onclick = () => {
-    state.warningDismissed = true;
-    $warningBanner.hidden = true;
+    if (showActionError) state.actionError = null;
+    else state.warningDismissed = true;
+    renderWarningBanner();
   };
   $warningBanner.append(dismiss);
 }
@@ -947,7 +981,7 @@ function renderContent() {
     $content.append(state.info.folders.length ? home() : chooseFolders());
   } else if (state.codePhase) {
     $content.append(codeHintOrOff());
-  } else if (state.error && !state.hasResults) {
+  } else if (state.searchError && !state.hasResults) {
     $content.append(searchError());
   } else if (!state.hasResults) {
     $content.append(searchSkeleton());
@@ -1440,13 +1474,13 @@ function togglePin(hit) {
   })
     .then((res) => {
       if (res?.history) applyHistory(res.history);
-      flashCopyFeedback(true, res?.pinned ? "Pinned file" : "Unpinned file");
     })
-    .catch((err) => flashCopyFeedback(false, String(err)));
+    .catch((err) => flashCopyFeedback(false, humanizeError(err, "Could not update pin.")));
 }
 
 function failed(error) {
-  state.error = String(error);
+  state.actionError = humanizeError(error, "That action could not be completed. Try again.");
+  renderWarningBanner();
   renderStatus();
 }
 
@@ -1471,7 +1505,7 @@ function home() {
   if (!hasHistory) box.append(brandMark());
   box.append(element("h1", "", codeMode ? "Search code" : "Search files"));
 
-  // Pinned files strip
+  // Pinned files strip (div wrapper avoids nested interactive buttons when missing pin shows inline Unpin)
   if (state.history.pinned.length > 0) {
     const sec = element("section", "home-section");
     const head = element("div", "home-section-head");
@@ -1479,36 +1513,52 @@ function home() {
     sec.append(head);
     const strip = element("div", "pinned-strip");
     for (const pin of state.history.pinned) {
-      const card = element("button", "pinned-card" + (pin.exists === false ? " missing" : ""));
-      card.type = "button";
-      card.title = pin.exists === false ? `${pin.path} (File not found)` : pin.path;
+      const missing = pin.exists === false;
+      const card = element("div", "pinned-card" + (missing ? " missing" : ""));
+      const openBtn = element("button", "pinned-card-open");
+      openBtn.type = "button";
+      openBtn.title = missing ? `${pin.path} (File not found)` : pin.path;
       const pIcon = element("span", "p-icon");
       pIcon.innerHTML = iconSvg(pin.kind || "doc");
       const pText = element("div", "p-text");
       const pName = element("div", "p-name", pin.title || nameOf(pin.path));
       const pSub = element("div", "p-sub");
-      if (pin.exists === false) {
+      if (missing) {
         pSub.append(element("span", "missing-badge", "Missing"));
       } else {
         pSub.textContent = folderOf({ path: pin.path, kind: pin.kind || "doc" });
       }
       pText.append(pName, pSub);
-      card.append(pIcon, pText);
+      openBtn.append(pIcon, pText);
       const pinHit = { path: pin.path, kind: pin.kind || "doc", title: pin.title, segment_id: pin.segmentId, loc: pin.loc };
-      card.onmousedown = (e) => e.preventDefault();
-      card.onclick = () => {
-        if (pin.exists === false) {
+      openBtn.onmousedown = (e) => e.preventDefault();
+      openBtn.onclick = () => {
+        if (missing) {
           flashCopyFeedback(false, "File no longer exists");
           return;
         }
         open(pinHit);
       };
+      card.append(openBtn);
+      if (missing) {
+        const unpinBtn = element("button", "pinned-unpin");
+        unpinBtn.type = "button";
+        unpinBtn.innerHTML = iconSvg("close");
+        unpinBtn.title = "Unpin missing file";
+        unpinBtn.setAttribute("aria-label", `Unpin missing file ${pin.title || nameOf(pin.path)}`);
+        unpinBtn.onmousedown = (e) => e.preventDefault();
+        unpinBtn.onclick = (event) => {
+          event.stopPropagation();
+          togglePin(pinHit);
+        };
+        card.append(unpinBtn);
+      }
       card.oncontextmenu = (event) => {
         event.preventDefault();
         showMenu(event.clientX, event.clientY, [
-          [openLabelOf(pinHit), () => open(pinHit), null, pin.exists !== false],
-          [`Show in ${FILE_MANAGER}`, () => reveal(pinHit), null, pin.exists !== false],
-          ...(pinHit.kind !== "app" && pin.exists !== false ? [["Find similar", () => startSimilar(pinHit)]] : []),
+          [openLabelOf(pinHit), () => open(pinHit), null, !missing],
+          [`Show in ${FILE_MANAGER}`, () => reveal(pinHit), null, !missing],
+          ...(pinHit.kind !== "app" && !missing ? [["Find similar", () => startSimilar(pinHit)]] : []),
           null,
           ["Unpin file", () => togglePin(pinHit)],
         ], $query);
@@ -1555,7 +1605,11 @@ function home() {
       rm.setAttribute("aria-label", `Remove "${rec.query}"`);
       rm.onmousedown = (e) => e.preventDefault();
       rm.onclick = () => {
-        invoke("remove_recent_search", { query: rec.query })
+        invoke("remove_recent_search", {
+          query: rec.query,
+          filter: rec.filter ?? null,
+          code: Boolean(rec.code),
+        })
           .then(applyHistory)
           .catch(() => {});
       };
@@ -1680,7 +1734,7 @@ function searchError() {
     $query.focus();
   };
   return centered(icon, element("h3", "", "Search failed"),
-                  element("p", "error-detail", state.error || "The search service did not respond."), retry);
+                  element("p", "error-detail", state.searchError || "Search did not respond. Click Retry search to try again."), retry);
 }
 
 function nothingFound() {
@@ -1696,7 +1750,7 @@ function nothingFound() {
     icon,
     element("h3", "", label),
     element("p", "", otherKindMatches
-      ? "Other file kinds matched your query. Clear the active filter to see them."
+      ? "Other file kinds matched your query. Show all results to see them."
       : isCode()
         ? "Try describing what the code does or a symbol name."
         : "Try different words or describe what is in the file."),
@@ -1705,7 +1759,7 @@ function nothingFound() {
     const clearBtn = element("button", "button primary", otherKindMatches ? "Show all results" : "Clear filters");
     clearBtn.type = "button";
     clearBtn.onmousedown = (e) => e.preventDefault();
-    clearBtn.onclick = () => clearAllFilters();
+    clearBtn.onclick = () => (otherKindMatches ? clearKindFilter() : clearAllFilters());
     children.push(clearBtn);
   } else if (state.app.searchable === 0 && !state.app.busy) {
     const settingsBtn = element("button", "button", "Open settings");
@@ -2219,9 +2273,17 @@ function audioMoment(hit) {
         if (playing !== audio) return;
         stopPlaying();
         showPlaying();
-        line.textContent = "Couldn't play audio";
+        line.textContent = "This audio file could not be played here (unsupported format or missing file).";
         line.classList.add("error");
         if (head) head.hidden = true;
+        if (!box.querySelector(".audio-open-fallback")) {
+          const openBtn = element("button", "button audio-open-fallback", "Open file");
+          openBtn.type = "button";
+          openBtn.style.marginTop = "0";
+          openBtn.onmousedown = (e) => e.preventDefault();
+          openBtn.onclick = () => open(hit);
+          box.append(openBtn);
+        }
       };
       playing = audio;
     }
@@ -2231,8 +2293,16 @@ function audioMoment(hit) {
         if (playing !== current || !line.isConnected) return;
         stopPlaying();
         showPlaying();
-        line.textContent = "Couldn't play audio";
+        line.textContent = "Playback could not start in the preview.";
         line.classList.add("error");
+        if (!box.querySelector(".audio-open-fallback")) {
+          const openBtn = element("button", "button audio-open-fallback", "Open file");
+          openBtn.type = "button";
+          openBtn.style.marginTop = "0";
+          openBtn.onmousedown = (e) => e.preventDefault();
+          openBtn.onclick = () => open(hit);
+          box.append(openBtn);
+        }
       });
     } else {
       current.pause();
@@ -2466,8 +2536,8 @@ function fileDetailsDisclosure(hit) {
     if (meta.duration) rowsData.push(["Duration", clock(Number(meta.duration))]);
     if (meta.lines) rowsData.push(["Lines", Number(meta.lines).toLocaleString()]);
     if (info?.segments != null || info?.vectors != null) {
-      const seg = info.segments ?? 0, vec = info.vectors ?? 0;
-      rowsData.push(["Index", `${seg} ${seg === 1 ? "segment" : "segments"} · ${vec} ${vec === 1 ? "vector" : "vectors"}`]);
+      const seg = Number(info.segments ?? info.vectors ?? 0);
+      rowsData.push(["Index", `${seg.toLocaleString()} indexed ${seg === 1 ? "part" : "parts"}`]);
     }
     for (const [k, v] of rowsData) {
       const r = element("div", "meta-row");
@@ -2550,8 +2620,8 @@ function renderStatus() {
   if (copyFeedback) {
     nextText = copyFeedback.text;
     nextCls = copyFeedback.ok ? "copied" : "error";
-  } else if (state.error) {
-    nextText = `Search error: ${state.error}`;
+  } else if (state.searchError) {
+    nextText = `Search failed: ${state.searchError}`;
     nextCls = "error";
   } else if (state.hasResults && isSearchActive()) {
     const strong = state.ranked.length, weaker = state.weaker.length;
@@ -2690,11 +2760,11 @@ function showMainMenu() {
   const paused = state.app.paused === true;
   const countdown = paused && state.app.pausedUntil ? formatPausedCountdown(state.app.pausedUntil) : null;
   const pauseItems = paused
-    ? [[countdown ? `Resume Indexing (${countdown.replace(/^Paused · /, "")})` : "Resume Indexing",
+    ? [[countdown ? `Resume indexing (${countdown.replace(/^Paused · /, "")})` : "Resume indexing",
         () => invoke("pause_indexing", { paused: false }).catch(failed), null, hasAnyFolders]]
     : [
-        ["Pause for 30 min", () => invoke("pause_indexing", { paused: true, minutes: 30 }).catch(failed), null, hasAnyFolders],
-        ["Pause for 2 hours", () => invoke("pause_indexing", { paused: true, minutes: 120 }).catch(failed), null, hasAnyFolders],
+        ["Pause 30 min", () => invoke("pause_indexing", { paused: true, minutes: 30 }).catch(failed), null, hasAnyFolders],
+        ["Pause 2 hours", () => invoke("pause_indexing", { paused: true, minutes: 120 }).catch(failed), null, hasAnyFolders],
         ["Pause until resumed", () => invoke("pause_indexing", { paused: true }).catch(failed), null, hasAnyFolders],
       ];
 
@@ -2742,6 +2812,10 @@ $query.addEventListener("compositionend", () => {
 });
 // A click or text selection back in the field: ← → and Space belong to the field again.
 $query.addEventListener("mousedown", () => { state.navigated = false; });
+$query.addEventListener("click", () => {
+  state.navigated = false;
+  updateSuggestions();
+});
 $query.addEventListener("select", () => { state.navigated = false; });
 $query.addEventListener("keydown", (event) => {
   const modifier = (typeof isMac !== "undefined" && isMac) ? event.metaKey : event.ctrlKey;
@@ -2749,6 +2823,11 @@ $query.addEventListener("keydown", (event) => {
       || (event.shiftKey && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))
       || (!event.altKey && !modifier && ["Home", "End"].includes(event.key))) {
     state.navigated = false;
+  }
+});
+$query.addEventListener("keyup", (event) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+    updateSuggestions();
   }
 });
 
@@ -2778,6 +2857,12 @@ if ($syntaxHelp) {
 if ($filterDate) {
   $filterDate.onchange = () => {
     state.filters.date = $filterDate.value;
+    const stripped = stripInlineOperators(state.query, ["after", "since", "before", "until"]);
+    if (stripped !== state.query.trim()) {
+      $query.value = stripped;
+      state.query = stripped;
+      $("clear").hidden = !state.query;
+    }
     state.lastAll = null;
     run({ immediate: true });
   };
@@ -2785,6 +2870,12 @@ if ($filterDate) {
 if ($filterFolder) {
   $filterFolder.onchange = () => {
     state.filters.folder = $filterFolder.value;
+    const stripped = stripInlineOperators(state.query, ["in", "folder"]);
+    if (stripped !== state.query.trim()) {
+      $query.value = stripped;
+      state.query = stripped;
+      $("clear").hidden = !state.query;
+    }
     state.lastAll = null;
     run({ immediate: true });
   };
@@ -2792,6 +2883,12 @@ if ($filterFolder) {
 if ($filterSort) {
   $filterSort.onchange = () => {
     state.filters.sort = $filterSort.value || "relevance";
+    const stripped = stripInlineOperators(state.query, ["sort"]);
+    if (stripped !== state.query.trim()) {
+      $query.value = stripped;
+      state.query = stripped;
+      $("clear").hidden = !state.query;
+    }
     state.lastAll = null;
     run({ immediate: true });
   };
@@ -2804,6 +2901,7 @@ if ($clearFilters) {
 function togglePreviewPane() {
   state.showsPreview = !state.showsPreview;
   narrowAutoHidden = false;
+  narrowManualOverride = window.innerWidth < NARROW_COLLAPSE_WIDTH ? state.showsPreview : false;
   updatePreviewButton();
   renderSide();
   saveWindowPrefs();
@@ -2869,7 +2967,7 @@ if ($splitter) {
 function updatePreviewButton() {
   const button = $("toggle-preview");
   button.setAttribute("aria-pressed", String(state.showsPreview));
-  const label = state.showsPreview ? "Hide Preview" : "Show Preview";
+  const label = state.showsPreview ? "Hide preview" : "Show preview";
   button.title = `${label} (${MOD}\\)`;
   button.setAttribute("aria-label", label);
 }
@@ -3253,19 +3351,24 @@ function reportSize() {
   invoke("window_resized", { width: window.innerWidth, height: window.innerHeight }).catch(() => {});
 }
 function checkNarrowPreview({ render = true } = {}) {
-  if (window.innerWidth < NARROW_COLLAPSE_WIDTH && state.showsPreview) {
-    narrowAutoHidden = true;
-    state.showsPreview = false;
-    if (render) {
-      updatePreviewButton();
-      renderSide();
+  if (window.innerWidth < NARROW_COLLAPSE_WIDTH) {
+    if (state.showsPreview && !narrowManualOverride) {
+      narrowAutoHidden = true;
+      state.showsPreview = false;
+      if (render) {
+        updatePreviewButton();
+        renderSide();
+      }
     }
-  } else if (window.innerWidth >= NARROW_COLLAPSE_WIDTH && narrowAutoHidden) {
-    narrowAutoHidden = false;
-    state.showsPreview = true;
-    if (render) {
-      updatePreviewButton();
-      renderSide();
+  } else {
+    narrowManualOverride = false;
+    if (narrowAutoHidden) {
+      narrowAutoHidden = false;
+      state.showsPreview = true;
+      if (render) {
+        updatePreviewButton();
+        renderSide();
+      }
     }
   }
 }
@@ -3341,7 +3444,7 @@ async function start() {
         }
       }
     } else {
-      state.error = String(infoRes.reason);
+      state.actionError = humanizeError(infoRes.reason, "Could not load DigUp status. Try restarting or opening Settings.");
     }
   } finally {
     started = true;

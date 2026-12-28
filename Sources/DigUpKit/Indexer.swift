@@ -322,7 +322,7 @@ public final class Indexer {
                         jobsPrepared += 1
                         let folder = scratch.appendingPathComponent("batch-\(jobsPrepared)")
                         prepared = Self.prepareLongDocStep(file, step: step, options: options, into: folder,
-                                                           cache: cachedDoc, cancel: nil)
+                                                           cache: cachedDoc, cancel: nil, tracker: activeTracker)
                     } else {
                         prepared = prepare(Job(files: [file], step: step)).wait()
                     }
@@ -429,22 +429,23 @@ public final class Indexer {
     private func prepareLongDoc(_ file: FileRecord, step: Range<Int>) -> PendingBatch {
         let pending = PendingBatch()
         jobsPrepared += 1
-        let (options, folder, cancel) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"),
-                                         pending.cancelToken)
+        let (options, folder, cancel, tracker) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"),
+                                                  pending.cancelToken, activeTracker)
         preparing.async {
             pending.fulfill(Self.prepareLongDocStep(file, step: step, options: options, into: folder,
-                                                    cache: nil, cancel: cancel))
+                                                    cache: nil, cancel: cancel, tracker: tracker))
         }
         return pending
     }
 
     /// Prepares one chunk step of a long `.doc`, extracting and chunking the file at most once per `finishLongFiles` pass.
     private static func prepareLongDocStep(_ file: FileRecord, step: Range<Int>, options: IndexOptions, into folder: URL,
-                                           cache: CachedDoc?, cancel: CancelToken?) -> Prepared {
+                                           cache: CachedDoc?, cancel: CancelToken?,
+                                           tracker: ActiveTracker? = nil) -> Prepared {
         var prepared = Prepared(batch: [file], step: step, folder: folder)
         if cancel?.isCancelled == true { return prepared }
-        Self.startReading(file.path)
-        defer { Self.clearReading() }
+        Self.startReading(file.path, tracker: tracker)
+        defer { Self.clearReading(tracker: tracker) }
         do {
             let extracted: CachedDoc
             if let existing = cache, existing.id == file.id {
@@ -756,11 +757,21 @@ public final class Indexer {
     private let preparing = DispatchQueue(label: "DigUp.prepare", qos: .utility)
     private var jobsPrepared = 0   // names the scratch folders
 
-    private struct ActivePhase: Sendable {
+    struct ActivePhase: Sendable {
         let path: String
         let since: Date
         let baselineFootprint: UInt64?
+        let owner: ObjectIdentifier?
     }
+
+    /// Per-instance active reading/committing state guarded by `readingLock` so `@Sendable` prefetch closures can
+    /// update their owning `Indexer`'s state without capturing non-`Sendable` `Indexer` or creating a retain cycle.
+    final class ActiveTracker: @unchecked Sendable {
+        var reading: ActivePhase?
+        var committing: ActivePhase?
+    }
+
+    private let activeTracker = ActiveTracker()
 
     /// The file being read (extracted) right now, and since when: for a watchdog. Apple's frameworks have run away on
     /// some files (PDF text extraction growing by gigabytes a minute, never returning), and nothing stops them from
@@ -782,11 +793,8 @@ public final class Indexer {
     public static var nowCommitting: (path: String, since: Date)? {
         readingLock.withLock { committing.map { ($0.path, $0.since) } }
     }
-    /// The file currently active for Watchdog attribution: when both prefetch extraction (`reading`) and `committing`
-    /// overlap, attributes OOM growth (> 256 MB above extraction's start baseline) to `reading` so a runaway prefetched
-    /// PDF never blames an innocent committing JPEG; otherwise prefers `committing`, then `reading`.
-    public static var activeFile: (path: String, since: Date)? {
-        let (c, r) = readingLock.withLock { (committing, reading) }
+
+    private static func resolveActiveFile(committing c: ActivePhase?, reading r: ActivePhase?) -> (path: String, since: Date)? {
         switch (c, r) {
         case (nil, nil): return nil
         case (let c?, nil): return (c.path, c.since)
@@ -801,25 +809,62 @@ public final class Indexer {
             return (c.path, c.since)
         }
     }
+
+    /// The file currently active for Watchdog attribution: when both prefetch extraction (`reading`) and `committing`
+    /// overlap, attributes OOM growth (> 256 MB above extraction's start baseline) to `reading` so a runaway prefetched
+    /// PDF never blames an innocent committing JPEG; otherwise prefers `committing`, then `reading`.
+    public static var activeFile: (path: String, since: Date)? {
+        let (c, r) = readingLock.withLock { (committing, reading) }
+        return resolveActiveFile(committing: c, reading: r)
+    }
+
+    /// Per-instance active file view (isolated from other `Indexer` instances running concurrently in tests).
+    var instanceActiveFile: (path: String, since: Date)? {
+        let (c, r) = Self.readingLock.withLock { (activeTracker.committing, activeTracker.reading) }
+        return Self.resolveActiveFile(committing: c, reading: r)
+    }
+
     nonisolated(unsafe) private static var reading: ActivePhase?
     nonisolated(unsafe) private static var committing: ActivePhase?
     private static let readingLock = NSLock()
 
-    static func startReading(_ path: String) {
+    static func startReading(_ path: String, tracker: ActiveTracker? = nil) {
         let footprint = totalProcessFootprint()
-        readingLock.withLock { reading = ActivePhase(path: path, since: Date(), baselineFootprint: footprint) }
+        let phase = ActivePhase(path: path, since: Date(), baselineFootprint: footprint,
+                                owner: tracker.map(ObjectIdentifier.init))
+        readingLock.withLock {
+            tracker?.reading = phase
+            reading = phase
+        }
     }
 
-    static func clearReading() {
-        readingLock.withLock { reading = nil }
+    static func clearReading(tracker: ActiveTracker? = nil) {
+        let owner = tracker.map(ObjectIdentifier.init)
+        readingLock.withLock {
+            tracker?.reading = nil
+            if owner == nil || reading?.owner == owner {
+                reading = nil
+            }
+        }
     }
 
-    private static func startCommitting(_ path: String) {
-        readingLock.withLock { committing = ActivePhase(path: path, since: Date(), baselineFootprint: nil) }
+    private static func startCommitting(_ path: String, tracker: ActiveTracker? = nil) {
+        let phase = ActivePhase(path: path, since: Date(), baselineFootprint: nil,
+                                owner: tracker.map(ObjectIdentifier.init))
+        readingLock.withLock {
+            tracker?.committing = phase
+            committing = phase
+        }
     }
 
-    private static func clearCommitting() {
-        readingLock.withLock { committing = nil }
+    private static func clearCommitting(tracker: ActiveTracker? = nil) {
+        let owner = tracker.map(ObjectIdentifier.init)
+        readingLock.withLock {
+            tracker?.committing = nil
+            if owner == nil || committing?.owner == owner {
+                committing = nil
+            }
+        }
     }
 
     /// Current process memory plus any live child `EmbeddingWorker` processes, matching `Watchdog.footprint()`.
@@ -901,21 +946,22 @@ public final class Indexer {
     private func prepare(_ job: Job) -> PendingBatch {
         let pending = PendingBatch()
         jobsPrepared += 1
-        let (options, folder, cancel) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"),
-                                         pending.cancelToken)
+        let (options, folder, cancel, tracker) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"),
+                                                  pending.cancelToken, activeTracker)
         preparing.async {
-            pending.fulfill(Self.prepare(job, options: options, into: folder, cancel: cancel))
+            pending.fulfill(Self.prepare(job, options: options, into: folder, cancel: cancel, tracker: tracker))
         }
         return pending
     }
 
-    static func prepare(_ job: Job, options: IndexOptions, into folder: URL, cancel: CancelToken? = nil) -> Prepared {
+    static func prepare(_ job: Job, options: IndexOptions, into folder: URL, cancel: CancelToken? = nil,
+                        tracker: ActiveTracker? = nil) -> Prepared {
         let batch = job.files
         var prepared = Prepared(batch: batch, step: job.step, folder: folder)
         if cancel?.isCancelled == true { return prepared }
         let url = URL(fileURLWithPath: batch[0].path)
-        startReading(batch[0].path)
-        defer { clearReading() }
+        startReading(batch[0].path, tracker: tracker)
+        defer { clearReading(tracker: tracker) }
         do {
             // Only create the per-batch scratch folder for kinds that actually write temporary media files.
             switch batch[0].kind {
@@ -932,7 +978,7 @@ public final class Indexer {
                 for (slot, file) in batch.enumerated() {
                     if cancel?.isCancelled == true { break }
                     let url = URL(fileURLWithPath: file.path)
-                    startReading(file.path)
+                    startReading(file.path, tracker: tracker)
                     do {
                         let image = try ImageExtractor.prepare(url, maxPixel: screenshot ? 1536 : 1024,
                                                                minSide: options.minImageSide, to: folder,
@@ -965,7 +1011,7 @@ public final class Indexer {
                 var ready: [ReadyDoc] = []
                 for (slot, file) in batch.enumerated() {
                     if cancel?.isCancelled == true { break }
-                    startReading(file.path)
+                    startReading(file.path, tracker: tracker)
                     do {
                         let document = try DocExtractor.extract(of: URL(fileURLWithPath: file.path))
                         let chunks = TextChunker.chunk(document, limit: options.maxChunks + 1)
@@ -1004,7 +1050,7 @@ public final class Indexer {
                 var ready: [ReadyCode] = []
                 for (slot, file) in batch.enumerated() {
                     if cancel?.isCancelled == true { break }
-                    startReading(file.path)
+                    startReading(file.path, tracker: tracker)
                     do {
                         let extracted = try CodeExtractor.read(URL(fileURLWithPath: file.path), options: options)
                         ready.append(ReadyCode(slot: slot, file: extracted))
@@ -1053,8 +1099,8 @@ public final class Indexer {
                         abortOnReset: Bool = false) throws -> [(String, String?)] {
         let batch = prepared.batch
         let later = prepared.step != nil
-        if let first = batch.first { Self.startCommitting(first.path) }
-        defer { Self.clearCommitting() }
+        if let first = batch.first { Self.startCommitting(first.path, tracker: activeTracker) }
+        defer { Self.clearCommitting(tracker: activeTracker) }
         if let step = prepared.step, let outcome = prepared.outcomes[0] {
             return [try stopReading(batch[0], at: step.lowerBound, because: outcome.detail ?? outcome.state)]
         }
@@ -1187,7 +1233,7 @@ public final class Indexer {
                         shouldStop: () -> Bool, results: inout [(String, String?)]) throws {
         guard !ready.isEmpty else { return }
         let budget = screenshot ? options.screenshotBudget : options.photoBudget
-        Self.startCommitting(batch[ready[0].slot].path)
+        Self.startCommitting(batch[ready[0].slot].path, tracker: activeTracker)
         let worker = try fullWorker()
         let vectors: [Embedding]
         do {
@@ -1202,7 +1248,7 @@ public final class Indexer {
             var consecutiveDeaths = 0
             for (position, item) in ready.enumerated() {
                 if position > 0, shouldStop() { throw StopRequested() }
-                Self.startCommitting(batch[item.slot].path)
+                Self.startCommitting(batch[item.slot].path, tracker: activeTracker)
                 do {
                     let reply = try retryWorker.embedImages([item.image.path], budget: budget)
                     singleVectors.append(reply.first ?? Embedding(vector: nil, error: "embedding missing"))
@@ -1230,7 +1276,7 @@ public final class Indexer {
         try store.db.transaction {
             for (position, item) in ready.enumerated() {
                 let file = batch[item.slot]
-                Self.startCommitting(file.path)
+                Self.startCommitting(file.path, tracker: activeTracker)
                 let checked = validEmbeddingVector(position < vectors.count ? vectors[position] : nil)
                 guard let vector = checked.vector else {
                     try store.finish(file.id, state: "failed", detail: checked.error)
@@ -1429,7 +1475,7 @@ public final class Indexer {
         }
         var vectorsByEntry: [[Int: [Float]]] = Array(repeating: [:], count: ready.count)
         if !prompts.isEmpty {
-            Self.startCommitting(batch[ready[0].slot].path)
+            Self.startCommitting(batch[ready[0].slot].path, tracker: activeTracker)
             let worker = try fullWorker(abortOnReset: abortOnReset)
             let vectors = try embedTextsChunked(worker, texts: prompts, shouldStop: shouldStop)
             for (ref, vec) in zip(promptRefs, vectors) where Vectors.isValid(vec) {
@@ -1439,7 +1485,7 @@ public final class Indexer {
         try store.db.transaction {
             for (entryIndex, entry) in ready.enumerated() {
                 let file = batch[entry.slot]
-                Self.startCommitting(file.path)
+                Self.startCommitting(file.path, tracker: activeTracker)
                 guard entry.total > 0 else {
                     if later {
                         results[entry.slot] = try stopReading(file, at: stepStart ?? entry.read.lowerBound,
@@ -1510,7 +1556,7 @@ public final class Indexer {
         }
         var vectorsByEntry: [[Int: [Float]]] = Array(repeating: [:], count: ready.count)
         if !prompts.isEmpty {
-            Self.startCommitting(batch[ready[0].slot].path)
+            Self.startCommitting(batch[ready[0].slot].path, tracker: activeTracker)
             let worker = try fullWorker()
             let vectors = try embedTextsChunked(worker, texts: prompts, shouldStop: shouldStop)
             for (ref, vec) in zip(promptRefs, vectors) where Vectors.isValid(vec) {
@@ -1521,7 +1567,7 @@ public final class Indexer {
             for (entryIndex, entry) in ready.enumerated() {
                 let file = batch[entry.slot]
                 let code = entry.file
-                Self.startCommitting(file.path)
+                Self.startCommitting(file.path, tracker: activeTracker)
                 guard !code.pieces.isEmpty else {
                     try store.finish(file.id, state: "skipped", detail: "no code")
                     results[entry.slot] = ("skipped", "no code")

@@ -36,6 +36,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -99,7 +100,10 @@ def github_data(repo: str, offline: bool) -> dict:
             try:
                 advisories = github_get(f"/repos/{repo}/security-advisories?state=published&per_page=100", token)
             except (urllib.error.URLError, OSError, ValueError):
-                advisories = json.loads(saved.read_text()).get("advisories") if saved.exists() else None
+                try:
+                    advisories = json.loads(saved.read_text()).get("advisories") if saved.exists() else None
+                except (OSError, ValueError):
+                    advisories = None
             data = {"releases": releases, "stars": meta.get("stargazers_count", 0), "advisories": advisories,
                     "fetched": now_iso()}
             CACHE.mkdir(exist_ok=True)
@@ -108,7 +112,13 @@ def github_data(repo: str, offline: bool) -> dict:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
             say(f"GitHub didn't answer ({error}); using the saved copy")
     if saved.exists():
-        return json.loads(saved.read_text())
+        try:
+            data = json.loads(saved.read_text())
+            if isinstance(data, dict):
+                return data
+            say("saved GitHub data isn't a JSON object; ignoring it")
+        except (OSError, ValueError) as error:
+            say(f"saved GitHub data couldn't be read ({error}); ignoring it")
     say("no GitHub data saved yet: the changelog and download buttons fall back to links")
     return {"releases": [], "stars": 0, "advisories": None, "fetched": None}
 
@@ -116,6 +126,8 @@ def github_data(repo: str, offline: bool) -> dict:
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
+
+MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 ASSET_KINDS = {
     "mac": re.compile(r"\.dmg$", re.I),
@@ -127,19 +139,28 @@ PLATFORM_OF = {"mac": "Mac", "windows": "Windows", "linux_deb": "Linux", "linux_
 
 
 def size_text(size: int) -> str:
-    if size >= 100 * 1024 * 1024:
-        return f"{round(size / 1048576)} MB"
-    if size >= 1024 * 1024:
-        return f"{size / 1048576:.1f} MB"
-    return f"{round(size / 1024)} KB"
+    """Decimal sizes matching the desktop app (1 KB = 1,000 bytes): '62 KB', '2.1 MB', '89 MB'."""
+    if size < 1000:
+        return "1 byte" if size == 1 else f"{size} bytes"
+    value = float(size)
+    for i, unit in enumerate(("KB", "MB", "GB", "TB")):
+        value /= 1000
+        if value < 1000 or i == 3:
+            return f"{round(value)} {unit}" if value >= 10 or i == 0 else f"{value:.1f} {unit}"
+    return f"{round(value)} TB"
 
 
 def parse_date(iso: str | None) -> dt.datetime | None:
-    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")) if iso else None
+    if not iso:
+        return None
+    try:
+        return dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
-def date_text(when: dt.datetime | None) -> str:
-    return f"{when:%B} {when.day}, {when.year}" if when else ""
+def date_text(when: dt.datetime | dt.date | None) -> str:
+    return f"{MONTHS[when.month]} {when.day}, {when.year}" if when else ""
 
 
 def asset_info(asset: dict, release: dict) -> dict:
@@ -148,15 +169,21 @@ def asset_info(asset: dict, release: dict) -> dict:
         "name": asset["name"], "url": asset["browser_download_url"], "size": size_text(asset["size"]),
         "bytes": asset["size"], "sha256": digest.split(":", 1)[1] if digest.startswith("sha256:") else "",
         "version": release["tag_name"].lstrip("v"), "tag": release["tag_name"], "page": release["html_url"],
-        "date": date_text(parse_date(release["published_at"])), "beta": release["prerelease"],
+        "date": date_text(parse_date(release.get("published_at"))), "beta": bool(release.get("prerelease")),
     }
+
+
+def release_sort_key(release: dict) -> float:
+    when = parse_date(release.get("published_at"))
+    return when.timestamp() if when else 0.0
 
 
 def latest_assets(releases: list[dict]) -> dict:
     """The newest published file of each kind, prereleases included (Windows and Linux are betas)."""
     latest: dict = {}
-    for release in releases:
-        for asset in release["assets"]:
+    published = [r for r in releases if not r.get("draft")]
+    for release in sorted(published, key=release_sort_key, reverse=True):
+        for asset in release.get("assets") or []:
             for kind, pattern in ASSET_KINDS.items():
                 if kind not in latest and pattern.search(asset["name"]):
                     latest[kind] = asset_info(asset, release)
@@ -231,8 +258,19 @@ def fill_facts(text: str, context: dict, where: str) -> str:
     return FACT.sub(lookup, text)
 
 
+TABLE_OR_CODE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1>|<table\b[^>]*>|</table>", re.S | re.I)
+
+
 def finish_html(rendered: str, base_path: str) -> str:
-    rendered = rendered.replace("<table>", '<div class="table-wrap"><table>').replace("</table>", "</table></div>")
+    def wrap_table(match: re.Match) -> str:
+        text = match.group(0)
+        if match.group(1):
+            return text
+        if text.lower() == "</table>":
+            return "</table></div>"
+        return f'<div class="table-wrap">{text}'
+
+    rendered = TABLE_OR_CODE.sub(wrap_table, rendered)
     if base_path != "/":
         rendered = re.sub(r'(href|src)="/(?!/)', lambda m: f'{m.group(1)}="{base_path}', rendered)
     return rendered
@@ -289,7 +327,7 @@ def git_date(path: Path) -> str:
     if not out:
         return ""
     when = dt.date.fromisoformat(out)
-    return f"{when:%B} {when.day}, {when.year}"
+    return date_text(when)
 
 
 def load_docs(site: dict, context: dict, md: MarkdownIt) -> list[dict]:
@@ -353,9 +391,8 @@ def link_github_refs(text: str, repo: str) -> str:
 
 def changelog(releases: list[dict], repo: str, md: MarkdownIt) -> list[dict]:
     entries = []
-    for release in releases:
-        if release.get("draft"):
-            continue
+    published = [r for r in releases if not r.get("draft")]
+    for release in sorted(published, key=release_sort_key, reverse=True):
         body = (release.get("body") or "").replace("\r\n", "\n").strip()
         paragraphs = body.split("\n\n", 1)
         lede = paragraphs[0] if paragraphs and not paragraphs[0].lstrip().startswith(("-", "*", "#")) else ""
@@ -364,7 +401,8 @@ def changelog(releases: list[dict], repo: str, md: MarkdownIt) -> list[dict]:
         rendered = CATEGORY.sub(lambda m: f'<h4 class="cat" data-cat="{slugify(m.group(1))}">{m.group(1)}</h4>',
                                 rendered)
         platforms = []
-        for asset in release["assets"]:
+        assets = release.get("assets") or []
+        for asset in assets:
             for kind, pattern in ASSET_KINDS.items():
                 if pattern.search(asset["name"]) and PLATFORM_OF[kind] not in platforms:
                     platforms.append(PLATFORM_OF[kind])
@@ -373,12 +411,12 @@ def changelog(releases: list[dict], repo: str, md: MarkdownIt) -> list[dict]:
         bullets = [plain(item) for item in re.findall(r"<li>(.*?)</li>", rendered, re.S)]
         entries.append({
             "tag": release["tag_name"], "version": release["tag_name"].lstrip("v"), "title": title,
-            "beta": release["prerelease"], "platforms": platforms, "date": date_text(when),
+            "beta": bool(release.get("prerelease")), "platforms": platforms, "date": date_text(when),
             "iso": when.isoformat() if when else "", "url": release["html_url"],
             "lede": Markup(md.renderInline(link_github_refs(lede, repo))) if lede else "",
             "lede_text": plain(md.renderInline(lede)) if lede else "",
             "html": Markup(rendered), "bullets": bullets,
-            "assets": [asset_info(a, release) for a in release["assets"]],
+            "assets": [asset_info(a, release) for a in assets],
         })
     return entries
 
@@ -509,25 +547,29 @@ def build(offline: bool = False) -> dict:
 
 
 def feed(entries: list[dict], site: dict, absolute) -> None:
+    updated = next((e["iso"] for e in entries if e["iso"]), now_iso())
+    changelog_url = absolute("changelog/")
+    feed_url = absolute("changelog/feed.xml")
     items = []
     for entry in entries[:30]:
         content = html.escape(str(entry["lede"]) + str(entry["html"]))
+        entry_url = html.escape(f"{changelog_url}#{entry['tag']}", quote=True)
+        entry_updated = html.escape(entry["iso"] or updated)
         items.append(f"""  <entry>
     <title>{html.escape(entry['title'])}</title>
-    <link href="{absolute('changelog/')}#{entry['tag']}"/>
-    <id>{absolute('changelog/')}#{entry['tag']}</id>
-    <updated>{entry['iso']}</updated>
+    <link href="{entry_url}"/>
+    <id>{entry_url}</id>
+    <updated>{entry_updated}</updated>
     <content type="html">{content}</content>
   </entry>""")
-    updated = entries[0]["iso"] if entries else now_iso()
     (DIST / "changelog").mkdir(exist_ok=True)
     (DIST / "changelog" / "feed.xml").write_text(f"""<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>DigUp releases</title>
-  <link href="{absolute('changelog/')}"/>
-  <link rel="self" href="{absolute('changelog/feed.xml')}"/>
-  <id>{absolute('changelog/')}</id>
-  <updated>{updated}</updated>
+  <link href="{html.escape(changelog_url, quote=True)}"/>
+  <link rel="self" href="{html.escape(feed_url, quote=True)}"/>
+  <id>{html.escape(changelog_url, quote=True)}</id>
+  <updated>{html.escape(updated)}</updated>
   <author><name>{html.escape(site['author'])}</name></author>
 {chr(10).join(items)}
 </feed>
@@ -565,7 +607,7 @@ def search_index(docs, problems, questions, entries, site) -> None:
 
 def sitemap(docs, absolute) -> None:
     paths = ["", "download/", "changelog/", "donate/"] + [page["url"] for page in docs]
-    body = "".join(f"  <url><loc>{absolute(p)}</loc></url>\n" for p in paths)
+    body = "".join(f"  <url><loc>{html.escape(absolute(p))}</loc></url>\n" for p in paths)
     (DIST / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?>\n'
                                       '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
                                       f"{body}</urlset>\n")
@@ -578,6 +620,7 @@ def sitemap(docs, absolute) -> None:
 
 def check(site: dict) -> list[str]:
     base = site["base_path"]
+    base_no_slash = base.rstrip("/") if base != "/" else ""
     problems: list[str] = []
     ids: dict[Path, set[str]] = {}
     pages = sorted(DIST.rglob("*.html"))
@@ -595,6 +638,8 @@ def check(site: dict) -> list[str]:
             path = path.split("?", 1)[0]
             if not path:
                 target = page
+            elif base_no_slash and path == base_no_slash:
+                target = DIST / "index.html"
             elif path.startswith(base):
                 target = DIST / path[len(base):]
             elif path.startswith("/"):
@@ -608,6 +653,46 @@ def check(site: dict) -> list[str]:
                 problems.append(f"{where}: {attr}={value} points at nothing")
             elif fragment and target.suffix == ".html" and fragment not in ids.get(target, set()):
                 problems.append(f"{where}: {value} has no #{fragment} there")
+    for css_file in sorted((DIST / "assets" / "css").glob("*.css")):
+        rel_css = css_file.relative_to(DIST)
+        for match in re.findall(r'url\((["\']?)([^)"\']+)\1\)', css_file.read_text()):
+            ref = match[1].strip()
+            if not ref or ref.startswith(("http:", "https:", "data:", "#")):
+                continue
+            ref_path = ref.split("?", 1)[0].split("#", 1)[0]
+            target = (css_file.parent / ref_path).resolve()
+            if not target.exists():
+                problems.append(f"{rel_css}: url({ref}) points at nothing")
+    search_file = DIST / "search.json"
+    if search_file.exists():
+        try:
+            for item in json.loads(search_file.read_text()):
+                path, _, _ = item.get("u", "").partition("#")
+                target = DIST / path
+                if path.endswith("/") or target.is_dir():
+                    target = target / "index.html"
+                if not target.exists():
+                    problems.append(f"search.json: {item.get('u')} points at nothing")
+        except (OSError, ValueError) as error:
+            problems.append(f"search.json: invalid JSON ({error})")
+    space_file = CONTENT / "space.json"
+    if space_file.exists():
+        try:
+            space_data = json.loads(space_file.read_text())
+            for search in space_data.get("searches", []):
+                for card in search.get("cards", []):
+                    img = card.get("img")
+                    if img and not (DIST / "assets" / "img" / "space" / img).exists():
+                        problems.append(f"space.json: img {img} missing from assets/img/space/")
+        except (OSError, ValueError) as error:
+            problems.append(f"space.json: invalid JSON ({error})")
+    for xml_rel in ("changelog/feed.xml", "sitemap.xml"):
+        xml_path = DIST / xml_rel
+        if xml_path.exists():
+            try:
+                ET.fromstring(xml_path.read_text())
+            except ET.ParseError as error:
+                problems.append(f"{xml_rel}: invalid XML ({error})")
     return problems
 
 
@@ -633,8 +718,10 @@ def serve(port: int, site: dict) -> None:
         def send_head(self):
             # Serve /<base_path>… from dist, so a base path of "/DigUp/" works locally too.
             prefix = site["base_path"].rstrip("/")
-            if prefix and self.path.startswith(prefix):
+            if prefix and (self.path == prefix or self.path.startswith((prefix + "/", prefix + "?"))):
                 self.path = self.path[len(prefix):] or "/"
+                if self.path.startswith("?"):
+                    self.path = "/" + self.path
             return super().send_head()
 
     server = ThreadingHTTPServer(("127.0.0.1", port), partial(Quiet, directory=str(DIST)))

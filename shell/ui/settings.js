@@ -58,15 +58,15 @@ function openVinoTargetLabel(model) {
   if (hasNpu && hasGpu) return "Intel NPU and GPU";
   if (hasGpu) return "Intel GPU";
   if (hasNpu) return "Intel NPU";
-  return "OpenVINO";
+  return "Intel hardware";
 }
 
 function getOpenVinoStage(stageKey, hwLabel) {
-  const target = hwLabel || "OpenVINO";
+  const target = hwLabel || "Intel hardware";
   const stages = {
     downloading_uv: { step: 1, text: `Setting up ${target}: step 1 of 4 (downloading installer)` },
-    installing_python: { step: 2, text: `Setting up ${target}: step 2 of 4 (installing Python)` },
-    installing_packages: { step: 3, text: `Setting up ${target}: step 3 of 4 (installing OpenVINO)` },
+    installing_python: { step: 2, text: `Setting up ${target}: step 2 of 4 (setting up runtime)` },
+    installing_packages: { step: 3, text: `Setting up ${target}: step 3 of 4 (installing support)` },
     probing: { step: 4, text: `Setting up ${target}: step 4 of 4 (checking hardware)` },
   };
   return stages[stageKey] || null;
@@ -77,15 +77,15 @@ function isOpenVinoSetupState(state) {
 }
 
 const LOG_LABELS = {
-  "index.log": "index.log (indexer)",
-  "worker.log": "worker.log (OpenVINO / embedder)",
-  "search.log": "search.log (search service)",
-  "worker-query.log": "worker-query.log (search encoder)",
-  "speed.log": "speed.log (benchmark)",
-  "model.log": "model.log (downloads)",
-  "updates.log": "updates.log (updates)",
-  "app.log": "app.log (application)",
-  "indexer.log": "indexer.log (indexer)",
+  "index.log": "Indexing log",
+  "worker.log": "Hardware log",
+  "search.log": "Search log",
+  "worker-query.log": "Search process log",
+  "speed.log": "Speed test log",
+  "model.log": "Download log",
+  "updates.log": "Update log",
+  "app.log": "App log",
+  "indexer.log": "Indexing log",
 };
 
 const EXT_SUGGESTIONS = ["heic", "raw", "mov", "mp4", "svg", "gif"];
@@ -109,9 +109,11 @@ let codeSummariesSeq = 0;      // Bug #13d: monotonic sequence guard for loadCod
 let activeTab = "general";
 let info = {};
 let summaries = null;          // what's indexed under each folder (search-service's summaries)
+let summariesError = null;
 let removing = null;           // the folder whose removal is being confirmed
 let removingInFlight = false;
 let codeSummaries = null;      // what's indexed under each code folder
+let codeSummariesError = null;
 let removingCode = null;       // the code folder whose removal is being confirmed
 let turningOffCode = false;
 const expandedWhy = new Set(); // pathKey(folder) of folders whose reasons drawer is expanded
@@ -257,7 +259,7 @@ function makeLogSkeleton() {
 // MARK: Errors & Clipboard
 
 function fail(error) {
-  const text = String(error || "Something went wrong.");
+  const text = humanizeError(error, "Something went wrong. Try again.");
   $("problem").textContent = text;
   $("problem-bar").hidden = false;
 }
@@ -346,7 +348,6 @@ function showTab(name, focusTab = false) {
     clearFeedbackTimer();
     closePauseMenus();
   }
-  clearProblem();
   applyVisibleTab(valid, focusTab);
 
   if (valid === "folders") loadSummaries();
@@ -391,14 +392,14 @@ function deviceDisplayLabel(deviceId) {
   const match = list.find((item) => item && item.id === deviceId);
   if (match && match.label) return match.label;
   const fallback = {
-    auto: "Auto",
-    npu: "Intel NPU (OpenVINO)",
-    "intel-gpu": "Intel GPU (OpenVINO)",
-    intel_gpu: "Intel GPU (OpenVINO)",
+    auto: "Auto (fastest)",
+    npu: "Intel NPU",
+    "intel-gpu": "Intel GPU",
+    intel_gpu: "Intel GPU",
     gpu: isMac ? "GPU (Metal)" : "GPU (Vulkan)",
     cpu: "CPU",
   };
-  return fallback[deviceId] || deviceId || "Auto";
+  return fallback[deviceId] || deviceId || "Auto (fastest)";
 }
 
 function resolvedAvailableDevices() {
@@ -410,16 +411,15 @@ function resolvedAvailableDevices() {
       backend: String(d.backend || ""),
     })).filter((d) => d.id);
   }
-  // Fallback synthesis if backend omits availableDevices
   const devices = [];
   const hasNpu = Boolean(info.hasIntelNpu);
   const hasIntelGpu = Boolean(info.hasIntelGpu);
   const hasVulkan = info.hasVulkanGpu !== undefined ? Boolean(info.hasVulkanGpu) : (!hasNpu && !hasIntelGpu);
   if (hasNpu || hasIntelGpu || hasVulkan) {
-    devices.push({ id: "auto", label: "Auto (fastest measured)", backend: "auto" });
+    devices.push({ id: "auto", label: "Auto (fastest)", backend: "auto" });
   }
-  if (hasNpu) devices.push({ id: "npu", label: "Intel NPU (OpenVINO)", backend: "openvino" });
-  if (hasIntelGpu) devices.push({ id: "intel-gpu", label: "Intel GPU (OpenVINO)", backend: "openvino" });
+  if (hasNpu) devices.push({ id: "npu", label: "Intel NPU", backend: "openvino" });
+  if (hasIntelGpu) devices.push({ id: "intel-gpu", label: "Intel GPU", backend: "openvino" });
   if (hasVulkan) devices.push({ id: "gpu", label: isMac ? "GPU (Metal)" : "GPU (Vulkan)", backend: isMac ? "metal" : "vulkan" });
   devices.push({ id: "cpu", label: "CPU", backend: "cpu" });
   return devices;
@@ -451,8 +451,8 @@ function renderDeviceInfo(switching = false) {
           el.value = opt.id;
           return el;
         }));
-      }
-      if (document.activeElement !== selectEl) {
+        selectEl.value = pref;
+      } else if (document.activeElement !== selectEl) {
         selectEl.value = pref;
       }
     }
@@ -461,7 +461,7 @@ function renderDeviceInfo(switching = false) {
   const liveSlot = $("general-device-status");
   if (liveSlot) {
     if (isBusy) {
-      liveSlot.replaceChildren(makeLiveIndicator(deviceSwitching ? "Switching device" : "Measuring speed"));
+      liveSlot.replaceChildren(makeLiveIndicator(deviceSwitching ? "Switching hardware" : "Measuring speed"));
     } else {
       liveSlot.replaceChildren();
     }
@@ -470,37 +470,22 @@ function renderDeviceInfo(switching = false) {
   const infoEl = $("device-info");
   if (!infoEl) return;
   if (!hasAccelerators) {
-    infoEl.textContent = "Using CPU. No supported GPU or NPU accelerator was detected.";
+    infoEl.textContent = "Using CPU. No supported graphics or NPU hardware was found.";
     return;
   }
   const base = hasOv
-    ? "Benchmarks available devices and picks the fastest. Switching between OpenVINO and Vulkan or CPU reindexes once."
-    : "Benchmarks available devices and picks the fastest.";
+    ? "DigUp measures available hardware and picks the fastest. Switching between Intel hardware and Vulkan or CPU re-indexes once."
+    : "DigUp measures available hardware and picks the fastest.";
   if (isBusy) {
-    infoEl.textContent = `${base} Updating compute device.`;
+    infoEl.textContent = `${base} Updating hardware choice.`;
     return;
   }
   const active = info.activeDevice || (info.processorOnly ? "cpu" : null);
   infoEl.textContent = active ? `${base} Active: ${deviceDisplayLabel(active)}.` : base;
 }
 
-// Bug #15: delegate to shortcut.js splitHotkey() without shadowing it
 function hotkeyParts(hotkey) {
-  if (typeof splitHotkey === "function") return splitHotkey(hotkey);
-  const raw = String(hotkey || "").trim();
-  if (!raw) return [];
-  if (/^[⌃⌥⇧⌘]/.test(raw)) {
-    const signs = [...raw.replace(/[^⌃⌥⇧⌘]/g, "")];
-    const key = raw.replace(/[⌃⌥⇧⌘]/g, "");
-    return [...signs, ...(key ? [key] : [])];
-  }
-  if (!raw.includes("+")) return [raw];
-  if (raw === "+") return ["+"];
-  const trailingPlus = /\+\s*\+$/.test(raw);
-  const body = trailingPlus ? raw.replace(/\+\s*\+$/, "") : raw;
-  const parts = body.split("+").map((part) => part.trim()).filter(Boolean);
-  if (trailingPlus) parts.push("+");
-  return parts;
+  return splitHotkey(hotkey);
 }
 
 function syncTrayClickControl() {
@@ -768,13 +753,7 @@ function restoreFocusId(container, focusId) {
 }
 
 function formatPausedUntil(epochSec) {
-  const targetMs = Number(epochSec) * 1000;
-  if (!Number.isFinite(targetMs) || targetMs <= 0) return "";
-  const diffMin = Math.ceil((targetMs - Date.now()) / 60000);
-  if (diffMin <= 0) return "resumes soon";
-  if (diffMin < 60) return `resumes in ${diffMin}m`;
-  const d = new Date(targetMs);
-  return `resumes at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+  return fmtPauseClock(epochSec, Date.now(), { prefix: false }) || "";
 }
 
 function syncPauseCountdownTimer() {
@@ -949,6 +928,15 @@ function renderScheduleStatusPill() {
   }
 }
 
+function renderSchedulePresets() {
+  for (const btn of document.querySelectorAll("button[data-hours-preset]")) {
+    const [s, e] = btn.dataset.hoursPreset.split(",").map(Number);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+    const label = s === 60 && e === 420 ? "Overnight" : s === 1140 && e === 480 ? "After hours" : btn.textContent;
+    btn.textContent = `${label} (${fmtScheduleHours(s, e)})`;
+  }
+}
+
 function renderHoursHint(startMin, endMin) {
   const hint = $("hours-hint");
   if (!hint) return;
@@ -956,10 +944,10 @@ function renderHoursHint(startMin, endMin) {
     hint.textContent = "Same start and end time; indexes all day.";
     hint.classList.add("warn");
   } else if (endMin < startMin) {
-    hint.textContent = `Overnight window: ${clock(startMin)} to ${clock(endMin)} next day (crosses midnight).`;
+    hint.textContent = `Overnight window: ${fmtScheduleClock(startMin)} to ${fmtScheduleClock(endMin)} next day.`;
     hint.classList.remove("warn");
   } else {
-    hint.textContent = `Indexes daily from ${clock(startMin)} to ${clock(endMin)}.`;
+    hint.textContent = `Indexes daily from ${fmtScheduleClock(startMin)} to ${fmtScheduleClock(endMin)}.`;
     hint.classList.remove("warn");
   }
 }
@@ -1021,7 +1009,7 @@ function renderStatus() {
 
   const errEl = $("status-error");
   if (state.lastError) {
-    errEl.textContent = state.lastError;
+    errEl.textContent = humanizeError(state.lastError);
     errEl.hidden = false;
   } else {
     errEl.hidden = true;
@@ -1050,15 +1038,28 @@ function renderStatus() {
   syncPauseCountdownTimer();
 }
 
+function makeSummariesErrorRow(message, onRetry) {
+  const wrap = element("div", "summaries-error-row");
+  wrap.setAttribute("role", "alert");
+  wrap.append(element("span", "", message));
+  const retry = element("button", "btn btn-sm", "Retry");
+  retry.type = "button";
+  retry.onclick = onRetry;
+  wrap.append(retry);
+  return wrap;
+}
+
 async function loadSummaries() {
   const seq = ++summariesSeq;
   try {
     const res = await ask({ op: "summaries" });
     if (seq !== summariesSeq) return;
     summaries = res.roots || [];
-  } catch {
+    summariesError = null;
+  } catch (err) {
     if (seq !== summariesSeq) return;
     summaries = summaries || [];
+    summariesError = humanizeError(err, "Could not load folder counts.");
   }
   renderFolders();
 }
@@ -1086,6 +1087,9 @@ function renderFolders(focusTargetId = null) {
   rows.replaceChildren();
   const hasFolders = Boolean(info.folders?.length);
   $("add-folders").hidden = !hasFolders;
+  if (summariesError && hasFolders) {
+    rows.append(makeSummariesErrorRow(summariesError, () => loadSummaries()));
+  }
   if (!hasFolders) {
     rows.append(emptyListCard("No folders yet. Add the folders DigUp should search.", "Add folders", () => {
       clearProblem();
@@ -1133,6 +1137,7 @@ function renderFields() {
   }
   if (!hoursSaving && !hoursDirty && document.activeElement !== startEl) startEl.value = clock(hours.start);
   if (!hoursSaving && !hoursDirty && document.activeElement !== endEl) endEl.value = clock(hours.end);
+  renderSchedulePresets();
   renderHoursHint(hours.start, hours.end);
   renderScheduleStatusPill();
 }
@@ -1172,7 +1177,7 @@ function folderItem(folder, summary, code = false) {
   if (summary && Object.keys(summary.kinds || {}).length) text.append(element("div", "counts", countsText(summary.kinds)));
   const side = element("div", "side");
   let drawer = null;
-  let hasDisclosure = false;
+  let disclosureBtn = null;
 
   if (summary) {
     side.append(element("div", "indexed", summary.missing || summary.unreadable ? "Offline (index kept)"
@@ -1211,10 +1216,9 @@ function folderItem(folder, summary, code = false) {
       });
       side.append(line);
 
-      // Rule 08: Full-row click/disclosure replaces the tiny 11px "why" button.
+      // Dedicated native disclosure button avoids nested <button> controls inside role="button".
       const reasons = reasonLines(leftOut, summary.skipped_reasons || {});
       if (reasons.length) {
-        hasDisclosure = true;
         const whyKey = `${code ? "code" : "main"}:${fKey}`;
         const isOpen = expandedWhy.has(whyKey);
         const drawerId = `reasons-${++whyDrawerCounter}`;
@@ -1224,30 +1228,22 @@ function folderItem(folder, summary, code = false) {
         drawer.hidden = !isOpen;
         for (const reason of reasons) drawer.append(element("div", null, reason));
 
-        const toggleDrawer = () => {
+        disclosureBtn = element("button", "folder-disclosure-btn");
+        disclosureBtn.type = "button";
+        disclosureBtn.setAttribute("aria-expanded", String(isOpen));
+        disclosureBtn.setAttribute("aria-controls", drawerId);
+        disclosureBtn.setAttribute("aria-label", isOpen ? `Hide skipped reasons for ${nameOf(folder)}` : `Show skipped reasons for ${nameOf(folder)}`);
+        disclosureBtn.title = isOpen ? "Hide skipped reasons" : "Show skipped reasons";
+        disclosureBtn.dataset.focusId = `why:${whyKey}`;
+        disclosureBtn.append(iconSvg("chevronRight", 16, "folder-chevron"));
+        disclosureBtn.onclick = (event) => {
+          event.stopPropagation();
           const next = !expandedWhy.has(whyKey);
           if (next) expandedWhy.add(whyKey); else expandedWhy.delete(whyKey);
           drawer.hidden = !next;
-          row.setAttribute("aria-expanded", String(next));
-        };
-
-        row.classList.add("row-item", "clickable");
-        row.tabIndex = 0;
-        row.setAttribute("role", "button");
-        row.setAttribute("aria-expanded", String(isOpen));
-        row.setAttribute("aria-controls", drawerId);
-        row.title = "Show why some files were not indexed";
-        row.dataset.focusId = `why:${whyKey}`;
-        row.onclick = (event) => {
-          if (event.target.closest("button") || hasTextSelection()) return;
-          toggleDrawer();
-        };
-        row.onkeydown = (event) => {
-          if (event.target !== row) return;
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            toggleDrawer();
-          }
+          disclosureBtn.setAttribute("aria-expanded", String(next));
+          disclosureBtn.setAttribute("aria-label", next ? `Hide skipped reasons for ${nameOf(folder)}` : `Show skipped reasons for ${nameOf(folder)}`);
+          disclosureBtn.title = next ? "Hide skipped reasons" : "Show skipped reasons";
         };
       }
     }
@@ -1266,8 +1262,8 @@ function folderItem(folder, summary, code = false) {
     }
   }, rmFocusId);
 
-  if (hasDisclosure) {
-    row.append(text, side, iconSvg("chevronRight", 16, "folder-chevron"), rmBtn);
+  if (disclosureBtn) {
+    row.append(text, side, disclosureBtn, rmBtn);
   } else {
     row.append(text, side, rmBtn);
   }
@@ -1459,7 +1455,6 @@ function queueSaveSkipTypes() {
 async function flushSkipTypes() {
   if (typesSaving) return;
   typesSaving = true;
-  showTypesSaveStatus("Saving", true);
   try {
     while (typesDirty) {
       typesDirty = false;
@@ -1471,7 +1466,6 @@ async function flushSkipTypes() {
         if (!typesDirty) {
           skipTypesList = [...info.skipTypes];
           renderSkipTypesEditor();
-          showTypesSaveStatus("Saved", false);
         }
       } catch (error) {
         if (!typesDirty) {
@@ -1500,7 +1494,7 @@ $("types-editor")?.addEventListener("click", (event) => {
 });
 
 $("types").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" || event.key === "," || event.key === "Tab") {
+  if (event.key === "Enter" || event.key === ",") {
     if ($("types").value.trim()) {
       event.preventDefault();
       commitTypesInput();
@@ -1599,14 +1593,17 @@ async function loadCodeSummaries() {
   const seq = ++codeSummariesSeq;
   if (!(info.code?.folders || []).length) {
     codeSummaries = [];
+    codeSummariesError = null;
   } else {
     try {
       const res = await ask({ op: "summaries", code: true });
       if (seq !== codeSummariesSeq) return;
       codeSummaries = res.roots || [];
-    } catch {
+      codeSummariesError = null;
+    } catch (err) {
       if (seq !== codeSummariesSeq) return;
       codeSummaries = codeSummaries || [];
+      codeSummariesError = humanizeError(err, "Could not load code folder counts.");
     }
   }
   renderCode();
@@ -1618,7 +1615,6 @@ function renderCode(focusTargetId = null) {
   const on = code.folders.length > 0;
   const waitingForSummaries = on && codeSummaries == null;
 
-  // Rule 07 & 10: Keep #code-status visible with skeleton when folders exist and summaries haven't loaded yet.
   $("code-status").hidden = !on;
   const contentEl = $("code-status-content");
   const skelEl = $("code-status-skeleton");
@@ -1636,7 +1632,6 @@ function renderCode(focusTargetId = null) {
     const size = info.storage?.codeBytes;
     $("code-status-detail").textContent = size ? `Code index size: ${bytes(size)}` : "";
 
-    // Rule 06 & 13: No routine "Synced" pill; badge only when paused, live dot only while indexing.
     const codePillSlot = $("code-status-pill-slot");
     if (codePillSlot) {
       if (state.paused) {
@@ -1663,6 +1658,9 @@ function renderCode(focusTargetId = null) {
   const savedFocus = focusTargetId || captureFocusId(rows);
   rows.replaceChildren();
   $("add-code").hidden = !on;
+  if (codeSummariesError && on) {
+    rows.append(makeSummariesErrorRow(codeSummariesError, () => loadCodeSummaries()));
+  }
   if (!on) {
     rows.append(emptyListCard(
       "Code search is off. Choose the folders that hold your repositories to turn it on.",
@@ -1687,8 +1685,8 @@ function renderCode(focusTargetId = null) {
       option.value = editor.id;
       return option;
     }));
-  }
-  if (document.activeElement !== select) {
+    select.value = code.editor || "default";
+  } else if (document.activeElement !== select) {
     select.value = code.editor || "default";
   }
   $("code-off").hidden = !on || turningOffCode || !$("code-off-confirm").hidden;
@@ -1786,7 +1784,9 @@ function renderStorage() {
   $("model-summary").textContent = `Google (Apache 2.0)${modelSize}`;
   let dlPct = null;
   if (model.state === "downloading") {
-    dlPct = model.total ? Math.max(0, Math.min(100, Math.floor((100 * model.bytes) / model.total))) : 0;
+    const dlBytes = Number(model.bytes) || 0;
+    const dlTotal = Number(model.total) || 0;
+    dlPct = dlTotal > 0 ? Math.max(0, Math.min(100, Math.floor((100 * dlBytes) / dlTotal))) : 0;
     $("model-status").textContent = `Downloading (${dlPct}%)`;
   } else {
     $("model-status").textContent = states[model.state] || "";
@@ -1964,11 +1964,11 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
     return;
   }
 
-  const unitLabel = breakdownMetric === "vectors" ? "vectors" : breakdownMetric === "source_bytes" ? "source data" : "files";
+  const unitLabel = breakdownMetric === "vectors" ? "indexed parts" : breakdownMetric === "source_bytes" ? "source data" : "files";
   const head = element("div", "breakdown-head");
   head.append(
     element("span", "breakdown-total", `${formatBreakdownValue(total, breakdownMetric)} ${unitLabel}`),
-    element("span", "breakdown-sub", `${(data.total_files || 0).toLocaleString()} files, ${fmtCompact(data.total_vectors || 0)} vectors`),
+    element("span", "breakdown-sub", `${(data.total_files || 0).toLocaleString()} files, ${fmtCompact(data.total_vectors || 0)} indexed parts`),
   );
 
   const bar = element("div", "breakdown-bar");
@@ -2021,9 +2021,9 @@ function renderSingleBreakdown(container, cacheSetter, prevSig) {
 
   const children = [head, bar, legend];
   const footParts = [];
-  if (data.index_bytes) footParts.push(`Index DB: ${bytes(data.index_bytes)}`);
+  if (data.index_bytes) footParts.push(`Search index: ${bytes(data.index_bytes)}`);
   if (data.code_bytes) footParts.push(`Code index: ${bytes(data.code_bytes)}`);
-  if (data.storage?.reclaimable_bytes > 1024 * 1024) footParts.push(`Reclaimable: ${bytes(data.storage.reclaimable_bytes)}`);
+  if (data.storage?.reclaimable_bytes > 1_000_000) footParts.push(`Reclaimable: ${bytes(data.storage.reclaimable_bytes)}`);
   if (footParts.length) children.push(element("div", "breakdown-foot", footParts.join(", ")));
 
   container.replaceChildren(...children);
@@ -2050,34 +2050,11 @@ function factRow(label, valueNode) {
 }
 
 function fmtMs(value) {
-  if (value == null || Number.isNaN(Number(value))) return "-";
-  const ms = Number(value);
-  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+  return fmtLatency(value);
 }
 
 function fmtElapsed(seconds) {
-  const s = Math.max(0, Math.round(Number(seconds) || 0));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
-  const h = Math.floor(m / 60);
-  const remM = m % 60;
-  return remM ? `${h}h ${remM}m` : `${h}h`;
-}
-
-function fmtShortDate(raw) {
-  if (raw == null || raw === "") return "";
-  let d;
-  if (typeof raw === "number" || (typeof raw === "string" && /^\s*-?\d+(\.\d+)?\s*$/.test(raw))) {
-    const num = Number(raw);
-    if (!Number.isFinite(num) || num <= 0) return "";
-    d = new Date(num < 1e12 ? num * 1000 : num);
-  } else {
-    d = new Date(raw);
-  }
-  if (Number.isNaN(d.getTime())) return String(raw);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  return fmtDuration(seconds);
 }
 
 function fmtClockNow(ts) {
@@ -2086,10 +2063,7 @@ function fmtClockNow(ts) {
 }
 
 function fmtCompact(n) {
-  const v = Number(n) || 0;
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
-  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
-  return v.toLocaleString();
+  return fmtCompactCount(n);
 }
 
 function updateLiveMetaDisplay() {
@@ -2115,7 +2089,7 @@ function showDiagFeedback(message, tone = "ok", persist = false) {
     feedbackTimer = setTimeout(() => {
       feedbackTimer = null;
       if (diagLive.speedChecking) {
-        el.textContent = "Benchmark running";
+        el.textContent = "Running speed test";
         el.classList.remove("error");
       } else {
         el.textContent = "";
@@ -2131,13 +2105,7 @@ function syncBenchmarkButton() {
   const btn = $("diag-rerun-speed");
   if (btn) {
     btn.disabled = checking;
-    btn.textContent = checking ? "Benchmarking" : "Re-run benchmark";
-  }
-  if (checking && !$("diag-feedback").textContent) {
-    showDiagFeedback("Benchmark running", "ok", true);
-  } else if (!checking && $("diag-feedback").textContent === "Benchmark running" && !feedbackTimer) {
-    $("diag-feedback").textContent = "";
-    updateLiveMetaDisplay();
+    btn.textContent = checking ? "Running speed test" : "Re-run speed test";
   }
 }
 
@@ -2271,17 +2239,15 @@ async function loadDiagnostics(forceRefresh = false, opts = {}) {
       if (isHealthCheck) {
         const checks = resolvedHealthChecks();
         const errs = checks.filter((c) => c.status === "err" || c.status === "error").length;
-        const warns = checks.filter((c) => c.status === "warn" || c.status === "warning").length;
         if (errs) showDiagFeedback(`Health check: ${errs} ${errs === 1 ? "issue" : "issues"} found`, "error");
-        else if (warns) showDiagFeedback(`Health check: ${warns} ${warns === 1 ? "warning" : "warnings"}`, "ok");
-        else showDiagFeedback(`Health check passed (${checks.length} checks)`, "ok");
       }
     }
   } catch (error) {
     if (seq !== diagDoctorSeq) return;
     diagDoctorLoaded = true;
-    diagDoctor = { error: String(error) };
+    diagDoctor = { error: humanizeError(error, "Could not complete the diagnostic check.") };
     if (activeTab === "diagnostics") {
+      if (isHealthCheck) showDiagFeedback("Health check failed", "error");
       renderDiagnosticsFull();
       fail(error);
     }
@@ -2349,7 +2315,7 @@ function renderDiagnosticsLive() {
   // Dedicated doctor error banner
   const docBanner = $("diag-doctor-error");
   if (doctorFailed) {
-    $("diag-doctor-error-text").textContent = `Diagnostic check failed: ${doctor.error}`;
+    $("diag-doctor-error-text").textContent = `Check failed: ${doctor.error}`;
     docBanner.hidden = false;
   } else {
     docBanner.hidden = true;
@@ -2359,9 +2325,10 @@ function renderDiagnosticsLive() {
   const errBanner = $("diag-error");
   const stopped = idx.stopped_file;
   const runtimeErr = status.lastError
-    || (stopped?.path ? `Watchdog stopped on ${nameOf(stopped.path)}: ${stopped.why || "resource limit"}` : null);
+    ? humanizeError(status.lastError)
+    : (stopped?.path ? `Stopped on ${nameOf(stopped.path)} to protect memory or CPU: ${stopped.why || "limit reached"}` : null);
   if (runtimeErr) {
-    $("diag-error-text").textContent = `Latest runtime error: ${runtimeErr}`;
+    $("diag-error-text").textContent = runtimeErr;
     errBanner.hidden = false;
   } else {
     errBanner.hidden = true;
@@ -2404,15 +2371,17 @@ function resolvedHealthChecks() {
   const ovModelsNeeded = npuAvail || igpuAvail || activeDev === "npu" || activeDev === "intel-gpu";
   const ovModelsOk = !ovModelsNeeded || Boolean(ovModels.complete || (ovModels.total > 0 && ovModels.present >= ovModels.total));
   const modelState = status.model?.state;
+  const modelBusy = modelState === "downloading" || modelState === "checking" || isOpenVinoSetupState(modelState);
   const modelsOk = ggufOk && ovModelsOk && modelState !== "failed";
   checks.push({
     id: "models",
-    label: "AI models",
+    label: "Search models",
     status: modelState === "failed" ? "err" : modelsOk ? "ok" : "warn",
     summary: modelState === "failed"
-      ? (status.model?.message || "Model download stopped.")
-      : modelsOk ? "All required model files are present and verified." : "Some model files are missing or still downloading.",
-    action: modelsOk ? null : "retry_model",
+      ? (status.model?.message ? humanizeError(status.model.message) : "Model download stopped.")
+      : modelBusy ? "Download or hardware setup is currently running."
+      : modelsOk ? "All required model files are present." : "Some model files are missing.",
+    action: modelsOk || modelBusy ? null : "retry_model",
   });
 
   const hasBench = Boolean(perf.benchmark && (perf.benchmark.npu || perf.benchmark.intel_gpu || perf.benchmark.intelGpu || perf.benchmark.gpu || perf.benchmark.cpu));
@@ -2476,24 +2445,24 @@ function checkActionMeta(action) {
       },
     },
     restart_encoder: {
-      label: "Restart encoder",
+      label: "Restart search process",
       run: async (btn) => {
         btn.disabled = true;
         btn.textContent = "Restarting";
         try {
           await invoke("restart_search_encoder");
-          showDiagFeedback("Search encoder restarted", "ok");
+          showDiagFeedback("Search process restarted", "ok");
           await loadDiagnostics(true, { silent: true });
         } catch (error) {
           fail(error);
         } finally {
           btn.disabled = false;
-          btn.textContent = "Restart encoder";
+          btn.textContent = "Restart search process";
         }
       },
     },
     rerun_speed: {
-      label: "Re-run benchmark",
+      label: "Re-run speed test",
       run: () => triggerRerunBenchmark(),
     },
     retry_failed: {
@@ -2669,10 +2638,10 @@ function renderLatencySparkline(container, history, p95Ms) {
         cx: c.x.toFixed(1),
         cy: c.y.toFixed(1),
         r: 3.1,
-        fill: c.meaning ? "var(--ember)" : "var(--subtle)",
+        fill: c.meaning ? "var(--moss-ring)" : "var(--subtle)",
       });
       const title = svgEl("title");
-      title.textContent = `${fmtMs(c.val)}${c.embedMs != null ? ` (embed ${fmtMs(c.embedMs)})` : ""}, ${c.meaning ? "Semantic" : "Keyword"}`;
+      title.textContent = `${fmtMs(c.val)}${c.embedMs != null ? ` (prep ${fmtMs(c.embedMs)})` : ""}, ${c.meaning ? "By meaning" : "Keyword"}`;
       dot.append(title);
       svg.append(dot);
     }
@@ -2681,7 +2650,7 @@ function renderLatencySparkline(container, history, p95Ms) {
   const foot = element("div", "spark-foot");
   const legend = element("span", "spark-legend");
   const sem = element("span", "spark-legend-item");
-  sem.append(element("span", "spark-swatch semantic"), document.createTextNode("Semantic"));
+  sem.append(element("span", "spark-swatch semantic"), document.createTextNode("By meaning"));
   const kw = element("span", "spark-legend-item");
   kw.append(element("span", "spark-swatch keyword"), document.createTextNode("Keyword"));
   legend.append(sem, kw);
@@ -2744,7 +2713,7 @@ function renderLiveActivity({ status, metrics }) {
     const parts = Object.entries(diagLive.helpers)
       .filter(([, pid]) => pid != null && pid !== false)
       .map(([name, pid]) => (typeof pid === "number" ? `${name} #${pid}` : name));
-    rows.push(factRow("Active helpers", parts.length ? parts.join(", ") : "None running"));
+    rows.push(factRow("Background processes", parts.length ? parts.join(", ") : "None running"));
   }
 
   container.replaceChildren(...rows);
@@ -2772,19 +2741,17 @@ function renderSearchLatency({ metrics }) {
   if (sig === lastSearchSig || hasSelectionInside(container)) return;
   lastSearchSig = sig;
 
-  // Rule 06 & 13: Only badge encoder error, live dot only while starting/warming; zero "Encoder ready" pill.
   const searchPills = $("diag-search-pills");
   if (enc.error) {
-    searchPills.replaceChildren(makeBadge("Encoder error", "error"));
+    searchPills.replaceChildren(makeBadge("Process error", "error"));
   } else if (enc.state === "starting" || enc.state === "warming") {
-    searchPills.replaceChildren(makeLiveIndicator("Starting encoder"));
+    searchPills.replaceChildren(makeLiveIndicator("Starting process"));
   } else {
     searchPills.replaceChildren();
   }
 
-  // Plain text for last search (no "Semantic"/"Keyword" pill)
   const lastText = last
-    ? `${last.meaning ? "Semantic" : "Keyword"}, ${fmtMs(last.totalMs)} (${fmtMs(last.embedMs)} + ${fmtMs(last.searchMs)}, ${last.hits.toLocaleString()} ${last.hits === 1 ? "hit" : "hits"})`
+    ? `${last.meaning ? "By meaning" : "Keyword"}, ${fmtMs(last.totalMs)} (${fmtMs(last.embedMs)} + ${fmtMs(last.searchMs)}, ${last.hits.toLocaleString()} ${last.hits === 1 ? "hit" : "hits"})`
     : "No searches yet this session";
 
   const encText = enc.state === "ready" && enc.loadSeconds != null
@@ -2796,12 +2763,12 @@ function renderSearchLatency({ metrics }) {
     factRow("Avg / p95 total", search.sampleCount
       ? `${fmtMs(search.avgTotalMs)} / ${fmtMs(search.p95TotalMs)} (${(search.total || search.sampleCount).toLocaleString()} ${(search.total || search.sampleCount) === 1 ? "query" : "queries"})`
       : "-"),
-    factRow("Avg / p95 embed", search.avgEmbedMs != null ? `${fmtMs(search.avgEmbedMs)} / ${fmtMs(search.p95EmbedMs)}` : "-"),
+    factRow("Avg / p95 prep", search.avgEmbedMs != null ? `${fmtMs(search.avgEmbedMs)} / ${fmtMs(search.p95EmbedMs)}` : "-"),
   ];
   if (search.avgWallMs != null && search.sampleCount) {
-    rows.push(factRow("Avg wall time", fmtMs(search.avgWallMs)));
+    rows.push(factRow("Avg wait time", fmtMs(search.avgWallMs)));
   }
-  rows.push(factRow("Query encoder", encText));
+  rows.push(factRow("Search process", encText));
 
   container.replaceChildren(...rows);
   renderLatencySparkline(sparkBox, search.latencyHistory, search.p95TotalMs);
@@ -2814,19 +2781,18 @@ function renderBenchmark() {
   pillsEl.replaceChildren();
 
   if (doctor.error) {
-    benchBox.replaceChildren(element("div", "diag-empty", "Unavailable because the diagnostic check failed. Run Retry diagnostics above to reload saved benchmarks."));
+    benchBox.replaceChildren(element("div", "diag-empty", "Unavailable because the health check failed. Click Retry check above to reload saved speeds."));
     return;
   }
 
   const perf = doctor.performance || {};
   const bench = perf.benchmark;
-  // Rule 06: Only badge genuine warning (no "Lower is faster", "Saved", or date pills)
   if (perf.doubtful) pillsEl.append(makeBadge("Re-check suggested", "warn"));
 
   const gpuLabel = isMac ? "GPU (Metal)" : "GPU (Vulkan)";
   const deviceOrder = [
-    ["npu", "Intel NPU (OpenVINO)"],
-    ["intel_gpu", "Intel GPU (OpenVINO)"],
+    ["npu", "Intel NPU"],
+    ["intel_gpu", "Intel GPU"],
     ["gpu", gpuLabel],
     ["cpu", "CPU"],
   ];
@@ -2837,7 +2803,7 @@ function renderBenchmark() {
   };
   const present = bench ? deviceOrder.filter(([k]) => Boolean(rowForKey(k))) : [];
   if (!present.length) {
-    benchBox.replaceChildren(element("div", "diag-empty", "No per-device benchmark saved yet. Run \"Re-run benchmark\" to compare available devices."));
+    benchBox.replaceChildren(element("div", "diag-empty", "No speed comparison saved yet. Click \"Re-run speed test\" to compare available hardware."));
     return;
   }
 
@@ -2847,7 +2813,7 @@ function renderBenchmark() {
     { key: "text_ms", label: "Text" },
     { key: "picture_ms", label: "Picture" },
     { key: "frame_ms", label: "Frame" },
-    { key: "sound_ms", label: "Audio 30s" },
+    { key: "sound_ms", label: "Audio 30 s" },
   ];
 
   // Column min/max for proportional bars
@@ -2889,10 +2855,10 @@ function renderBenchmark() {
   const wrap = element("div", "bench-wrap");
   const table = document.createElement("table");
   table.className = "bench-table";
-  table.setAttribute("aria-label", "Hardware benchmark latencies by device (lower is faster)");
+  table.setAttribute("aria-label", "Speed comparison by hardware (lower is faster)");
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
-  for (const title of ["Device", ...cols.map((c) => c.label), "Load"]) {
+  for (const title of ["Hardware", ...cols.map((c) => c.label), "Load"]) {
     const th = element("th", "", title);
     th.scope = "col";
     headRow.append(th);
@@ -2942,13 +2908,13 @@ function renderBenchmark() {
   wrap.append(table);
   children.push(wrap);
 
-  // Footer with cosine agreements: plain text when >= 0.95, .badge-warn ONLY when < 0.95 (Rule 06/13).
+  // Footer with accuracy match vs CPU: plain text when >= 0.95, .badge-warn ONLY when < 0.95.
   const agreementItems = [];
   const pushAgreement = (label, rawVal) => {
     if (rawVal == null) return;
     const v = Number(rawVal);
     if (!Number.isFinite(v)) return;
-    const text = `${label} vs CPU cosine ${v.toFixed(4)}`;
+    const text = `${label} match vs CPU ${v.toFixed(4)}`;
     agreementItems.push(v < 0.95 ? makeBadge(text, "warn") : element("span", "bench-agreement-text", text));
   };
   pushAgreement("Intel NPU", bench.npu_agreement ?? bench.npuAgreement);
@@ -2971,7 +2937,7 @@ function renderRealWorldSpeeds() {
   const doctor = diagDoctor || {};
   const box = $("diag-indexing-speed");
   if (doctor.error) {
-    box.replaceChildren(element("div", "diag-empty", "Unavailable because the diagnostic check failed."));
+    box.replaceChildren(element("div", "diag-empty", "Unavailable because the health check failed."));
     return;
   }
   const tallies = doctor.performance?.tallies || {};
@@ -2979,10 +2945,10 @@ function renderRealWorldSpeeds() {
     ["image", "Image", "picture", "pictures"],
     ["screenshot", "Screenshot", "screenshot", "screenshots"],
     ["pdfPage", "PDF page", "page", "pages"],
-    ["docChunk", "Document chunk", "chunk", "chunks"],
+    ["docChunk", "Document part", "part", "parts"],
     ["audioSecond", "Audio (per sec)", "s", "s"],
     ["videoSecond", "Video (per sec)", "s", "s"],
-    ["codeStretch", "Code stretch", "stretch", "stretches"],
+    ["codeStretch", "Code block", "block", "blocks"],
   ];
   const entries = [];
   for (const [k, label, one, many] of order) {
@@ -2990,7 +2956,7 @@ function renderRealWorldSpeeds() {
   }
   for (const [k, item] of Object.entries(tallies)) {
     if (!order.some(([known]) => known === k)) {
-      entries.push({ key: k, label: k, one: "unit", many: "units", item });
+      entries.push({ key: k, label: k, one: "item", many: "items", item });
     }
   }
   if (!entries.length) {
@@ -3007,7 +2973,7 @@ function renderRealWorldSpeeds() {
     track.append(fill);
     const units = Math.round(item.units || 0);
     const unitLabel = one === "s" ? `${units.toLocaleString()} s` : `${units.toLocaleString()} ${units === 1 ? one : many}`;
-    row.append(track, element("span", "speed-val", `${fmtMs(item.ms_per_unit)} avg (${unitLabel})`));
+    row.append(track, element("span", "speed-avg", `${fmtMs(item.ms_per_unit)} avg`), element("span", "speed-units", unitLabel));
     return row;
   });
   box.replaceChildren(...rows);
@@ -3045,15 +3011,15 @@ function renderHealthCards() {
   if (doctor.error) {
     pillsEl.replaceChildren(makeBadge("Check failed", "error"));
     grid.replaceChildren(
-      healthCard("Models", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "Run Retry diagnostics above to verify model files."),
-      healthCard("OpenVINO runtime", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "OpenVINO probe could not run."),
-      healthCard("FFmpeg and FFprobe", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "Media tool status unknown."),
-      healthCard("Index database", makeBadge("Unavailable", "error"), "Unavailable (doctor check failed)", "Database health could not be inspected."),
+      healthCard("Models", makeBadge("Unavailable", "error"), "Unavailable (check failed)", "Click Retry check above to verify model files."),
+      healthCard("Hardware acceleration", makeBadge("Unavailable", "error"), "Unavailable (check failed)", "Could not check graphics or NPU hardware."),
+      healthCard("Audio and video support", makeBadge("Unavailable", "error"), "Unavailable (check failed)", "Media tool status unknown."),
+      healthCard("Search index", makeBadge("Unavailable", "error"), "Unavailable (check failed)", "Index health could not be checked."),
     );
     return;
   }
 
-  // Plain metadata summary (no platform/RAM/disk pills, Rule 06)
+  // Plain metadata summary (no platform/RAM/disk pills)
   const metaParts = [];
   if (doctor.platform) metaParts.push(doctor.platform);
   if (doctor.memory_bytes) metaParts.push(`${bytes(doctor.memory_bytes)} RAM`);
@@ -3078,12 +3044,12 @@ function renderHealthCards() {
   const ovModelsNeeded = npuAvail || igpuAvail;
   const ovModelsOk = !ovModelsNeeded || Boolean(ovModels.complete || (ovModels.total > 0 && ovModels.present >= ovModels.total));
   const modelsOk = ggufOk && ovModelsOk;
-  const modelsMain = `${gguf.present || 0}/${gguf.total || 0} GGUF`
-    + (hasAnyOvHardware ? `, ${ovModels.present || 0}/${ovModels.total || 0} OpenVINO ONNX` : "");
+  const modelsMain = `${gguf.present || 0}/${gguf.total || 0} search model files`
+    + (hasAnyOvHardware ? `, ${ovModels.present || 0}/${ovModels.total || 0} Intel files` : "");
   const missingList = [...(gguf.missing || []), ...(hasAnyOvHardware ? (ovModels.missing || []) : [])];
   const partialList = [...(gguf.partial || []), ...(hasAnyOvHardware ? (ovModels.partial || []) : [])];
   let modelsDetail = bytes((gguf.bytes || 0) + (hasAnyOvHardware ? (ovModels.bytes || 0) : 0)) + " on disk";
-  if (partialList.length) modelsDetail = `In progress: ${partialList.slice(0, 2).join(", ")}`;
+  if (partialList.length) modelsDetail = `Downloading: ${partialList.slice(0, 2).join(", ")}`;
   else if (missingList.length) modelsDetail = `Missing: ${missingList.slice(0, 3).join(", ")}${missingList.length > 3 ? ` (+${missingList.length - 3} more)` : ""}`;
 
   const modelsCard = healthCard(
@@ -3093,16 +3059,16 @@ function renderHealthCards() {
     modelsDetail,
   );
 
-  // 2. OpenVINO Runtime card (generalized for BOTH Intel GPU and Intel NPU; no invented stage-count fallback, Rule 19)
+  // 2. Hardware acceleration card
   let ovBadge = null, ovMain = "", ovDetail = "", ovProg = null;
   if (!hasAnyOvHardware) {
     ovMain = "No Intel NPU or Intel GPU detected";
     const vulkanList = Array.isArray(doctor.vulkan_gpus) ? doctor.vulkan_gpus : [];
     if (vulkanList.length) {
       const names = vulkanList.map((g) => (typeof g === "string" ? g : g.name)).filter(Boolean);
-      ovDetail = names.length ? `Vulkan GPU: ${names.join(", ")}` : "Using GPU (Vulkan) via llama.cpp.";
+      ovDetail = names.length ? `Graphics card: ${names.join(", ")}` : "Using graphics card when available.";
     } else {
-      ovDetail = doctor.llama_has_gpu ? "Using GPU or CPU via llama.cpp." : "Using CPU via llama.cpp.";
+      ovDetail = doctor.llama_has_gpu ? "Using graphics card or CPU." : "Using CPU.";
     }
   } else {
     const hwParts = [];
@@ -3121,14 +3087,13 @@ function renderHealthCards() {
     }
 
     const ovVersion = npuProbe.openvino_version || gpuProbe.openvino_version;
-    ovMain = hwParts.join("; ") + (ovVersion ? ` (OpenVINO ${ovVersion})` : "");
+    ovMain = hwParts.join("; ") + (ovVersion ? ` (v${ovVersion})` : "");
 
     if (!npuAvail && !igpuAvail) {
       ovBadge = makeBadge("Unavailable", "warn");
-      ovDetail = issueParts.join("; ") || "OpenVINO probe reported no usable Intel device.";
+      ovDetail = issueParts.join("; ") || "No usable Intel hardware found.";
     } else {
       if (issueParts.length) ovBadge = makeBadge("Partial", "warn");
-      // Prefer active device's cache stats when present, otherwise whichever detected device has cache metadata
       const activeDev = diagLive.activeDevice || doctor.active_device || "";
       const cacheSrc = (activeDev === "intel-gpu" && intelGpu.detected) ? intelGpu
         : (activeDev === "npu" && npu.detected) ? npu
@@ -3139,49 +3104,49 @@ function renderHealthCards() {
       const detailParts = [];
       if (expected > 0) {
         ovProg = { pct: Math.round((100 * cached) / expected), warn: cached < expected };
-        detailParts.push(`Compiled cache: ${cached}/${expected} stages (${bytes(cacheSrc.cache_bytes || 0)})`);
+        detailParts.push(`Prepared cache: ${cached}/${expected} steps (${bytes(cacheSrc.cache_bytes || 0)})`);
       } else if (cached > 0) {
-        detailParts.push(`Compiled cache: ${cached} stages (${bytes(cacheSrc.cache_bytes || 0)})`);
+        detailParts.push(`Prepared cache: ${cached} steps (${bytes(cacheSrc.cache_bytes || 0)})`);
       }
       if (missingStages.length) {
-        detailParts.push(`uncompiled: ${missingStages.slice(0, 3).join(", ")}`);
+        detailParts.push(`not ready: ${missingStages.slice(0, 3).join(", ")}`);
       }
       if (issueParts.length) detailParts.push(issueParts.join("; "));
-      ovDetail = detailParts.join(", ") || "OpenVINO runtime ready.";
+      ovDetail = detailParts.join(", ") || "Ready.";
     }
   }
-  const ovCard = healthCard("OpenVINO runtime", ovBadge, ovMain, ovDetail, ovProg);
+  const ovCard = healthCard("Hardware acceleration", ovBadge, ovMain, ovDetail, ovProg);
 
-  // 3. FFmpeg and FFprobe card
+  // 3. Audio and video support card
   const mediaOk = Boolean(ffmpeg && ffprobe);
   const mediaPartial = Boolean(ffmpeg || ffprobe) && !mediaOk;
   const mediaCard = healthCard(
-    "FFmpeg and FFprobe",
+    "Audio and video support",
     mediaOk ? null : makeBadge(mediaPartial ? "Partial" : "Missing", "warn"),
     mediaOk ? "Audio and video indexing enabled" : mediaPartial ? "Partially available" : "Audio and video disabled",
     ffmpeg ? shown(ffmpeg) : "Install FFmpeg to index audio recordings and videos.",
   );
 
-  // 4. Index database card
+  // 4. Search index card
   let idxBadge = null, idxMain = "", idxDetail = "";
   if (idx.error) {
     idxBadge = makeBadge("Error", "error");
-    idxMain = "Could not open index database";
-    idxDetail = String(idx.error);
+    idxMain = "Could not open search index";
+    idxDetail = humanizeError(idx.error);
   } else if (!idx.exists) {
-    idxMain = "No index database yet";
+    idxMain = "No search index yet";
     idxDetail = "Created automatically once you choose folders to index.";
   } else {
     const hasStopped = Boolean(idx.stopped_file?.path);
     if (hasStopped) idxBadge = makeBadge("Warning", "warn");
-    idxMain = `${bytes(idx.bytes || 0)}, ${idx.vector_source || "empty"}`;
-    const details = [`${(idx.vectors || 0).toLocaleString()} vectors`];
+    idxMain = `${bytes(idx.bytes || 0)}`;
+    const details = [`${(idx.vectors || 0).toLocaleString()} indexed parts`];
     if (idx.unfinished_files) details.push(`${idx.unfinished_files.toLocaleString()} long ${idx.unfinished_files === 1 ? "file" : "files"} finishing`);
     if (idx.failed) details.push(`${idx.failed.toLocaleString()} failed`);
-    if (hasStopped) details.push(`Watchdog: ${nameOf(idx.stopped_file.path)}`);
+    if (hasStopped) details.push(`Stopped on: ${nameOf(idx.stopped_file.path)}`);
     idxDetail = details.join(", ");
   }
-  const indexCard = healthCard("Index database", idxBadge, idxMain, idxDetail);
+  const indexCard = healthCard("Search index", idxBadge, idxMain, idxDetail);
 
   grid.replaceChildren(modelsCard, ovCard, mediaCard, indexCard);
 }
@@ -3221,7 +3186,6 @@ function openFailedFilesForFolder(folder) {
   issuesReasonFilter = null;
   if ($("diag-issues-filter")) $("diag-issues-filter").value = "";
   showTab("diagnostics");
-  loadIssues();
   requestAnimationFrame(() => {
     $("diag-failed-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
@@ -3291,7 +3255,7 @@ async function retrySingleFile(path) {
   try {
     const res = await invoke("retry_failed_files", { paths: [path], code: false });
     const count = Number(res?.requeued) || 0;
-    showDiagFeedback(count ? `Requeued ${nameOf(path)}` : `Queued retry for ${nameOf(path)}`, "ok");
+    showDiagFeedback(count ? `Retrying ${nameOf(path)}` : `Queued retry for ${nameOf(path)}`, "ok");
     await loadIssues();
     loadSummaries().catch(() => {});
   } catch (error) {
@@ -3317,18 +3281,11 @@ async function retryAllFailedFiles({ all = false } = {}) {
   try {
     const args = { code: false };
     if (!all && issuesRoot) {
-      const scopedPaths = (issuesData.failed.files || [])
-        .map((f) => f.path)
-        .filter((p) => pathInsideRoot(p, issuesRoot));
-      if (!scopedPaths.length) {
-        showDiagFeedback("No failed files in this folder to requeue", "ok");
-        return;
-      }
-      args.paths = scopedPaths;
+      args.root = issuesRoot;
     }
     const res = await invoke("retry_failed_files", args);
     const n = Number(res?.requeued) || 0;
-    showDiagFeedback(n > 0 ? `Requeued ${n.toLocaleString()} failed ${n === 1 ? "file" : "files"}` : "No failed files to requeue", "ok");
+    showDiagFeedback(n > 0 ? `Retrying ${n.toLocaleString()} failed ${n === 1 ? "file" : "files"}` : "No failed files to retry", "ok");
     await loadIssues();
     loadSummaries().catch(() => {});
     loadDiagnostics(true);
@@ -3458,17 +3415,16 @@ function renderIssuesInspector() {
 
   const revealLabel = isWindows ? "Show in Explorer" : "Show in Files";
   const rows = filtered.map((item) => {
-    const row = element("div", "issue-row" + (item.path ? " row-item clickable" : ""));
+    const row = element("div", "issue-row");
     const main = element("div", "issue-main");
-    const title = element("div", "issue-title");
-    title.append(element("span", "", item.name || (item.path ? nameOf(item.path) : "Unknown file")));
+    const titleRow = element("div", "issue-title-row");
+    titleRow.append(element("span", "issue-title", item.name || (item.path ? nameOf(item.path) : "Unknown file")));
 
-    // Rule 06: Plain secondary metadata instead of muted kind/size pills.
     const metaParts = [];
     if (item.kind) metaParts.push(item.kind);
     if (item.size > 0) metaParts.push(bytes(item.size));
-    if (metaParts.length) title.append(element("span", "issue-meta", metaParts.join(", ")));
-    main.append(title);
+    if (metaParts.length) titleRow.append(element("span", "issue-meta", metaParts.join(", ")));
+    main.append(titleRow);
 
     if (item.path) {
       const pEl = element("div", "issue-path", shown(item.path));
@@ -3481,11 +3437,6 @@ function renderIssuesInspector() {
     const actions = element("div", "issue-actions");
     if (item.path) {
       const revealFile = () => { clearProblem(); invoke("reveal", { path: item.path }).catch(fail); };
-      // Rule 08: Full-row click reveals file while keeping explicit action buttons on the right.
-      row.onclick = (event) => {
-        if (event.target.closest("button") || hasTextSelection()) return;
-        revealFile();
-      };
       const revealBtn = element("button", "btn btn-sm", revealLabel);
       revealBtn.type = "button";
       revealBtn.onclick = (event) => {
@@ -3743,9 +3694,12 @@ $("diag-copy-log").onclick = async () => {
       lines = (entry?.tail || []).map(redactPathsLocal);
     }
     const filtered = filterLogLines(lines).map((item) => item.line);
-    if (!filtered.length) return;
+    if (!filtered.length) {
+      showDiagFeedback("No matching log lines to copy", "error");
+      return;
+    }
     await copyTextNative(filtered.join("\n"));
-    showDiagFeedback("Redacted log copied", "ok");
+    showDiagFeedback("Log copied", "ok");
   } catch (error) {
     fail(error);
   } finally {
@@ -3774,7 +3728,7 @@ $("diag-copy").onclick = async () => {
   $("diag-copy").disabled = true;
   try {
     await invoke("copy_diagnostics", { includeLogs, refresh: false });
-    showDiagFeedback("Diagnostics copied", "ok");
+    showDiagFeedback("Report copied", "ok");
   } catch (error) {
     fail(error);
   } finally {
@@ -3805,7 +3759,6 @@ async function triggerRerunBenchmark() {
   syncBenchmarkButton();
   try {
     await invoke("rerun_speed_check");
-    showDiagFeedback("Benchmark running", "ok", true);
   } catch (error) {
     diagLive.speedChecking = false;
     info.speed_checking = false;
@@ -3893,18 +3846,8 @@ function countsText(kinds) {
   ].filter(Boolean).join(", ");
 }
 
-/// Sizes the way file managers count them: "62 KB", "2.1 MB".
-function bytes(count) {
-  const n = Math.max(0, Number(count) || 0);
-  if (n < 1000) return `${Math.round(n)} bytes`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = n / 1000, unit = 0;
-  while (value >= 1000 && unit < units.length - 1) { value /= 1000; unit += 1; }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
-}
-
 function clock(minute) {
-  return `${String(Math.trunc(minute / 60) % 24).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+  return clock24(minute);
 }
 
 function minutes(text, fallback) {
@@ -4076,14 +4019,14 @@ tauri.event.listen("speed", ({ payload }) => {
   syncBenchmarkButton();
   renderDeviceInfo(false);
   if (payload && payload.error) {
-    showDiagFeedback("Benchmark failed", "error");
-    fail(`Benchmark failed: ${payload.error}`);
-  } else {
-    showDiagFeedback("Benchmark updated", "ok");
+    showDiagFeedback("Speed test failed", "error");
+    fail(`Speed test failed: ${humanizeError(payload.error)}`);
   }
   refresh().catch(() => {});
-  if (activeTab === "diagnostics" || diagDoctorLoaded) {
+  if (activeTab === "diagnostics") {
     loadDiagnostics(true);
+  } else {
+    diagDoctorLoaded = false;
   }
 });
 

@@ -631,8 +631,44 @@ public final class IndexStore {
     /// downgraded. False when no file has that path.
     @discardableResult
     public func markStopped(_ path: String, why: String) throws -> Bool {
+        try markStopped(path, why: why, caseInsensitiveWindows: {
+            #if os(Windows)
+            return true
+            #else
+            return false
+            #endif
+        }())
+    }
+
+    @discardableResult
+    func markStopped(_ path: String, why: String, caseInsensitiveWindows: Bool) throws -> Bool {
         var found: (id: Int64, state: String)?
-        try db.query("SELECT id, state FROM files WHERE path = ?", [.text(path)]) { found = ($0.int(0), $0.text(1) ?? "") }
+        let norm = FolderSelection.normalizedPath(path)
+        let real = FolderSelection.normalizedPath(FolderSelection.realPath(norm))
+        var spellings: [String] = []
+        var seen = Set<String>()
+        for raw in [path, norm, real] {
+            if seen.insert(raw).inserted { spellings.append(raw) }
+        }
+        for spelling in spellings where found == nil {
+            try db.query("SELECT id, state FROM files WHERE path = ? LIMIT 1", [.text(spelling)]) {
+                found = ($0.int(0), $0.text(1) ?? "")
+            }
+        }
+        if found == nil && caseInsensitiveWindows {
+            var folded: [String] = []
+            var seenFolded = Set<String>()
+            for raw in [path, norm, real] {
+                let candidate = Self.asciiLowercased(FolderSelection.normalizeWindowsPath(raw))
+                if seenFolded.insert(candidate).inserted { folded.append(candidate) }
+            }
+            for candidate in folded where found == nil {
+                try db.query("SELECT id, state FROM files WHERE LOWER(replace(path, '\\', '/')) = ? LIMIT 1",
+                             [.text(candidate)]) {
+                    found = ($0.int(0), $0.text(1) ?? "")
+                }
+            }
+        }
         guard let found else { return false }
         if found.state == "done" { return true }
         if found.state == "partial" {
@@ -949,30 +985,44 @@ public final class IndexStore {
     @discardableResult
     public func requeueFailed(paths: [String]? = nil, under root: String? = nil,
                               kind: FileKind? = nil) throws -> (requeued: Int, ids: [Int64]) {
-        if let paths, paths.isEmpty { return (0, []) }
+        try requeueFailedImpl(paths: paths, roots: [], under: root, kind: kind)
+    }
+
+    /// Re-queues all failed files under one or more `roots` (plus any explicit `paths`, deduplicated by file ID).
+    /// When `roots` is non-empty and matches no files (and `paths` is nil/empty), returns `(0, [])` instead of
+    /// requeuing all failed files.
+    @discardableResult
+    public func requeueFailed(paths: [String]? = nil, roots: [String], under: String? = nil,
+                              kind: FileKind? = nil) throws -> (requeued: Int, ids: [Int64]) {
+        try requeueFailedImpl(paths: paths, roots: roots, under: under, kind: kind)
+    }
+
+    private func requeueFailedImpl(paths: [String]?, roots: [String], under: String?,
+                                  kind: FileKind?) throws -> (requeued: Int, ids: [Int64]) {
+        let hasRoots = !roots.isEmpty
+        if !hasRoots, let paths, paths.isEmpty { return (0, []) }
+        let hasPaths = paths.map { !$0.isEmpty } ?? false
         return try db.withBusyTimeout(15000) {
             try db.transaction {
-                var baseWhere = "state = 'failed'"
-                var baseValues: [SQLValue] = []
-                if paths == nil {
-                    baseWhere += scopeSQL
-                    baseValues += scopeValues
-                }
-                if let root {
-                    let range = Self.pathRangeClause(under: [root])
-                    baseWhere += range.sql
-                    baseValues += range.values
+                var filterWhere = ""
+                var filterValues: [SQLValue] = []
+                if let under {
+                    let range = Self.pathRangeClause(under: [under])
+                    filterWhere += range.sql
+                    filterValues += range.values
                 }
                 if let kind {
-                    baseWhere += " AND kind = ?"
-                    baseValues.append(.text(kind.rawValue))
+                    filterWhere += " AND kind = ?"
+                    filterValues.append(.text(kind.rawValue))
                 }
 
                 var ids: [Int64] = []
-                if let paths {
+                var seenIDs = Set<Int64>()
+
+                func collectPaths(_ targetPaths: [String]) throws {
                     var spellings: [String] = []
                     var seenSpellings = Set<String>()
-                    for path in paths {
+                    for path in targetPaths {
                         let norm = FolderSelection.normalizedPath(path)
                         let real = FolderSelection.normalizedPath(FolderSelection.realPath(norm))
                         for raw in [path, norm, real] {
@@ -986,7 +1036,6 @@ public final class IndexStore {
                             }
                         }
                     }
-                    var seenIDs = Set<Int64>()
                     var start = 0
                     while start < spellings.count {
                         let end = min(start + 400, spellings.count)
@@ -997,16 +1046,32 @@ public final class IndexStore {
                         #else
                         let pathCond = "path IN (\(placeholders))"
                         #endif
-                        let sql = "SELECT id FROM files WHERE \(baseWhere) AND \(pathCond)"
-                        try db.query(sql, baseValues + slice.map(SQLValue.text)) { row in
+                        let sql = "SELECT id FROM files WHERE state = 'failed'\(filterWhere) AND \(pathCond)"
+                        try db.query(sql, filterValues + slice.map(SQLValue.text)) { row in
                             let id = row.int(0)
                             if seenIDs.insert(id).inserted { ids.append(id) }
                         }
                         start = end
                     }
+                }
+
+                if hasRoots {
+                    let range = Self.pathRangeClause(under: roots)
+                    let sql = "SELECT id FROM files WHERE state = 'failed'\(scopeSQL)\(range.sql)\(filterWhere)"
+                    try db.query(sql, scopeValues + range.values + filterValues) { row in
+                        let id = row.int(0)
+                        if seenIDs.insert(id).inserted { ids.append(id) }
+                    }
+                    if hasPaths, let paths {
+                        try collectPaths(paths)
+                    }
+                } else if let paths {
+                    try collectPaths(paths)
                 } else {
-                    try db.query("SELECT id FROM files WHERE \(baseWhere)", baseValues) { row in
-                        ids.append(row.int(0))
+                    try db.query("SELECT id FROM files WHERE state = 'failed'\(scopeSQL)\(filterWhere)",
+                                 scopeValues + filterValues) { row in
+                        let id = row.int(0)
+                        if seenIDs.insert(id).inserted { ids.append(id) }
                     }
                 }
 

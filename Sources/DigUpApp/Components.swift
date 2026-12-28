@@ -31,14 +31,84 @@ enum Brand {
     static let ember = Color(red: 0.851, green: 0.482, blue: 0.102)    // #D97B1A, holds up on light surfaces
     static let moss = Color(red: 0.208, green: 0.400, blue: 0.322)     // #356652, dark icon tile
     static let leaf = Color(red: 0.310, green: 0.502, blue: 0.345)     // #4F8058
+
+    /// High-contrast semantic warning amber (#9C5106 light / #F5AD42 dark), matching shell/ui/tokens.css `--ember-text`.
+    nonisolated static let warningNSColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.961, green: 0.678, blue: 0.259, alpha: 1)
+            : NSColor(srgbRed: 0.612, green: 0.318, blue: 0.024, alpha: 1)
+    }
+    static let warningText = Color(nsColor: warningNSColor)
+
+    /// Subtle adaptive amber tint for warning badges (`--ember-soft`).
+    static let warningBackground = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.910, green: 0.514, blue: 0.165, alpha: 0.16)
+            : NSColor(srgbRed: 0.788, green: 0.431, blue: 0.063, alpha: 0.12)
+    })
+
+    /// Single adaptive semantic checkmark color (#265240 light / #93CF9E dark, matching `--moss-text`).
+    static let success = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.576, green: 0.812, blue: 0.620, alpha: 1)
+            : NSColor(srgbRed: 0.149, green: 0.322, blue: 0.251, alpha: 1)
+    })
+}
+
+/// Shared width and edge margins so windows and onboarding steps never shift horizontally.
+enum LayoutMetrics {
+    static let contentWidth: CGFloat = 580
+    static let horizontalMargin: CGFloat = 16
+}
+
+/// Consistent floor-rounded percentage string across progress, status, and download readouts.
+nonisolated func percentText(_ fraction: Double) -> String {
+    guard fraction.isFinite else { return "0%" }
+    let clamped = max(0, min(1, fraction))
+    return "\(Int((clamped * 100).rounded(.down)))%"
+}
+
+nonisolated func percentText(done: Int, total: Int) -> String {
+    guard total > 0 else { return "0%" }
+    return percentText(Double(done) / Double(total))
+}
+
+/// Caches Finder/file-type icons so SwiftUI bodies don't call `NSWorkspace.shared.icon(forFile:)` on every render.
+enum FileIcons {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    static func icon(forPath path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    static func clear() {
+        cache.removeAllObjects()
+    }
 }
 
 /// ⇧ ⌘ Space as keycaps.
 struct Keycaps: View {
     let caps: [String]
     var size: CGFloat = Typography.captionSize
+    var bordered = true
+
+    static func cornerRadius(for size: CGFloat) -> CGFloat {
+        min(6, size * 0.4)
+    }
 
     var body: some View {
+        let radius = Self.cornerRadius(for: size)
         HStack(spacing: size * 0.3) {
             ForEach(Array(caps.enumerated()), id: \.offset) { _, cap in
                 Text(cap)
@@ -46,10 +116,14 @@ struct Keycaps: View {
                     .frame(minWidth: size * 1.6)
                     .padding(.horizontal, size * 0.45)
                     .padding(.vertical, size * 0.28)
-                    .background(RoundedRectangle(cornerRadius: size * 0.42, style: .continuous)
+                    .background(RoundedRectangle(cornerRadius: radius, style: .continuous)
                         .fill(Color.primary.opacity(0.07)))
-                    .overlay(RoundedRectangle(cornerRadius: size * 0.42, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+                    .overlay {
+                        if bordered {
+                            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                        }
+                    }
             }
         }
         .accessibilityElement(children: .ignore)
@@ -254,7 +328,7 @@ struct ResultRowSkeleton: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            SkeletonBar(width: ThumbnailView.side, height: ThumbnailView.side, cornerRadius: 6)
+            SkeletonBar(width: ThumbnailView.side, height: ThumbnailView.side, cornerRadius: 5)
             VStack(alignment: .leading, spacing: 5) {
                 SkeletonBar(width: titleWidth, height: 12)
                 SkeletonBar(width: subtitleWidth, height: 10)
@@ -282,7 +356,7 @@ struct GridCellSkeleton: View {
 struct CodeRowSkeleton: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            SkeletonBar(width: 30, height: 30, cornerRadius: 6)
+            SkeletonBar(width: 30, height: 30, cornerRadius: 5)
             VStack(alignment: .leading, spacing: 5) {
                 SkeletonBar(width: 180, height: 12)
                 SkeletonBar(width: 280, height: 10)
@@ -290,7 +364,7 @@ struct CodeRowSkeleton: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 7)
     }
 }
@@ -392,7 +466,7 @@ struct CodePromptView: View {
         VStack(spacing: 10) {
             Image(systemName: FileKind.code.symbol)
                 .font(.system(size: Typography.iconLarge, weight: .medium))
-                .foregroundStyle(Brand.ember)
+                .foregroundStyle(.secondary)
             if isOff {
                 Text("Code search is off")
                     .font(Typography.heading)
@@ -401,7 +475,7 @@ struct CodePromptView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
-                Button("Choose Code Folders…", action: chooseFolders)
+                Button("Choose code folders…", action: chooseFolders)
                     .padding(.top, 4)
             } else {
                 Text("Search your code")
@@ -434,7 +508,7 @@ private struct CodeExampleButton: View {
                 .font(Typography.code)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(Brand.leaf.opacity(hovering ? 0.2 : 0.12)))
+                .background(Capsule().fill(Color.primary.opacity(hovering ? 0.1 : 0.06)))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -447,6 +521,7 @@ struct WeakerMatchesRow: View {
     let count: Int
     let expanded: Bool
     var selected: Bool = false
+    var cornerRadius: CGFloat = 8
     let action: () -> Void
 
     var body: some View {
@@ -455,17 +530,40 @@ struct WeakerMatchesRow: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: Typography.captionSize, weight: .semibold))
                     .rotationEffect(.degrees(expanded ? 90 : 0))
-                Text(expanded ? "Weaker matches" : "\(count) weaker \(count == 1 ? "match" : "matches")")
-                    .font(Typography.captionMedium)
+                Text(expanded ? "Weaker matches" : "\(count.formatted()) weaker \(count == 1 ? "match" : "matches")")
+                    .font(Typography.captionMedium.monospacedDigit())
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-            .rowHover(selected: selected)
+            .rowHover(selected: selected, cornerRadius: cornerRadius)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Shared minus-circle remove button with hover feedback for folder rows.
+struct RemoveIconButton: View {
+    let help: String
+    let accessibilityLabel: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "minus.circle.fill")
+                .font(.system(size: Typography.iconMedium))
+                .foregroundStyle(hovering ? .primary : .secondary)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(hovering ? Color.primary.opacity(0.08) : Color.clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
     }
 }
 
@@ -474,28 +572,24 @@ struct SkippedFolderRow: View {
     let path: String
     let help: String
     var iconSide: CGFloat = 18
+    var iconSlotWidth: CGFloat? = nil
+    var spacing: CGFloat = 8
     let remove: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+        HStack(spacing: spacing) {
+            Image(nsImage: FileIcons.icon(forPath: path))
                 .resizable()
                 .frame(width: iconSide, height: iconSide)
+                .frame(width: iconSlotWidth ?? iconSide, alignment: .center)
             Text(tildePath(path))
                 .font(iconSide <= 16 ? Typography.caption : Typography.body)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
-            Button(action: remove) {
-                Image(systemName: "minus.circle.fill")
-                    .font(.system(size: Typography.iconMedium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(help)
-            .accessibilityLabel("Stop skipping \((path as NSString).lastPathComponent)")
+            RemoveIconButton(help: help,
+                             accessibilityLabel: "Stop skipping \((path as NSString).lastPathComponent)",
+                             action: remove)
         }
     }
 }
@@ -601,6 +695,7 @@ struct ShortcutRecorder: View {
     @State private var hovering = false
 
     var body: some View {
+        let outerRadius = Keycaps.cornerRadius(for: capSize) + 5
         VStack(spacing: 6) {
             Button { setRecording(!recording) } label: {
                 Group {
@@ -608,9 +703,9 @@ struct ShortcutRecorder: View {
                         Text("Press shortcut, Esc to cancel")
                             .foregroundStyle(.secondary)
                     } else if let combo {
-                        Keycaps(caps: combo.caps, size: capSize)
+                        Keycaps(caps: combo.caps, size: capSize, bordered: false)
                     } else {
-                        Text("Set Shortcut")
+                        Text("Set shortcut")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -618,9 +713,9 @@ struct ShortcutRecorder: View {
                 .frame(minWidth: 190, minHeight: capSize * 2.4)
                 .padding(.horizontal, 12)
                 .contentShape(Rectangle())
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .background(RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
                     .fill(Color.primary.opacity(recording ? 0.03 : hovering ? 0.08 : 0.05)))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .overlay(RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
                     .strokeBorder(recording ? Color.accentColor : Color.primary.opacity(0.15),
                                   lineWidth: recording ? 2 : 1))
             }
@@ -675,7 +770,10 @@ private struct KeyCatcher: NSViewRepresentable {
         view.onResign = onResign
         guard view.active != active else { return }
         view.active = active
+        view.activationToken += 1
+        let token = view.activationToken
         DispatchQueue.main.async {
+            guard view.activationToken == token else { return }
             if active {
                 view.window?.makeFirstResponder(view)
             } else if view.window?.firstResponder === view {
@@ -687,6 +785,7 @@ private struct KeyCatcher: NSViewRepresentable {
 
 private final class KeyCatcherView: NSView {
     var active = false
+    var activationToken = 0
     var onKey: (NSEvent) -> Void = { _ in }
     var onResign: () -> Void = {}
     nonisolated(unsafe) private var resignObserver: NSObjectProtocol?
@@ -712,8 +811,16 @@ private final class KeyCatcherView: NSView {
     }
 
     override func resignFirstResponder() -> Bool {
-        if active { DispatchQueue.main.async { [weak self] in self?.onResign() } }
-        return super.resignFirstResponder()
+        let resigning = super.resignFirstResponder()
+        if active, resigning {
+            let token = activationToken
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active, self.activationToken == token,
+                      self.window?.firstResponder !== self else { return }
+                self.onResign()
+            }
+        }
+        return resigning
     }
 
     override func keyDown(with event: NSEvent) {

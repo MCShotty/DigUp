@@ -210,12 +210,26 @@ impl Settings {
     /// Explicit device override to pass in `DIGUP_DEVICE` ("npu", "intel-gpu", "gpu", or "cpu"), or None for
     /// automatic selection.
     pub fn effective_device(&self) -> Option<&str> {
-        match self.device_preference.as_str() {
-            "npu" | "intel-gpu" | "gpu" | "cpu" => Some(self.device_preference.as_str()),
-            "intel_gpu" | "igpu" | "openvino-gpu" | "ov-gpu" => Some("intel-gpu"),
-            "auto" => None,
-            _ if self.processor_only => Some("cpu"),
-            _ => None,
+        let pref = self.device_preference.trim();
+        if pref.eq_ignore_ascii_case("npu") {
+            Some("npu")
+        } else if pref.eq_ignore_ascii_case("intel-gpu")
+            || pref.eq_ignore_ascii_case("intel_gpu")
+            || pref.eq_ignore_ascii_case("igpu")
+            || pref.eq_ignore_ascii_case("openvino-gpu")
+            || pref.eq_ignore_ascii_case("ov-gpu")
+        {
+            Some("intel-gpu")
+        } else if pref.eq_ignore_ascii_case("gpu") {
+            Some("gpu")
+        } else if pref.eq_ignore_ascii_case("cpu") {
+            Some("cpu")
+        } else if pref.eq_ignore_ascii_case("auto") {
+            None
+        } else if self.processor_only {
+            Some("cpu")
+        } else {
+            None
         }
     }
 
@@ -262,6 +276,20 @@ mod tests {
 
         settings.device_preference = "auto".into();
         assert_eq!(settings.effective_device(), None);
+
+        settings.device_preference = "NPU".into();
+        assert_eq!(settings.effective_device(), Some("npu"));
+
+        settings.device_preference = "  Intel-GPU ".into();
+        assert_eq!(settings.effective_device(), Some("intel-gpu"));
+
+        settings.processor_only = true;
+        settings.device_preference = "Auto".into();
+        assert_eq!(settings.effective_device(), None);
+
+        settings.processor_only = false;
+        settings.device_preference = "CPU".into();
+        assert_eq!(settings.effective_device(), Some("cpu"));
     }
 
     #[test]

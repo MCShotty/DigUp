@@ -241,7 +241,10 @@ final class AppController {
     /// Nil when `combo` is now the hotkey, else why it can't be.
     func setHotkey(_ combo: KeyCombo) -> String? {
         if let conflict = combo.systemConflict { return conflict }
-        guard hotkeys.register(combo) else { return "Another app is using \(combo.display)" }
+        guard hotkeys.register(combo) else {
+            model.hotkey = hotkeys.combo
+            return "Another app is using \(combo.display)"
+        }
         AppSettings.save(hotkey: combo.spec)
         model.settings.hotkey = combo.spec
         model.hotkey = combo
@@ -264,20 +267,39 @@ final class AppController {
     // MARK: Login item
 
     var launchesAtLogin: Bool { SMAppService.mainApp.status == .enabled }
+    var loginItemRequiresApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
+
+    func openLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 
     /// Dev builds (anywhere but /Applications) don't suggest it, so trying a build never adds a login item.
     var suggestsLaunchAtLogin: Bool { Bundle.main.bundlePath.hasPrefix("/Applications/") }
 
     /// Nil when done, else why it failed.
     func setLaunchAtLogin(_ on: Bool) -> String? {
-        guard on != launchesAtLogin else { return nil }
+        let status = SMAppService.mainApp.status
+        if on, status == .enabled { return nil }
+        if !on, status == .notRegistered { return nil }
         do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if on {
+                try SMAppService.mainApp.register()
+                if SMAppService.mainApp.status == .requiresApproval {
+                    log("login item: requires approval in System Settings")
+                    return "Allow DigUp in System Settings → General → Login Items."
+                }
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
             log("login item: \(on ? "on" : "off")")
             return nil
         } catch {
             log("login item: \(error)")
-            return error.localizedDescription
+            return on
+                ? "Couldn't turn on Open at Login. Check System Settings → General → Login Items."
+                : "Couldn't turn off Open at Login. Manage it in System Settings → General → Login Items."
         }
     }
 
@@ -334,6 +356,7 @@ final class AppController {
         guard !hasVisibleUI else { return }
         Thumbnails.shared.clear()
         Previews.shared.clear()
+        FileIcons.clear()
     }
 
     /// A window closed: the Dock icon goes once no normal window (including Sparkle or About) is left.

@@ -33,6 +33,15 @@ enum Estimates {
     /// Estimates each folder in turn, leaving out what's skipped, calling `update` (on the main actor) as each one
     /// arrives. `code`: what code search would read there (`digup estimate --code`). Returns the helper, for stopping it
     /// when nothing wants its answers any more (it ends by itself when the app does).
+    /// Registry of active estimate coordinators so explicit cancellation is distinguished from unexpected signal crashes.
+    private nonisolated static let registry = EstimateCoordinatorRegistry()
+
+    /// Cancels an active estimate helper so remaining folders are not reported as crashed.
+    nonisolated static func cancel(_ process: Process) {
+        registry.take(for: process)?.markCancelled()
+        if process.isRunning { process.terminate() }
+    }
+
     @discardableResult
     static func run(_ folders: [URL], excluded: [URL] = [], types: [String] = [], code: Bool = false,
                     update: @escaping @MainActor @Sendable (FolderEstimate) -> Void) -> Process? {
@@ -49,7 +58,8 @@ enum Estimates {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         let paths = folders.map(\.path)
-        let coordinator = EstimateStreamCoordinator(paths: paths, update: update)
+        let coordinator = EstimateStreamCoordinator(paths: paths, process: process, update: update)
+        registry.set(coordinator, for: process)
         output.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -69,6 +79,7 @@ enum Estimates {
         do {
             try process.run()
         } catch {
+            registry.take(for: process)
             output.fileHandleForReading.readabilityHandler = nil
             process.terminationHandler = nil
             try? output.fileHandleForReading.close()
@@ -81,6 +92,10 @@ enum Estimates {
             return nil
         }
         return process
+    }
+
+    fileprivate nonisolated static func unregister(_ key: ObjectIdentifier) {
+        registry.remove(key)
     }
 
     fileprivate nonisolated static func decode(_ line: Data) -> FolderEstimate? {
@@ -106,20 +121,50 @@ enum Estimates {
     }
 }
 
+private nonisolated final class EstimateCoordinatorRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [ObjectIdentifier: EstimateStreamCoordinator] = [:]
+
+    func set(_ coordinator: EstimateStreamCoordinator, for process: Process) {
+        lock.withLock { entries[ObjectIdentifier(process)] = coordinator }
+    }
+
+    @discardableResult
+    func take(for process: Process) -> EstimateStreamCoordinator? {
+        lock.withLock { entries.removeValue(forKey: ObjectIdentifier(process)) }
+    }
+
+    func remove(_ key: ObjectIdentifier) {
+        lock.withLock { entries.removeValue(forKey: key) }
+    }
+}
+
 /// Serializes stdout reads, EOF draining, and process termination so final JSON lines are never lost to a race.
 private nonisolated final class EstimateStreamCoordinator: @unchecked Sendable {
     private let queue = DispatchQueue(label: "DigUp.estimate.stream", qos: .userInitiated)
     private let paths: [String]
+    private let processKey: ObjectIdentifier
     private let update: @MainActor @Sendable (FolderEstimate) -> Void
     private let lines = LineBuffer()
+    private let cancelLock = NSLock()
+    private var cancelled = false
     private var reported = Set<String>()
     private var eofReached = false
     private var exitInfo: (status: Int32, bySignal: Bool)?
     private var finalized = false
 
-    init(paths: [String], update: @escaping @MainActor @Sendable (FolderEstimate) -> Void) {
+    init(paths: [String], process: Process, update: @escaping @MainActor @Sendable (FolderEstimate) -> Void) {
         self.paths = paths
+        self.processKey = ObjectIdentifier(process)
         self.update = update
+    }
+
+    func markCancelled() {
+        cancelLock.withLock { cancelled = true }
+    }
+
+    private var isCancelled: Bool {
+        cancelLock.withLock { cancelled }
     }
 
     func receive(_ data: Data) {
@@ -156,7 +201,7 @@ private nonisolated final class EstimateStreamCoordinator: @unchecked Sendable {
     }
 
     private func emit(_ line: Data) {
-        guard let estimate = Estimates.decode(line) else { return }
+        guard !isCancelled, let estimate = Estimates.decode(line) else { return }
         reported.insert(estimate.folder)
         let update = self.update
         DispatchQueue.main.async { MainActor.assumeIsolated { update(estimate) } }
@@ -165,9 +210,11 @@ private nonisolated final class EstimateStreamCoordinator: @unchecked Sendable {
     private func finalizeIfReady() {
         guard !finalized, eofReached, let exitInfo else { return }
         finalized = true
+        Estimates.unregister(processKey)
         let left = paths.filter { !reported.contains($0) }
-        guard !left.isEmpty, !exitInfo.bySignal else { return }
-        log("estimate: the helper stopped (\(exitInfo.status)) before \(left.count) folders")
+        guard !left.isEmpty, !isCancelled else { return }
+        let how = exitInfo.bySignal ? "signal \(exitInfo.status)" : "exit \(exitInfo.status)"
+        log("estimate: the helper stopped (\(how)) before \(left.count) folders")
         let update = self.update
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
@@ -209,22 +256,24 @@ nonisolated final class LineBuffer: @unchecked Sendable {
 
 /// "~8 s", "~2 min", or "< 1 s" for a few short files.
 nonisolated func approximately(_ seconds: Double) -> String {
-    seconds < 0.5 ? "< 1 s" : "~\(roughDuration(seconds))"
+    seconds < 1 ? "< 1 s" : "~\(roughDuration(seconds))"
 }
 
-/// "8 s", "2 min", "1.5 h": the precision an estimate deserves.
+/// "< 1 s", "8 s", "2 min", "1.5 h": the precision an estimate deserves.
 nonisolated func roughDuration(_ seconds: Double) -> String {
+    guard seconds.isFinite else { return "< 1 s" }
     switch seconds {
-    case ..<90: "\(Int(seconds.rounded())) s"
-    case ..<5400: "\(Int((seconds / 60).rounded())) min"
-    default: String(format: "%.1f h", seconds / 3600)
+    case ..<1: return "< 1 s"
+    case ..<90: return "\(Int(seconds.rounded())) s"
+    case ..<5400: return "\(Int((seconds / 60).rounded())) min"
+    default: return String(format: "%.1f h", seconds / 3600)
     }
 }
 
-/// "40 MB", "1.2 GB": the precision an estimate of an index's size deserves.
-nonisolated func roughBytes(_ bytes: Double) -> String {
-    let formatter = ByteCountFormatter()
-    formatter.countStyle = .file
-    formatter.allowedUnits = bytes < 1_000_000 ? [.useKB] : bytes < 1_000_000_000 ? [.useMB] : [.useGB]
-    return formatter.string(fromByteCount: Int64(bytes < 10_000_000 ? bytes : (bytes / 1_000_000).rounded() * 1_000_000))
+/// "40 MB", "1.2 GB": rounded to match `bytes(_:)` consistently.
+nonisolated func roughBytes(_ count: Double) -> String {
+    let clamped = max(0, count.isFinite ? count : 0)
+    let rounded: Int64 = clamped < 10_000_000 ? Int64(clamped.rounded())
+        : Int64((clamped / 1_000_000).rounded() * 1_000_000)
+    return bytes(rounded)
 }

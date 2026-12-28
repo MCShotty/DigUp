@@ -73,8 +73,14 @@
     var key = "digup-stars", cached = null;
     try { cached = JSON.parse(window.sessionStorage.getItem(key) || "null"); } catch (e) {}
     var show = function (n) {
+      if (!n || n <= 0) return;
       var text = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n);
-      stars.forEach(function (el) { el.textContent = text; });
+      stars.forEach(function (el) {
+        el.textContent = text;
+        el.hidden = false;
+        var link = el.closest(".gh");
+        if (link) link.setAttribute("aria-label", "DigUp on GitHub, " + n + (n === 1 ? " star" : " stars"));
+      });
     };
     if (cached && Date.now() - cached.t < 3600 * 1000) show(cached.n);
     else fetch("https://api.github.com/repos/" + CFG.repo, { headers: { Accept: "application/vnd.github+json" } })
@@ -96,12 +102,14 @@
 
   /* ---------------------------------------------------------------- tabs: one choice of system for the whole site */
   var SYSTEMS = ["mac", "windows", "linux"];
+  var tabGroups = [];
   function selectTab(group, name, remember) {
     var tabs = $$(":scope > .tab", group);
     var buttons = $$(":scope > .tab-list > button", group);
     tabs.forEach(function (tab, i) {
       var on = tab.getAttribute("data-tab") === name;
       tab.hidden = !on;
+      tab.tabIndex = on ? 0 : -1;
       buttons[i].setAttribute("aria-selected", on ? "true" : "false");
       buttons[i].tabIndex = on ? 0 : -1;
     });
@@ -126,7 +134,6 @@
       button.textContent = tab.getAttribute("aria-label");
       button.setAttribute("role", "tab");
       button.id = id + "-tab";
-      button.setAttribute("aria-controls", id);
       tab.setAttribute("role", "tabpanel");
       if (!tab.id) tab.id = id;
       button.setAttribute("aria-controls", tab.id);
@@ -144,19 +151,75 @@
     group.insertBefore(list, tabs[0]);
     group.classList.add("ready");
     var names = tabs.map(function (t) { return t.getAttribute("data-tab"); });
+    tabGroups.push({ group: group, names: names });
     var hash = window.location.hash.slice(1);
     var saved = store("digup-system");
     var pick = names.indexOf(hash) >= 0 ? hash : names.indexOf(saved) >= 0 ? saved : names.indexOf(os) >= 0 ? os : names[0];
     selectTab(group, pick, false);
   });
+  if (tabGroups.length) {
+    window.addEventListener("hashchange", function () {
+      var hash = window.location.hash.slice(1);
+      if (!hash) return;
+      tabGroups.forEach(function (entry) {
+        if (entry.names.indexOf(hash) >= 0) selectTab(entry.group, hash, false);
+      });
+    });
+  }
 
   /* ---------------------------------------------------------------- copy buttons */
+  function setCopyIcon(button, id) {
+    var use = $("use", button);
+    if (use) use.setAttribute("href", "#i-" + id);
+  }
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
   function copy(text, button) {
-    var done = function () {
-      button.classList.add("done");
-      setTimeout(function () { button.classList.remove("done"); }, 1400);
+    var origLabel = button.getAttribute("data-orig-label") || button.getAttribute("aria-label") || "Copy";
+    button.setAttribute("data-orig-label", origLabel);
+    var reset = function () {
+      clearTimeout(button._copyTimer);
+      button._copyTimer = setTimeout(function () {
+        button.classList.remove("done", "copy-error");
+        button.setAttribute("aria-label", origLabel);
+        button.removeAttribute("title");
+        setCopyIcon(button, "copy");
+      }, 1600);
     };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () {});
+    var done = function () {
+      button.classList.remove("copy-error");
+      button.classList.add("done");
+      button.setAttribute("aria-label", "Copied");
+      button.title = "Copied";
+      setCopyIcon(button, "check");
+      reset();
+    };
+    var fail = function () {
+      button.classList.remove("done");
+      button.classList.add("copy-error");
+      button.setAttribute("aria-label", "Couldn't copy");
+      button.title = "Couldn't copy — select and copy manually";
+      setCopyIcon(button, "warn");
+      reset();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { if (fallbackCopy(text)) done(); else fail(); });
+    } else if (fallbackCopy(text)) {
+      done();
+    } else {
+      fail();
+    }
   }
   $$(".prose pre").forEach(function (pre) {
     var button = document.createElement("button");
@@ -220,7 +283,7 @@
     var chips = $$("[data-scene-chip]");
     var query = $("[data-query]", demo);
     var caption = $("[data-caption]");
-    var index = 0, timer = null, typing = null, userTook = false, visible = true, step = 0;
+    var index = 0, timer = null, typing = null, userTook = false, inView = true, visible = true, step = 0;
     var later = function (fn, ms) { clearTimeout(timer); timer = setTimeout(fn, ms); };
     var captionFor = function (id) { var t = $("template[data-caption-for='" + id + "']"); return t ? t.innerHTML.trim() : ""; };
 
@@ -242,11 +305,18 @@
       var scene = scenes[index];
       var id = scene.getAttribute("data-scene");
       var queries = JSON.parse(scene.getAttribute("data-queries"));
-      chips.forEach(function (chip) { chip.setAttribute("aria-selected", chip.getAttribute("data-scene-chip") === id ? "true" : "false"); });
+      chips.forEach(function (chip) {
+        var on = chip.getAttribute("data-scene-chip") === id;
+        chip.setAttribute("aria-selected", on ? "true" : "false");
+        chip.tabIndex = on ? 0 : -1;
+      });
       if (caption) caption.textContent = captionFor(id);
       var reveal = function () {
-        scenes.forEach(function (s) { s.hidden = s !== scene; s.classList.remove("showing"); });
-        if (animate && !reduceMotion) { void scene.offsetWidth; scene.classList.add("showing"); }
+        scenes.forEach(function (s) {
+          var on = s === scene;
+          s.hidden = !on;
+          s.tabIndex = on ? 0 : -1;
+        });
         if (queries.length > 1) cycleQueries(queries);
         else if (!userTook) later(function () { if (visible) show(index + 1, true); }, 4200);
       };
@@ -260,8 +330,20 @@
       }, 2000);
     };
 
+    var syncVisible = function () {
+      var was = visible;
+      visible = inView && document.visibilityState === "visible";
+      if (visible && !was && !userTook) later(function () { if (visible) show(index + 1, true); }, 1500);
+      else if (!visible) { clearTimeout(timer); clearInterval(typing); }
+    };
+
     chips.forEach(function (chip, i) {
-      chip.addEventListener("click", function () { userTook = true; clearTimeout(timer); show(i, true); });
+      chip.addEventListener("click", function () {
+        userTook = true;
+        if (caption) caption.setAttribute("aria-live", "polite");
+        clearTimeout(timer);
+        show(i, true);
+      });
       chip.addEventListener("keydown", function (e) {
         if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
         var next = (i + (e.key === "ArrowRight" ? 1 : chips.length - 1)) % chips.length;
@@ -271,11 +353,10 @@
     });
     if ("IntersectionObserver" in window && !reduceMotion) {
       new IntersectionObserver(function (entries) {
-        var was = visible;
-        visible = entries[0].isIntersecting && !document.hidden;
-        if (visible && !was && !userTook) later(function () { show(index + 1, true); }, 1500);
+        inView = entries[0].isIntersecting;
+        syncVisible();
       }, { threshold: 0.35 }).observe(demo);
-      document.addEventListener("visibilitychange", function () { if (document.hidden) visible = false; });
+      document.addEventListener("visibilitychange", syncVisible);
       later(function () { if (visible) show(1, true); }, 4500);
     }
   }
@@ -316,8 +397,8 @@
     videoDialog.addEventListener("close", function () { demoVideo.pause(); });
   }
 
-  /* ---------------------------------------------------------------- one space: real vectors of the demo files; a
-     search drops into the space among what it finds, with lines to its best matches and their cosine similarity */
+  /* ---------------------------------------------------------------- one space: real points of the demo files; a
+     search lands among what it finds, with lines to its closest matches and their match score */
   var space = $("[data-space]");
   var spaceData = $("#space-data");
   if (space && spaceData) {
@@ -328,21 +409,21 @@
     var cardsBox = $("[data-space-cards]", space), spaceList = $("[data-space-results]", space);
     var labels = $$(".space-label", space);
     var spaceChips = $$("[data-space-chip]", space);
-    var spaceAt = 0, started = false, typingTimer = null, frame = 0;
+    var spaceAt = 0, typingTimer = null, frame = 0;
     var card = function (c) {
       var media = "";
-      if (c.src) media = '<img src="' + c.src + '" alt="" loading="lazy">' + (c.at ? '<span class="sc-at">' + escapeHtml(c.at) + "</span>" : "");
+      if (c.src) media = '<img src="' + escapeHtml(c.src) + '" alt="" loading="lazy">' + (c.at ? '<span class="sc-at">' + escapeHtml(c.at) + "</span>" : "");
       else if (c.peaks) media = '<span class="sc-wave">' + c.peaks.map(function (h) { return '<i style="height:' + Math.round(h * 100) + '%"></i>'; }).join("") + "</span>" + (c.at ? '<span class="sc-at">' + escapeHtml(c.at) + "</span>" : "");
       else if (c.excerpt) media = '<span class="sc-text" dir="auto">' + escapeHtml(c.excerpt) + "</span>";
       var page = c.at && c.at.indexOf("p.") === 0 ? " sc-page" : "";
-      return '<div class="space-card" style="left:' + c.x + "%;top:" + c.y + '%"><div class="sc-media sc-' + c.kind + page + '">' + media +
-        '</div><p class="sc-foot"><span class="sc-role">' + escapeHtml(c.role) + '</span><span class="sc-cos" title="cosine similarity">' +
-        c.cos.toFixed(2) + '</span></p><p class="sc-name" dir="auto">' + escapeHtml(c.name) + "</p></div>";
+      return '<div class="space-card" style="left:' + Number(c.x) + "%;top:" + Number(c.y) + '%"><div class="sc-media sc-' + escapeHtml(c.kind) + page + '">' + media +
+        '</div><p class="sc-foot"><span class="sc-role">' + escapeHtml(c.role) + '</span><span class="sc-cos" title="match score (how closely the meanings align)">' +
+        Number(c.cos).toFixed(2) + '</span></p><p class="sc-name" dir="auto">' + escapeHtml(c.name) + "</p></div>";
     };
     // From the map as drawn: a dashed lead from each match to its card, and the names that a card or the search covers.
     var arrange = function () {
       var s = data.searches[spaceAt], W = plane.clientWidth, H = plane.clientHeight;
-      if (!started || !W || !H) return;
+      if (!W || !H) return;
       var qx = s.x / 100 * W, qy = s.y / 100 * H;
       var covered = [[qx - 24, qy - 24, qx + 24, qy + 24]];
       leads.innerHTML = $$(".space-card", cardsBox).map(function (el, j) {
@@ -359,32 +440,31 @@
         l.classList.toggle("hide", w > 0 && covered.some(function (b) { return x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]; }));
       });
     };
-    var showSearch = function (n) {
+    var showSearch = function (n, animate) {
       var s = data.searches[n];
       spaceAt = n;
-      started = true;
-      spaceChips.forEach(function (c, i) { c.setAttribute("aria-selected", i === n ? "true" : "false"); });
+      spaceChips.forEach(function (c, i) {
+        c.setAttribute("aria-selected", i === n ? "true" : "false");
+        c.tabIndex = i === n ? 0 : -1;
+      });
+      plane.setAttribute("aria-labelledby", "space-tab-" + n);
       [qPoint, qGlow].forEach(function (el) { el.style.left = s.x + "%"; el.style.top = s.y + "%"; });
       var x1 = s.x * 16, y1 = s.y * 9;
       lines.innerHTML = s.cards.map(function (c) {
         var x2 = c.px * 16, y2 = c.py * 9;
-        return '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) +
-          '" style="--len:' + Math.hypot(x2 - x1, y2 - y1).toFixed(1) + '"/>';
+        return '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '"/>';
       }).join("");
       hits.innerHTML = s.cards.map(function (c) {
-        return '<circle class="k-' + data.points[c.i].k + '" cx="' + (c.px * 16).toFixed(1) + '" cy="' + (c.py * 9).toFixed(1) + '" r="5.6"/>';
+        return '<circle class="k-' + escapeHtml(data.points[c.i].k) + '" cx="' + (c.px * 16).toFixed(1) + '" cy="' + (c.py * 9).toFixed(1) + '" r="5.6"/>';
       }).join("");
       cardsBox.innerHTML = s.cards.map(card).join("");
       spaceList.innerHTML = s.cards.map(function (c) {
         return '<li><span class="sr-role">' + escapeHtml(c.role) + '</span> <span class="sr-name" dir="auto">' + escapeHtml(c.name) +
-          '</span> <span class="sr-cos">' + c.cos.toFixed(2) + "</span></li>";
+          '</span> <span class="sr-cos">' + Number(c.cos).toFixed(2) + "</span></li>";
       }).join("");
       arrange();
-      space.classList.remove("settled");
-      void space.offsetWidth;
-      space.classList.add("settled");
       clearInterval(typingTimer);
-      if (reduceMotion) { qText.textContent = s.q; return; }
+      if (!animate || reduceMotion) { qText.textContent = s.q; return; }
       var chars = Array.from(s.q), k = 0;
       qText.textContent = "";
       typingTimer = setInterval(function () {
@@ -394,27 +474,16 @@
       }, 28);
     };
     spaceChips.forEach(function (chip, i) {
-      chip.addEventListener("click", function () { showSearch(i); });
+      chip.addEventListener("click", function () { showSearch(i, true); });
       chip.addEventListener("keydown", function (e) {
         if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
         var next = (i + (e.key === "ArrowRight" ? 1 : spaceChips.length - 1)) % spaceChips.length;
         spaceChips[next].focus();
-        showSearch(next);
+        showSearch(next, true);
       });
     });
-    // The first search is typed and drops in from the search field when the map comes into view, as in the video.
-    if (!reduceMotion && "IntersectionObserver" in window) {
-      [qPoint, qGlow].forEach(function (el) { el.style.left = "50%"; el.style.top = "9%"; });
-      qText.textContent = "";
-      var seen = new IntersectionObserver(function (entries) {
-        if (!entries.some(function (e) { return e.isIntersecting; })) return;
-        seen.disconnect();
-        if (!started) showSearch(0);
-      }, { threshold: 0.4 });
-      seen.observe(plane);
-    } else {
-      showSearch(0);
-    }
+    // Render the first search immediately at full visibility without waiting for scroll reveal.
+    showSearch(0, false);
     window.addEventListener("resize", function () { cancelAnimationFrame(frame); frame = requestAnimationFrame(arrange); });
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(arrange);
   }
@@ -423,6 +492,7 @@
   var finder = $("[data-finder]");
   if (!finder || !finder.showModal) {
     $$("[data-search-open]").forEach(function (b) { b.hidden = true; });
+    $$(".no-js-only").forEach(function (el) { el.style.display = "inline-flex"; });
     return;
   }
   var input = $("#finder-input", finder);
@@ -467,12 +537,21 @@
 
   var load = function () {
     if (records) return Promise.resolve(records);
-    if (!loading) loading = fetch(CFG.search).then(function (r) { return r.json(); }).then(function (data) {
-      records = data.map(function (r) {
-        return { r: r, t: new Set(tokens(r.t + " " + r.h)), s: new Set(tokens(r.s)), x: new Set(tokens(r.x)), all: norm(r.t + " " + r.h + " " + r.x) };
+    if (!loading) {
+      loading = fetch(CFG.search).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      }).then(function (data) {
+        if (!Array.isArray(data)) throw new Error("Invalid search index");
+        records = data.map(function (r) {
+          return { r: r, t: new Set(tokens(r.t + " " + r.h)), s: new Set(tokens(r.s)), x: new Set(tokens(r.x)), all: norm(r.t + " " + r.h + " " + r.x) };
+        });
+        return records;
+      }).catch(function (err) {
+        loading = null;
+        throw err;
       });
-      return records;
-    });
+    }
     return loading;
   };
   var hasPrefix = function (set, term) {
@@ -541,7 +620,7 @@
       '<p class="fp-where">' + escapeHtml(r.k === "Changelog" ? "Release " + r.t : r.h ? r.t : "") + "</p>" +
       (why ? '<p class="fp-why"><svg class="icon" aria-hidden="true"><use href="#i-find"/></svg>' + escapeHtml(why) + "</p>" : "") +
       '<p class="fp-text">' + mark(excerpt(r.x, item.hits), item.hits) + "</p>" +
-      '<a class="fp-open" href="' + urlOf(r) + '">Open</a>';
+      '<a class="fp-open" href="' + escapeHtml(urlOf(r)) + '">Open</a>';
   };
   var select = function (i, scroll) {
     if (!results.length) return;
@@ -553,9 +632,25 @@
     input.setAttribute("aria-activedescendant", "finder-row-" + selected);
     renderPreview();
   };
+  var showLoadError = function () {
+    results = [];
+    preview.innerHTML = "";
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+    list.innerHTML = '<div class="finder-empty finder-error" role="alert"><p>Couldn\'t load the search index.</p><p>Check your connection or try again.</p>' +
+      '<div><button type="button" class="btn btn-quiet btn-sm" data-finder-retry>Retry</button></div></div>';
+    count.textContent = "Search unavailable";
+    var retry = $("[data-finder-retry]", list);
+    if (retry) retry.addEventListener("click", function () {
+      if (input.value.trim()) run();
+      else load().then(function () { empty(""); }, showLoadError);
+    });
+  };
   var empty = function (q) {
     results = [];
     preview.innerHTML = "";
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
     if (!q) {
       list.innerHTML = '<div class="finder-empty"><p>Describe what you\'re looking for.</p><p>The docs, troubleshooting, questions and changelog are all here. Try one:</p><div class="finder-suggest">' +
         SUGGESTIONS.map(function (s) { return '<button type="button">' + escapeHtml(s) + "</button>"; }).join("") + "</div></div>";
@@ -565,7 +660,7 @@
       count.textContent = "";
     } else {
       list.innerHTML = '<div class="finder-empty"><p>Nothing here matches “' + escapeHtml(q) + '”.</p><p>Try other words, or <a href="https://github.com/' +
-        CFG.repo + "/issues?q=" + encodeURIComponent(q) + '">search the issues on GitHub</a>.</p></div>';
+        escapeHtml(CFG.repo) + "/issues?q=" + encodeURIComponent(q) + '">search the issues on GitHub</a>.</p></div>';
       count.textContent = "No results";
     }
   };
@@ -601,7 +696,7 @@
           results.push(s);
           var name = r.k === "Changelog" ? r.h : r.h || r.t;
           var where = r.k === "Changelog" ? r.t + (r.s ? " · " + r.s : "") : r.h ? r.t : r.s;
-          html += '<a class="finder-row" role="option" id="finder-row-' + n + '" href="' + urlOf(r) + '" aria-selected="false">' +
+          html += '<a class="finder-row" role="option" id="finder-row-' + n + '" href="' + escapeHtml(urlOf(r)) + '" aria-selected="false">' +
             '<span class="row-thumb glyph"><svg class="icon" aria-hidden="true"><use href="#i-' + (KIND_ICON[r.k] || "doc") + '"/></svg></span>' +
             '<span class="row-text"><span class="row-name">' + escapeHtml(name) + '</span><span class="row-where">' + escapeHtml(where || "") + "</span></span></a>";
         });
@@ -612,7 +707,10 @@
         row.addEventListener("click", function () { finder.close(); });
       });
       count.textContent = results.length + (results.length === 1 ? " result" : " results");
+      input.setAttribute("aria-expanded", "true");
       select(0, false);
+    }).catch(function () {
+      if (input.value.trim() === q) showLoadError();
     });
   };
 
@@ -621,11 +719,18 @@
     finder.showModal();
     input.value = text || "";
     input.focus();
-    if (input.value) run(); else empty("");
-    load();
+    if (input.value) run();
+    else {
+      empty("");
+      load().catch(showLoadError);
+    }
   };
   $$("[data-search-open]").forEach(function (b) { b.addEventListener("click", function () { openFinder(); }); });
   $$("[data-finder-close]").forEach(function (b) { b.addEventListener("click", function () { finder.close(); }); });
+  finder.addEventListener("close", function () {
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  });
   finder.addEventListener("click", function (e) { if (e.target === finder) finder.close(); });
   var debounce = null;
   input.addEventListener("input", function () { clearTimeout(debounce); debounce = setTimeout(run, 90); });

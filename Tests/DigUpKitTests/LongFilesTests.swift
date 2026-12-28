@@ -3,7 +3,7 @@ import Testing
 @testable import DigUpKit
 
 /// Long PDFs and documents: the first step in the first pass, the rest in `finishLongFiles`, and what goes with it.
-@Suite final class LongFilesTests {
+@Suite(.serialized) final class LongFilesTests {
     /// In Caches, not the temporary folder: syncing a folder twice needs a path that the crawl reports as it's given,
     /// and the walk reports /private/var/… for /var/… (which no chosen folder in the app is under).
     let folder: URL = {
@@ -334,17 +334,18 @@ import Testing
         final class FailingEmbedder: Embedder {
             let info = WorkerInfo(model: "fail", revision: "0000000", runtime: "test", dtype: "f32",
                                   dim: Vectors.dimension, textOnly: false, loadSeconds: nil)
+            weak var indexer: Indexer?
             var sawActiveFile: String?
             func embedTexts(_ texts: [String]) throws -> [[Float]] {
-                sawActiveFile = Indexer.activeFile?.path
+                sawActiveFile = indexer?.instanceActiveFile?.path
                 return texts.map { _ in Array(repeating: Float.nan, count: Vectors.dimension) }
             }
             func embedImages(_ paths: [String], budget: Int) throws -> [Embedding] {
-                sawActiveFile = Indexer.activeFile?.path
+                sawActiveFile = indexer?.instanceActiveFile?.path
                 return paths.map { _ in Embedding(vector: nil, error: "encoder failed") }
             }
             func embedAudio(_ paths: [String]) throws -> [Embedding] {
-                sawActiveFile = Indexer.activeFile?.path
+                sawActiveFile = indexer?.instanceActiveFile?.path
                 return paths.map { _ in Embedding(vector: nil, error: "audio encoder failed") }
             }
             func close() {}
@@ -355,10 +356,11 @@ import Testing
         let store = try store()
         let embedder = FailingEmbedder()
         let indexer = try Indexer(store: store, options: IndexOptions(), makeEmbedder: { embedder })
+        embedder.indexer = indexer
         _ = try indexer.sync([files])
         let states = try indexer.run()
         #expect(embedder.sawActiveFile == note.path || embedder.sawActiveFile == FolderSelection.realPath(note.path))
-        #expect(Indexer.activeFile == nil)
+        #expect(indexer.instanceActiveFile == nil)
         #expect(states["failed"] == 1)
         #expect(try state(store, note.path).state == "failed")
     }

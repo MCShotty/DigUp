@@ -2888,7 +2888,7 @@ class OpenVINONPUEmbedder:
         try:
             for idx, enc in enumerate(encs):
                 if enc is None:
-                    self._record_stage_error("text_q32")
+                    self._record_stage_error("text_doc")
                     continue
 
                 total_tokens = len(enc.ids) + self._added_specials

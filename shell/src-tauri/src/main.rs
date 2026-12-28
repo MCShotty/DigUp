@@ -323,7 +323,7 @@ struct Shell {
     watchers: Mutex<Watchers>,
     /// Serializes `folders` IPC requests sent to `search-service` so stale updates cannot arrive out of order.
     folders_ipc_lock: tokio::sync::Mutex<()>,
-    /// Previously allowed user folder roots in `asset_protocol_scope`, used to revoke removed paths.
+    /// User folder roots already registered in `asset_protocol_scope` (avoids redundant `allow_directory` calls).
     allowed_asset_roots: Mutex<Vec<String>>,
     /// Monotonic generation counters guarding async watcher rebuilds, folder/code switches, and pause/resume races.
     watch_gen: AtomicU64,
@@ -370,8 +370,10 @@ struct Shell {
     debug_query_sent: AtomicBool,
     /// Quit was chosen: no helper starts again (an index event arriving meanwhile would start the search service).
     quitting: AtomicBool,
-    /// Wakes async background timers (`watch_hours`, `updates::start`) immediately on exit.
+    /// Wakes async background timers (`watch_hours`, `updates::start`) immediately on exit; `timers_gen` guarantees
+    /// superseded timers exit even if `quitting` flips back to `false` during failed-update recovery.
     shutdown_notify: Arc<tokio::sync::Notify>,
+    timers_gen: AtomicU64,
     /// True while Settings or Setup has temporarily unregistered the global shortcut for shortcut recording.
     hotkey_held: AtomicBool,
     /// Serializes `set_device_preference` and `rerun_speed_check` so concurrent switches never interleave.
@@ -1000,49 +1002,125 @@ async fn list_failed_files(
     shell.search.ask(req).await
 }
 
-/// F5: Requeues specific failed files (or all failed files) via `digup retry-failed --json`, clears cached doctor
-/// diagnostics, and triggers indexing immediately.
+const RETRY_PATH_CHUNK_ITEMS: usize = 64;
+const RETRY_PATH_CHUNK_CHARS: usize = 24_000;
+
+/// Splits `paths` into chunks bounded by both `max_items` and estimated CLI length (`--path "<p>"`), always making
+/// forward progress with at least one item per chunk.
+fn chunk_retry_paths(paths: &[String], max_items: usize, max_chars: usize) -> Vec<&[String]> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let cap_items = max_items.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut cur_chars = 0usize;
+    for (idx, path) in paths.iter().enumerate() {
+        // Reserve room for ` --path "..."` quoting overhead on Windows.
+        let item_cost = path.len().saturating_add(12);
+        let count = idx - start;
+        if count > 0 && (count >= cap_items || cur_chars.saturating_add(item_cost) > max_chars) {
+            chunks.push(&paths[start..idx]);
+            start = idx;
+            cur_chars = 0;
+        }
+        cur_chars = cur_chars.saturating_add(item_cost);
+    }
+    chunks.push(&paths[start..]);
+    chunks
+}
+
+fn build_retry_failed_args(
+    is_code: bool,
+    root: Option<&str>,
+    paths: &[String],
+    index_args: &[String],
+) -> Vec<String> {
+    let mut args = vec!["retry-failed".to_string(), "--json".to_string()];
+    if is_code {
+        args.push("--code".to_string());
+    }
+    if let Some(r) = root {
+        args.push("--root".to_string());
+        args.push(r.to_string());
+    }
+    for path in paths {
+        args.push("--path".to_string());
+        args.push(path.clone());
+    }
+    args.extend(index_args.iter().cloned());
+    args
+}
+
+fn normalize_retry_root(root: Option<String>) -> Result<Option<String>, String> {
+    match root {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("Root path cannot be empty.".to_string())
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+/// F5: Requeues specific failed files, all failed files under `root`, or all failed files via `digup retry-failed --json`,
+/// chunking large `paths` lists to stay safely under Windows' 32,767-char `CreateProcessW` command-line limit.
 #[tauri::command]
 async fn retry_failed_files(
     app: AppHandle,
     shell: State<'_, Arc<Shell>>,
     paths: Option<Vec<String>>,
+    root: Option<String>,
     code: Option<bool>,
 ) -> Result<Value, String> {
     let is_code = code == Some(true);
     let helper = shell.options.helper.clone();
     let index_args = shell.index_arguments();
     let env = shell.helper_env();
-    let paths = paths.unwrap_or_default();
+    let root = normalize_retry_root(root)?;
+    let paths: Vec<String> = paths
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
     let reply = tokio::task::spawn_blocking(move || {
-        let mut command = helper::command(&helper);
-        command.arg("retry-failed").arg("--json");
-        if is_code {
-            command.arg("--code");
-        }
-        for path in &paths {
-            command.args(["--path", path]);
-        }
-        command.args(&index_args);
-        command.envs(env);
-        let (status, stdout) = helper::run_with_timeout(command, Duration::from_secs(15))?;
-        let parsed = String::from_utf8_lossy(&stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .last();
-        if !status.success() {
-            let err = parsed
+        let run_batch = |batch_root: Option<&str>, batch_paths: &[String]| -> Result<u64, String> {
+            let mut command = helper::command(&helper);
+            command.args(build_retry_failed_args(is_code, batch_root, batch_paths, &index_args));
+            command.envs(env.iter().cloned());
+            let (status, stdout) = helper::run_with_timeout(command, Duration::from_secs(15))?;
+            let parsed = String::from_utf8_lossy(&stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .last();
+            if !status.success() {
+                let err = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("error").and_then(Value::as_str))
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("retry-failed exited {status}"));
+                return Err(err);
+            }
+            Ok(parsed
                 .as_ref()
-                .and_then(|v| v.get("error").and_then(Value::as_str))
-                .map(String::from)
-                .unwrap_or_else(|| format!("retry-failed exited {status}"));
-            return Err(err);
+                .and_then(|v| v.get("requeued").and_then(Value::as_u64))
+                .unwrap_or(0))
+        };
+
+        let mut total_requeued = 0u64;
+        if paths.is_empty() {
+            total_requeued = run_batch(root.as_deref(), &[])?;
+        } else {
+            let chunks = chunk_retry_paths(&paths, RETRY_PATH_CHUNK_ITEMS, RETRY_PATH_CHUNK_CHARS);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let batch_root = if idx == 0 { root.as_deref() } else { None };
+                total_requeued = total_requeued.saturating_add(run_batch(batch_root, chunk)?);
+            }
         }
-        let requeued = parsed
-            .as_ref()
-            .and_then(|v| v.get("requeued").and_then(Value::as_u64))
-            .unwrap_or(0);
-        Ok(json!({ "ok": true, "requeued": requeued, "code": is_code }))
+        Ok::<Value, String>(json!({ "ok": true, "requeued": total_requeued, "code": is_code }))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -1406,21 +1484,15 @@ fn panel_height(app: AppHandle, height: f64) {
 /// Where the page drew the panel in a window that fills the screen (wayland.rs): only there does it take the pointer.
 #[tauri::command]
 fn panel_area(app: AppHandle, x: f64, y: f64, width: f64, height: f64) {
-    if !(x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite())
-        || x < 0.0
-        || y < 0.0
-        || width <= 0.0
-        || height <= 0.0
-    {
+    let Some(area) = wayland::valid_area_f64(x, y, width, height) else {
         return;
-    }
+    };
     #[cfg(target_os = "linux")]
     if let Some(panel) = panel_window(&app) {
-        let area = (x.floor() as i32, y.floor() as i32, width.ceil() as i32, height.ceil() as i32);
         wayland::set_area(&panel, area);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (app, x, y, width, height);
+    let _ = (app, area);
 }
 
 /// Debug runs: the query the panel types in when it loads (with setup, it comes later as a "debug-query" event).
@@ -1524,15 +1596,17 @@ async fn record_recent_search(
     Ok(value)
 }
 
-/// F4: Removes one recent search (case-insensitively) or clears all when `query` is `None`.
+/// F4: Removes one recent search (optionally scoped by `filter` and `code`) or clears all when `query` is `None`.
 #[tauri::command]
 async fn remove_recent_search(
     app: AppHandle,
     shell: State<'_, Arc<Shell>>,
     query: Option<String>,
+    filter: Option<String>,
+    code: Option<bool>,
 ) -> Result<Value, String> {
     let (_, value) = update_history(&app, shell.inner(), move |history| {
-        let modified = history.remove_recent(query.as_deref());
+        let modified = history.remove_recent(query.as_deref(), filter.as_deref(), code);
         (modified, ())
     })
     .await?;
@@ -1795,12 +1869,10 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         move |event| model_event(&app, event)
     });
     // Previews show files from the chosen folders (and the helper's renders, once it says where the index is).
-    for root in &roots {
+    // Intentionally skip `forbid_directory` for mutable `settings.skipped` (see `asset_roots_to_allow`).
+    let initial_allowed = asset_roots_to_allow(&[], &roots);
+    for root in &initial_allowed {
         let _ = app.asset_protocol_scope().allow_directory(root, true);
-    }
-    let protected = protected_asset_dirs(options.index_folder().as_deref(), apps.icon_cache_dir());
-    for forbid in paths_to_forbid(&[], &roots, &settings.skipped, &protected) {
-        let _ = app.asset_protocol_scope().forbid_directory(&forbid, true);
     }
     let _ = app.asset_protocol_scope().allow_directory(apps.icon_cache_dir(), false);
     let initial_copilot = settings.copilot_key;
@@ -1825,7 +1897,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         watcher_lifecycle: Mutex::new(()),
         watchers: Mutex::new(Watchers::default()),
         folders_ipc_lock: tokio::sync::Mutex::new(()),
-        allowed_asset_roots: Mutex::new(roots),
+        allowed_asset_roots: Mutex::new(initial_allowed),
         watch_gen: AtomicU64::new(0),
         folders_gen: AtomicU64::new(0),
         pause_gen: AtomicU64::new(0),
@@ -1860,6 +1932,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         debug_query_sent: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        timers_gen: AtomicU64::new(0),
         hotkey_held: AtomicBool::new(false),
         reconfig_lock: tokio::sync::Mutex::new(()),
         reconfiguring: AtomicBool::new(false),
@@ -1987,47 +2060,25 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-fn protected_asset_dirs(index_dir: Option<&Path>, icon_cache: &Path) -> Vec<String> {
-    let mut dirs = vec![icon_cache.display().to_string()];
-    if let Some(index) = index_dir {
-        dirs.push(index.join("previews").display().to_string());
-    }
-    dirs
-}
-
-/// Computes paths to revoke from Tauri's `asset_protocol_scope` when folders/skips change, avoiding forbidding any
-/// ancestor of an active root or DigUp's own previews/icon-cache directories (since `forbid_directory` overrides
-/// `allow_directory` permanently for the process).
-fn paths_to_forbid(
-    prev_roots: &[String],
-    cur_roots: &[String],
-    skipped: &[String],
-    protected: &[String],
-) -> Vec<String> {
+/// Computes newly configured roots to add to Tauri's `asset_protocol_scope`.
+///
+/// We intentionally do NOT call `asset_protocol_scope().forbid_directory(...)` for mutable user folder removals or
+/// `skipped` subfolders: Tauri 2's `FsScope::forbid_directory` permanently overrides `allow_directory` for the entire
+/// process lifetime with no un-forbid API, which would leave previews and thumbnails broken if a folder is removed or
+/// skipped and then re-added or un-skipped in the same session. Instead, `tauri.conf.json` starts with `scope: []`,
+/// only explicitly chosen user roots (plus non-recursive `previews` and `icon_cache_dir`) are allowed, CSP blocks
+/// remote scripts/origins, and `search-service` dynamically filters results against current roots and skips.
+fn asset_roots_to_allow(already_allowed: &[String], cur_roots: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let is_safe_to_forbid = |candidate: &str| -> bool {
-        !candidate.is_empty()
-            && !cur_roots
-                .iter()
-                .any(|cur| watcher::path_is_under(cur, candidate) || watcher::path_is_under(candidate, cur))
-            && !protected.iter().any(|p| watcher::path_is_under(p, candidate))
-    };
-    for old in prev_roots {
-        if is_safe_to_forbid(old) && !out.iter().any(|p: &String| watcher::same_path(p, old)) {
-            out.push(old.clone());
+    for root in cur_roots {
+        let trimmed = root.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-    }
-    for skip in skipped {
-        // Skipped folders live under an active root, so only avoid forbidding if an explicit child root or protected
-        // dir sits inside `skip`.
-        let covers_active_root = cur_roots.iter().any(|cur| watcher::path_is_under(cur, skip));
-        let covers_protected = protected.iter().any(|p| watcher::path_is_under(p, skip));
-        if !skip.is_empty()
-            && !covers_active_root
-            && !covers_protected
-            && !out.iter().any(|p: &String| watcher::same_path(p, skip))
-        {
-            out.push(skip.clone());
+        let known = already_allowed.iter().any(|p| watcher::same_path(p, trimmed))
+            || out.iter().any(|p: &String| watcher::same_path(p, trimmed));
+        if !known {
+            out.push(trimmed.to_string());
         }
     }
     out
@@ -2041,13 +2092,14 @@ fn apply_folders(app: &AppHandle) {
         let settings = shell.settings.lock().unwrap();
         (shell.folders_from(&settings), settings.skipped.clone())
     };
-    for folder in &folders {
+    let to_allow = {
+        let mut allowed = shell.allowed_asset_roots.lock().unwrap();
+        let added = asset_roots_to_allow(&allowed, &folders);
+        allowed.extend(added.iter().cloned());
+        added
+    };
+    for folder in &to_allow {
         let _ = app.asset_protocol_scope().allow_directory(folder, true);
-    }
-    let prev_roots = std::mem::replace(&mut *shell.allowed_asset_roots.lock().unwrap(), folders.clone());
-    let protected = protected_asset_dirs(shell.options.index_folder().as_deref(), shell.apps.icon_cache_dir());
-    for forbid in paths_to_forbid(&prev_roots, &folders, &skipped, &protected) {
-        let _ = app.asset_protocol_scope().forbid_directory(&forbid, true);
     }
     shell.apps.refresh_async(folders, skipped);
     // Keep SearchService's launch args up to date so any future idle restart or crash relaunches with current folders.
@@ -2296,6 +2348,7 @@ fn stop_helpers(app: &AppHandle) {
     // so nothing can respawn or leak a watcher during quit or update installation.
     shell.quitting.store(true, Ordering::SeqCst);
     shell.watch_gen.fetch_add(1, Ordering::SeqCst);
+    shell.timers_gen.fetch_add(1, Ordering::SeqCst);
     shell.search.set_quitting(true);
     shell.shutdown_notify.notify_waiters();
     if let Some(tx) = shell.ui_tx.lock().unwrap().take() {
@@ -2845,11 +2898,19 @@ fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(entries) = std::fs::read_dir(path) else { return 0 };
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let entry_path = entry.path();
+        if file_type.is_dir() {
+            total = total.saturating_add(dir_size(&entry_path));
+        } else if file_type.is_file() {
+            if let Ok(meta) = std::fs::symlink_metadata(&entry_path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
         }
     }
     total
@@ -3922,11 +3983,13 @@ impl Drop for ReconfigGuard {
 }
 
 fn normalize_device_preference(device: &str) -> Result<String, String> {
-    match device.trim() {
-        "npu" | "intel-gpu" | "gpu" | "cpu" => Ok(device.trim().to_string()),
+    let trimmed = device.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "npu" | "intel-gpu" | "gpu" | "cpu" => Ok(lower),
         "intel_gpu" | "igpu" | "openvino-gpu" | "ov-gpu" => Ok("intel-gpu".to_string()),
         "" | "auto" => Ok(String::new()),
-        other => Err(format!("unknown device preference: {other}")),
+        _ => Err(format!("unknown device preference: {trimmed}")),
     }
 }
 
@@ -4113,8 +4176,12 @@ fn costs_json_is_fresh(
             {
                 return false;
             }
-            // Machines upgrading from legacy Vulkan-on-Intel-iGPU automatically re-benchmark on OpenVINO/CPU.
-            if !is_macos && recorded_device == "gpu" && !has_vulkan_gpu {
+            // Re-benchmark if a recorded accelerator disappeared (removed, disabled, or inaccessible) or a machine
+            // upgraded from legacy Vulkan-on-Intel-iGPU.
+            if (recorded_device == "npu" && !has_npu)
+                || (recorded_device == "intel-gpu" && !has_intel_gpu)
+                || (!is_macos && recorded_device == "gpu" && !has_vulkan_gpu)
+            {
                 return false;
             }
         }
@@ -4707,6 +4774,7 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
 fn watch_hours(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let app = app.clone();
+    let timer_gen = shell.timers_gen.load(Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         loop {
             if tokio::time::timeout(Duration::from_secs(30), shell.shutdown_notify.notified())
@@ -4715,7 +4783,7 @@ fn watch_hours(app: &AppHandle) {
             {
                 return;
             }
-            if shell.quitting.load(Ordering::SeqCst) {
+            if shell.quitting.load(Ordering::SeqCst) || shell.timers_gen.load(Ordering::SeqCst) != timer_gen {
                 return;
             }
             held_now(&app);
@@ -4735,16 +4803,17 @@ fn held_now(app: &AppHandle) {
             _ => (false, false),
         }
     };
-    if expired_pause {
-        set_paused(app, false, None);
-    }
-
+    // Update `held_until` BEFORE clearing an expired timed pause so `set_paused(false)` never triggers `run_index()`
+    // on the same tick that quiet hours begin.
     let held = {
         let settings = shell.settings.lock().unwrap();
         (settings.index_hours_on && !settings.index_hours.contains(hours::now()))
             .then(|| hours::clock(settings.index_hours.start))
     };
     let before = std::mem::replace(&mut shell.status.lock().unwrap().held_until, held.clone());
+    if expired_pause {
+        set_paused(app, false, None);
+    }
     if before == held {
         if ticking_pause {
             changed(app);
@@ -5759,6 +5828,33 @@ mod tests {
         assert!(!super::costs_json_is_fresh(&legacy_intel_vk, None, false, true, false, false));
         // On a machine WITH an NVIDIA/AMD Vulkan GPU, `device: "gpu"` stays fresh.
         assert!(super::costs_json_is_fresh(&legacy_intel_vk, None, false, true, true, false));
+
+        // Disappeared NPU or Intel GPU in auto mode forces re-benchmark.
+        let recorded_npu = json!({
+            "speed": {
+                "device": "npu",
+                "kinds": {"image": 1.5},
+                "checks": 2,
+                "forced": false,
+                "npuChecked": true,
+                "npuRuntime": super::EXPECTED_OPENVINO_RUNTIME
+            }
+        });
+        assert!(super::costs_json_is_fresh(&recorded_npu, None, true, false, false, false));
+        assert!(!super::costs_json_is_fresh(&recorded_npu, None, false, false, false, false));
+
+        let recorded_igpu = json!({
+            "speed": {
+                "device": "intel-gpu",
+                "kinds": {"image": 1.5},
+                "checks": 2,
+                "forced": false,
+                "intelGpuChecked": true,
+                "intelGpuRuntime": super::EXPECTED_OPENVINO_RUNTIME
+            }
+        });
+        assert!(super::costs_json_is_fresh(&recorded_igpu, None, false, true, false, false));
+        assert!(!super::costs_json_is_fresh(&recorded_igpu, None, false, false, false, false));
     }
 
     #[test]
@@ -5766,6 +5862,10 @@ mod tests {
         assert_eq!(super::normalize_device_preference("intel-gpu").unwrap(), "intel-gpu");
         assert_eq!(super::normalize_device_preference("igpu").unwrap(), "intel-gpu");
         assert_eq!(super::normalize_device_preference("auto").unwrap(), "");
+        assert_eq!(super::normalize_device_preference("NPU").unwrap(), "npu");
+        assert_eq!(super::normalize_device_preference("Auto").unwrap(), "");
+        assert_eq!(super::normalize_device_preference("  CPU  ").unwrap(), "cpu");
+        assert_eq!(super::normalize_device_preference("Intel-GPU").unwrap(), "intel-gpu");
         assert!(super::normalize_device_preference("tpu").is_err());
 
         assert_eq!(super::active_backend_for(Some("intel-gpu"), "auto", false, true, false, false), "openvino");
@@ -5823,20 +5923,63 @@ mod tests {
     }
 
     #[test]
-    fn paths_to_forbid_revokes_removed_and_skipped_without_forbidding_active_ancestors() {
-        let prev = vec!["/home/me/Docs".into(), "/home/me/Photos".into(), "/home/me".into()];
-        let cur = vec!["/home/me/Docs".into()];
-        let skipped = vec!["/home/me/Docs/Private".into(), "/home/me/Cache".into()];
-        let protected = vec!["/home/me/Cache/app-icons".into()];
-        let forbid = super::paths_to_forbid(&prev, &cur, &skipped, &protected);
-        // `/home/me/Photos` removed -> forbidden.
-        assert!(forbid.iter().any(|p| p == "/home/me/Photos"));
-        // `/home/me/Docs/Private` skipped -> forbidden.
-        assert!(forbid.iter().any(|p| p == "/home/me/Docs/Private"));
-        // `/home/me` is an ancestor of active `/home/me/Docs` -> MUST NOT be forbidden.
-        assert!(!forbid.iter().any(|p| p == "/home/me"));
-        // `/home/me/Cache` covers protected `app-icons` -> MUST NOT be forbidden.
-        assert!(!forbid.iter().any(|p| p == "/home/me/Cache"));
+    fn asset_roots_to_allow_deduplicates_and_permits_readded_folders() {
+        let already = vec!["/home/me/Docs".into()];
+        let cur = vec!["/home/me/Docs".into(), "/home/me/Photos".into(), "".into(), "/home/me/Photos/".into()];
+        let added = super::asset_roots_to_allow(&already, &cur);
+        assert_eq!(added, vec!["/home/me/Photos"]);
+    }
+
+    #[test]
+    fn retry_failed_chunks_and_root_args_stay_bounded() {
+        let paths: Vec<String> = (0..130).map(|i| format!("/docs/file-{i}.pdf")).collect();
+        let chunks = super::chunk_retry_paths(&paths, super::RETRY_PATH_CHUNK_ITEMS, super::RETRY_PATH_CHUNK_CHARS);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 64);
+        assert_eq!(chunks[1].len(), 64);
+        assert_eq!(chunks[2].len(), 2);
+
+        let long_paths: Vec<String> = (0..4).map(|i| format!("/docs/{i}/{}", "a".repeat(200))).collect();
+        let char_chunks = super::chunk_retry_paths(&long_paths, 64, 450);
+        assert_eq!(char_chunks.len(), 2);
+
+        let args = super::build_retry_failed_args(
+            true,
+            Some("/docs/root"),
+            &["/docs/root/a.rs".into()],
+            &["--index".into(), "/idx".into()],
+        );
+        assert_eq!(
+            args,
+            vec!["retry-failed", "--json", "--code", "--root", "/docs/root", "--path", "/docs/root/a.rs", "--index", "/idx"]
+        );
+
+        assert_eq!(super::normalize_retry_root(None), Ok(None));
+        assert_eq!(super::normalize_retry_root(Some("  /docs/root  ".into())), Ok(Some("/docs/root".into())));
+        assert_eq!(super::normalize_retry_root(Some("".into())), Err("Root path cannot be empty.".into()));
+        assert_eq!(super::normalize_retry_root(Some("   \t ".into())), Err("Root path cannot be empty.".into()));
+    }
+
+    #[test]
+    fn panel_area_validation_rejects_saturating_floats() {
+        assert_eq!(super::wayland::valid_area_f64(10.2, 20.8, 300.1, 400.9), Some((10, 20, 301, 401)));
+        assert_eq!(super::wayland::valid_area_f64(0.0, 0.0, 1e20, 100.0), None);
+        assert_eq!(super::wayland::valid_area_f64(f64::NAN, 0.0, 100.0, 100.0), None);
+        assert_eq!(super::wayland::valid_area_f64(-1.0, 0.0, 100.0, 100.0), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_skips_symlink_cycles() {
+        let dir = std::env::temp_dir().join(format!("digup-dirsize-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.bin"), b"12345").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real.bin"), dir.join("alias.bin")).unwrap();
+
+        assert_eq!(super::dir_size(&dir), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,25 +22,6 @@ const GROUP_OF = { app: "Apps", setting: "Windows Settings", screenshot: "Screen
 const KIND_TITLE = { app: "App", setting: "Windows Setting", screenshot: "Screenshot", image: "Image", pdf: "PDF",
                      doc: "Document", audio: "Audio", video: "Video", code: "Code" };
 
-/// Splits a hotkey label ("Ctrl+Shift+Space", "Ctrl++", "⇧⌘Space", "⇧⌘+") into keycap parts
-/// without dropping a literal "+" key.
-function splitHotkey(hotkey) {
-  const raw = String(hotkey || "").trim();
-  if (!raw) return [];
-  if (/^[⌃⌥⇧⌘]/.test(raw)) {
-    const signs = [...raw.replace(/[^⌃⌥⇧⌘]/g, "")];
-    const key = raw.replace(/[⌃⌥⇧⌘]/g, "");
-    return [...signs, ...(key ? [key] : [])];
-  }
-  if (!raw.includes("+")) return [raw];
-  if (raw === "+") return ["+"];
-  const trailingPlus = /\+\s*\+$/.test(raw);
-  const body = trailingPlus ? raw.replace(/\+\s*\+$/, "") : raw;
-  const parts = body.split("+").map((part) => part.trim()).filter(Boolean);
-  if (trailingPlus) parts.push("+");
-  return parts;
-}
-
 /// Action-naming label for opening a search result (keeps "Open p. N" for scrubbed/matched PDF pages > 1).
 function openLabelOf(hit, pdfPage = 1) {
   if (!hit) return "Open file";
@@ -280,15 +261,6 @@ function dateOf(seconds) {
   const date = new Date(value * 1000);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-}
-
-/// Sizes the way file managers count them (1 KB = 1,000 bytes): "62 KB", "2.1 MB".
-function bytes(count) {
-  if (count < 1000) return `${count} bytes`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = count / 1000, unit = 0;
-  while (value >= 1000 && unit < units.length - 1) { value /= 1000; unit += 1; }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
 /// Truncates an excerpt safely without splitting inside a «…» keyword highlight pair.
@@ -791,23 +763,14 @@ function formatSearchTiming(reply) {
     total,
     embed,
     search,
-    label: total < 1 ? "<1 ms" : `${total} ms`,
-    tooltip: `${embed} ms embed · ${search} ms search`,
+    label: fmtLatency(total),
+    tooltip: `${fmtLatency(embed)} embed · ${fmtLatency(search)} search`,
   };
 }
 
-/// Formats timed pause countdown ("Paused · resumes in 24m" or "Paused · resumes at 14:30").
+/// Formats timed pause countdown ("Paused · resumes in 24 min" or locale clock).
 function formatPausedCountdown(pausedUntilSecs, nowMs = Date.now()) {
-  const target = Number(pausedUntilSecs);
-  if (!Number.isFinite(target) || target <= 0) return null;
-  const remainingSecs = Math.max(0, Math.round(target - nowMs / 1000));
-  if (remainingSecs <= 0) return "Resuming";
-  const mins = Math.max(1, Math.ceil(remainingSecs / 60));
-  if (mins < 60) return `Paused · resumes in ${mins}m`;
-  const at = new Date(target * 1000);
-  const hh = String(at.getHours()).padStart(2, "0");
-  const mm = String(at.getMinutes()).padStart(2, "0");
-  return `Paused · resumes at ${hh}:${mm}`;
+  return fmtPauseClock(pausedUntilSecs, nowMs, { prefix: true });
 }
 
 const SVG_STROKE = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';

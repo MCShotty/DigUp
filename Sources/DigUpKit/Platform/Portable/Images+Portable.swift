@@ -532,10 +532,10 @@ struct RGBImage {
             throw ExtractError.unreadable("can't write \(url.lastPathComponent)")
         }
         do {
-            try buffer.data.write(to: url, options: .atomic)
+            try buffer.data.writeReplacing(url)
         } catch {
             try? FileManager.default.removeItem(at: url)
-            throw ExtractError.unreadable("can't write \(url.lastPathComponent)")
+            throw ExtractError.unreadable("can't write \(url.lastPathComponent): \(error)")
         }
     }
 

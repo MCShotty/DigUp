@@ -344,6 +344,7 @@ function makeDOM(rootIds, { search = '', innerWidth = 1024, innerHeight = 768, p
       clearInterval: (id) => intervals.delete(id),
       console,
     });
+    vm.runInContext(readFileSync(join(__dirname, '../ui/format.js'), 'utf8'), context);
     vm.runInContext(readFileSync(join(__dirname, '../ui/results.js'), 'utf8'), context);
     vm.runInContext(readFileSync(join(__dirname, `../ui/${view}.js`), 'utf8'), context);
     context.$state = vm.runInContext('state', context);
@@ -506,7 +507,7 @@ test('panel P1 #5 & #12: search failure from empty expands panel with Retry, and
   assert.equal(dom.byId.get('footer').hidden, false, 'panel footer must show on error');
   const retryBtn = dom.byId.get('preview').querySelector('button');
   assert.ok(retryBtn, 'inline Retry button must render on search failure');
-  assert.match(dom.byId.get('preview').textContent, /search-service crashed/);
+  assert.match(dom.byId.get('preview').textContent, /Search stopped unexpectedly/);
 
   // Clicking Retry recovers cleanly.
   failSearch = false;
@@ -1377,7 +1378,7 @@ test('window F1/F2/F3/F4/F7: filter bar, autocomplete, Find Similar, resizable s
   detailsEl.dispatch('toggle');
   await settle();
   assert.ok(askReqs.some((r) => r.op === 'file_info' && r.path === '/home/user/Docs/spec.pdf'));
-  assert.match(detailsEl.textContent, /12 segments · 12 vectors/);
+  assert.match(detailsEl.textContent, /12 indexed parts/);
 
   // F3: Ctrl+\ toggles preview & persists via set_window_prefs; splitter dblclick resets to 324px
   dom.fireDocKey('\\', { target: dom.byId.get('query'), ctrlKey: true });
@@ -1396,21 +1397,21 @@ test('window F1/F2/F3/F4/F7: filter bar, autocomplete, Find Similar, resizable s
   // F7: Window ⋯ menu offers timed pause presets (30 min, 2 hours, until resumed) + live countdown when paused!
   ctx.showMainMenu();
   const menuBtns = dom.byId.get('menu').querySelectorAll('button');
-  const pause30 = menuBtns.find((b) => /Pause for 30 min/.test(b.textContent));
-  const pause2h = menuBtns.find((b) => /Pause for 2 hours/.test(b.textContent));
+  const pause30 = menuBtns.find((b) => /Pause 30 min/.test(b.textContent));
+  const pause2h = menuBtns.find((b) => /Pause 2 hours/.test(b.textContent));
   const pauseInf = menuBtns.find((b) => /Pause until resumed/.test(b.textContent));
   assert.ok(pause30 && pause2h && pauseInf, '⋯ menu must show all 3 timed pause presets');
   pause30.click();
   await settle();
   assert.ok(invokes.some((c) => c.cmd === 'pause_indexing' && c.args.paused === true && c.args.minutes === 30));
 
-  // Timed pause state updates status-line with live countdown & switches menu to Resume Indexing
+  // Timed pause state updates status-line with live countdown & switches menu to Resume indexing
   const futureSecs = Math.floor(Date.now() / 1000) + 25 * 60;
   dom.emitTauri('state', { paused: true, pausedUntil: futureSecs, line: 'Paused', activity: 'idle', files: 50, searchable: 50 });
-  assert.match(dom.byId.get('status-line').textContent, /Paused · resumes in \d+m/);
+  assert.match(dom.byId.get('status-line').textContent, /Paused · resumes in \d+ min/);
   ctx.showMainMenu();
-  const resumeBtn = dom.byId.get('menu').querySelectorAll('button').find((b) => /Resume Indexing/.test(b.textContent));
-  assert.ok(resumeBtn, '⋯ menu must show Resume Indexing when paused');
+  const resumeBtn = dom.byId.get('menu').querySelectorAll('button').find((b) => /Resume indexing/.test(b.textContent));
+  assert.ok(resumeBtn, '⋯ menu must show Resume indexing when paused');
   resumeBtn.click();
   await settle();
   assert.ok(invokes.some((c) => c.cmd === 'pause_indexing' && c.args.paused === false));
@@ -1553,12 +1554,13 @@ test('results & shortcut helpers: MOD_SHIFT, ENTER_KEY, openLabelOf, Audio place
     assert.ok(svg.includes('stroke-width="1.75"'), `${key} icon must use stroke-width="1.75"`);
   }
 
-  // splitHotkey handles literal "+" key without dropping it (both results.js and shortcut.js)
+  // splitHotkey handles literal "+" key without dropping it (canonical shared implementation in format.js)
   const shortcutCtx = vm.createContext({
     navigator: { platform: 'Win32' },
     document: { addEventListener() {}, removeEventListener() {} },
     window: { __TAURI__: { core: { invoke: async () => null } }, addEventListener() {}, removeEventListener() {} },
   });
+  vm.runInContext(readFileSync(join(__dirname, '../ui/format.js'), 'utf8'), shortcutCtx);
   vm.runInContext(readFileSync(join(__dirname, '../ui/shortcut.js'), 'utf8'), shortcutCtx);
   for (const fn of [ctx.splitHotkey, shortcutCtx.splitHotkey]) {
     assert.deepEqual(plain(fn('Ctrl+Shift+Space')), ['Ctrl', 'Shift', 'Space']);
@@ -1798,6 +1800,180 @@ test('window Unslop & Bugs #2/#6/#8/#9/#11: awaits history before Home render, c
   dom.fireDocKey('ArrowRight', { target: bigClose });
   assert.equal(dom.doc.activeElement, ctx.$bigEl, 'renderBig must preserve focus inside $big across ArrowRight');
   ctx.closeBig();
+});
+
+test('UX polish regressions: panel prefix error clears meaning timer, actionError stays dismissible outside searchError, no redundant pin toast, and caret syncs autocomplete', async () => {
+  const searchReqs = [];
+  const dom = makeDOM([
+    ['panel', 'main'], ['query', 'input'], ['loading-bar', 'div'], ['body', 'section'], ['list', 'div'],
+    ['preview', 'div'], ['footer', 'footer'], ['summary', 'span'], ['keys', 'span'], ['activity', 'span'],
+  ], { platform: 'Linux x86_64' });
+  const ctx = dom.boot('panel', async (cmd, args) => {
+    if (cmd === 'ask') {
+      if (args.request.op === 'search') {
+        searchReqs.push(args.request);
+        if (args.request.prefix_last) throw new Error('search-service crashed');
+        return { meaning: true, strong: 1, hits: [{ path: '/a.pdf', kind: 'pdf' }] };
+      }
+      return {};
+    }
+    if (cmd === 'toggle_pin_file') return { pinned: true, history: { pinned: [{ path: '/a.pdf', kind: 'pdf' }], recent: [] } };
+    if (cmd === 'open_path') throw new Error('permission denied');
+    return {};
+  });
+  await settle();
+
+  // Prefix search failure clears pending meaning timer so delayed meaning RPC never fires
+  const $query = dom.byId.get('query');
+  $query.value = 'budget';
+  $query.dispatch('input');
+  await settle();
+  dom.flushTimers();
+  await settle();
+  assert.equal(searchReqs.filter((r) => r.meaning === true).length, 0, 'meaning RPC must be cancelled when prefix search fails');
+
+  // Action error goes to dismissible .warning-banner.is-error, NOT "Search failed:" in footer
+  ctx.$state.searchError = null;
+  ctx.$state.phase = 'meaning';
+  ctx.$state.strong = [{ path: '/a.pdf', kind: 'pdf', title: 'a.pdf' }];
+  ctx.$state.selection = '/a.pdf';
+  ctx.openSelected();
+  await settle();
+  const banner = dom.byId.get('panel').children.find((c) => c.className?.includes('warning-banner'));
+  assert.ok(banner && !banner.hidden && banner.className.includes('is-error'), 'actionError must show in dismissible error banner');
+  assert.equal(ctx.$state.searchError, null, 'actionError must never pollute searchError');
+  assert.doesNotMatch(dom.byId.get('summary').textContent, /Search failed/);
+  banner.querySelector('button').click();
+  assert.equal(banner.hidden, true, 'dismissing actionError banner hides it');
+
+  // Pin toggle does NOT flash redundant "Pinned file" success toast
+  ctx.togglePinSelected();
+  await settle();
+  assert.doesNotMatch(dom.byId.get('summary').textContent, /Pinned file/);
+
+  // Caret move (click / ArrowLeft keyup) updates operator suggestions popover
+  ctx.$state.roots = ['/home/user/Downloads'];
+  $query.value = 'in:down notes';
+  $query.selectionStart = 7;
+  $query.dispatch('click');
+  const suggest = dom.byId.get('panel').children.find((c) => c.className?.includes('suggest'));
+  assert.ok(suggest && !suggest.hidden, 'clicking inside operator token opens suggestions');
+  $query.selectionStart = 12;
+  $query.dispatch('keyup', { key: 'ArrowLeft' });
+  assert.equal(suggest.hidden, true, 'moving caret off operator token closes suggestions');
+});
+
+test('UX polish regressions: window operator sync, Show all results preserves non-kind filters, missing pin unpin button, scoped remove_recent_search, narrow manual override, and audio fallback', async () => {
+  const invokes = [];
+  const dom = makeDOM(FULL_WINDOW_IDS, { innerWidth: 1024, innerHeight: 768 });
+  class FailingAudio {
+    constructor(src) { this.src = src; this.paused = true; }
+    play() { return Promise.reject(new Error('unsupported codec')); }
+    pause() { this.paused = true; }
+    removeAttribute() { this.src = ''; }
+    load() {}
+  }
+  const ctx = dom.boot('window', async (cmd, args) => {
+    invokes.push({ cmd, args });
+    if (cmd === 'window_info') {
+      return { folders: ['/home/user/Docs'], hasCode: false, showsPreview: true, previewWidth: 324, state: { files: 10, searchable: 10 } };
+    }
+    if (cmd === 'get_history') {
+      return {
+        pinned: [{ path: '/home/user/Docs/gone.pdf', kind: 'pdf', title: 'gone.pdf', exists: false }],
+        recent: [{ query: 'tax', filter: 'documents', code: false }],
+      };
+    }
+    if (cmd === 'remove_recent_search') return { pinned: [], recent: [] };
+    if (cmd === 'toggle_pin_file') {
+      return {
+        pinned: false,
+        history: {
+          pinned: [],
+          recent: [{ query: 'tax', filter: 'documents', code: false }],
+        },
+      };
+    }
+    if (cmd === 'ask' && args.request.op === 'search') {
+      return {
+        meaning: true,
+        strong: args.request.kinds?.includes('image') ? 0 : 1,
+        counts_by_kind: { doc: 1 },
+        hits: args.request.kinds?.includes('image') ? [] : [{ path: '/home/user/Docs/tax.txt', kind: 'doc' }],
+      };
+    }
+    return {};
+  }, { AudioClass: FailingAudio });
+  await settle();
+
+  // Missing pinned card renders inline Unpin button without nesting buttons
+  const unpinBtn = dom.byId.get('content').querySelector('button.pinned-unpin');
+  assert.ok(unpinBtn, 'missing pinned card must include inline Unpin button');
+  unpinBtn.click();
+  await settle();
+  assert.ok(invokes.some((c) => c.cmd === 'toggle_pin_file' && c.args.path === '/home/user/Docs/gone.pdf'));
+
+  // Scoped remove_recent_search includes filter and code
+  const rmRecent = dom.byId.get('content').querySelector('button.recent-remove');
+  assert.ok(rmRecent);
+  rmRecent.click();
+  await settle();
+  assert.deepEqual(
+    plain(invokes.find((c) => c.cmd === 'remove_recent_search').args),
+    { query: 'tax', filter: 'documents', code: false },
+  );
+
+  // Show all results clears only kind filter and preserves inline ext: operator
+  dom.byId.get('query').value = 'kind:image ext:txt budget';
+  dom.byId.get('query').dispatch('input');
+  dom.flushTimers();
+  await settle();
+  ctx.$state.filter = 'images';
+  ctx.renderContent();
+  const showAllBtn = dom.byId.get('content').querySelector('button.primary');
+  assert.ok(showAllBtn && /Show all results/.test(showAllBtn.textContent));
+  showAllBtn.click();
+  await settle();
+  assert.equal(dom.byId.get('query').value, 'ext:txt budget', 'Show all results must preserve non-kind ext: operator');
+
+  // Filter dropdown onchange strips conflicting inline operator
+  dom.byId.get('query').value = 'after:7d budget';
+  ctx.$state.query = 'after:7d budget';
+  const $date = dom.byId.get('filter-date');
+  $date.value = '30d';
+  $date.dispatch('change');
+  await settle();
+  assert.equal(dom.byId.get('query').value, 'budget', 'changing date dropdown must strip conflicting inline after: token');
+
+  // Manual preview toggle on narrow viewport overrides auto-collapse until widened again
+  ctx.window.innerWidth = 640;
+  dom.fireWin('resize');
+  assert.equal(ctx.$state.showsPreview, false, 'narrow viewport auto-collapses preview');
+  ctx.togglePreviewPane();
+  assert.equal(ctx.$state.showsPreview, true, 'user manually reopened preview');
+  ctx.window.innerWidth = 620;
+  dom.fireWin('resize');
+  assert.equal(ctx.$state.showsPreview, true, 'manual override keeps preview open on narrow resize');
+  ctx.window.innerWidth = 900;
+  dom.fireWin('resize');
+  ctx.window.innerWidth = 640;
+  dom.fireWin('resize');
+  assert.equal(ctx.$state.showsPreview, false, 'widening resets override so shrinking auto-collapses again');
+
+  // Audio playback failure shows plain message and inline Open file button
+  ctx.$state.showsPreview = true;
+  ctx.$state.ranked = [{ path: '/home/user/Docs/note.m4a', kind: 'audio', loc: 2, info: { duration: 30 } }];
+  ctx.$state.selection = '/home/user/Docs/note.m4a';
+  ctx.$state.hasResults = true;
+  ctx.renderSide();
+  const playBtn = dom.byId.get('side').querySelector('button.toggle');
+  playBtn.click();
+  await settle();
+  const openFallback = dom.byId.get('side').querySelector('button.audio-open-fallback');
+  assert.ok(openFallback, 'audio playback error must show inline Open file button');
+  openFallback.click();
+  await settle();
+  assert.ok(invokes.some((c) => c.cmd === 'open_path' && c.args.path === '/home/user/Docs/note.m4a'));
 });
 
 

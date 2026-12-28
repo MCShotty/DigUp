@@ -624,10 +624,15 @@ pub fn build_health_checks(
         .pointer("/npu/probe/npu_available")
         .and_then(Value::as_bool)
         .or_else(|| doctor.pointer("/npu/probe/available").and_then(Value::as_bool));
+    let npu_access_err = doctor
+        .pointer("/npu/access_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let npu_probe_err = doctor
         .pointer("/npu/probe/error")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or(npu_access_err);
     let igpu_probe_avail = doctor
         .pointer("/intel_gpu/probe/gpu_available")
         .and_then(Value::as_bool)
@@ -668,7 +673,7 @@ pub fn build_health_checks(
             "status": "warn",
             "summary": "Hardware benchmark is currently running…",
         })
-    } else if has_npu && device_pref == "npu" && npu_probe_avail == Some(false) {
+    } else if device_pref == "npu" && (npu_probe_avail == Some(false) || (!has_npu && npu_probe_avail != Some(true))) {
         json!({
             "id": "hardware",
             "label": "Compute Hardware",
@@ -684,12 +689,19 @@ pub fn build_health_checks(
             "summary": igpu_probe_err.map(redact_paths).unwrap_or_else(|| "Intel GPU OpenVINO runtime unavailable".into()),
             "action": "retry_model",
         })
-    } else if let Some(access_err) = igpu_access_err {
+    } else if npu_access_err.is_some() || igpu_access_err.is_some() {
+        let mut errs = Vec::new();
+        if let Some(access_err) = npu_access_err {
+            errs.push(redact_paths(access_err));
+        }
+        if let Some(access_err) = igpu_access_err {
+            errs.push(redact_paths(access_err));
+        }
         json!({
             "id": "hardware",
             "label": "Compute Hardware",
             "status": "warn",
-            "summary": redact_paths(access_err),
+            "summary": errs.join("; "),
         })
     } else if !has_bench {
         json!({
@@ -1541,5 +1553,50 @@ mod tests {
         }));
         assert!(report.contains("device=GPU.0"), "expected device=GPU.0 in report:\n{report}");
         assert!(!report.contains("device=?"), "unexpected device=? in report:\n{report}");
+    }
+
+    #[test]
+    fn health_checks_surface_missing_and_inaccessible_intel_npu() {
+        let ready_status = json!({"activity": "idle", "model": {"state": "ready"}});
+        let idle_metrics = json!({"search": {"encoder": {"state": "stopped"}}, "recentErrors": []});
+        let doc_no_npu = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "npu": {"detected": false},
+            "performance": {"benchmark": {"cpu": {"text_ms": 50}}}
+        });
+        let checks = build_health_checks(&ready_status, &doc_no_npu, &idle_metrics, false, false, false, "npu", Some("npu"));
+        let hw = checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw["status"], "err");
+        assert_eq!(hw["action"], "retry_model");
+        assert_eq!(hw["summary"], "Intel NPU runtime unavailable");
+
+        // When probe explicitly reports available=true, don't error even if has_npu is false.
+        let doc_probe_ok = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "npu": {"detected": true, "probe": {"available": true}},
+            "performance": {"benchmark": {"npu": {"text_ms": 20}}}
+        });
+        let ok_checks = build_health_checks(&ready_status, &doc_probe_ok, &idle_metrics, false, false, false, "npu", Some("npu"));
+        assert_eq!(ok_checks.iter().find(|c| c["id"] == "hardware").unwrap()["status"], "ok");
+
+        // Non-empty npu.access_error surfaces as err when forced to npu and warn in auto mode.
+        let doc_access_err = json!({
+            "index": {"files": 10, "searchable": 10, "failed": 0},
+            "npu": {
+                "detected": true,
+                "access_error": "/dev/accel/accel0 permission denied",
+                "probe": {"available": false, "error": ""}
+            },
+            "performance": {"benchmark": {"cpu": {"text_ms": 50}}}
+        });
+        let npu_err_checks = build_health_checks(&ready_status, &doc_access_err, &idle_metrics, false, false, false, "npu", Some("npu"));
+        let hw_err = npu_err_checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw_err["status"], "err");
+        assert_eq!(hw_err["summary"], "/dev/accel/accel0 permission denied");
+
+        let auto_warn_checks = build_health_checks(&ready_status, &doc_access_err, &idle_metrics, true, false, false, "auto", Some("cpu"));
+        let hw_warn = auto_warn_checks.iter().find(|c| c["id"] == "hardware").unwrap();
+        assert_eq!(hw_warn["status"], "warn");
+        assert_eq!(hw_warn["summary"], "/dev/accel/accel0 permission denied");
     }
 }

@@ -12,6 +12,7 @@ final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
     private let model: AppModel
     private var controller: SPUStandardUpdaterController!
     private var canCheckObservation: NSKeyValueObservation?
+    private var updateDismissed = false
     /// Sparkle's window closed: the Dock icon goes unless one of DigUp's windows is open.
     var onSessionEnded: () -> Void = {}
 
@@ -70,6 +71,7 @@ final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
 
     func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem,
                                                    state: SPUUserUpdateState) {
+        updateDismissed = false
         if handleShowingUpdate {
             // Sparkle's window comes up: like DigUp's own windows, with the Dock icon while it's open.
             NSApp.setActivationPolicy(.regular)
@@ -81,21 +83,38 @@ final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
     }
 
     func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
-        model.updateAvailable = nil
+        // Keep the reminder visible while the user decides or postpones with Remind Me Later.
     }
 
     func standardUserDriverWillFinishUpdateSession() {
-        model.updateAvailable = nil
+        if !updateDismissed { model.updateAvailable = nil }
+        updateDismissed = false
         onSessionEnded()
     }
 
     // MARK: What happened (logged)
+
+    func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice, forUpdate updateItem: SUAppcastItem,
+                 state: SPUUserUpdateState) {
+        switch choice {
+        case .dismiss:
+            updateDismissed = true
+            model.updateAvailable = updateItem.displayVersionString
+            log("updates: postponed \(updateItem.displayVersionString)")
+        case .skip, .install:
+            updateDismissed = false
+            model.updateAvailable = nil
+        @unknown default:
+            break
+        }
+    }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         log("updates: found \(item.displayVersionString) (\(item.versionString))")
     }
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
+        model.updateAvailable = nil
         log("updates: up to date")
     }
 

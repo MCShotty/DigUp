@@ -41,13 +41,13 @@ extension ResultRow {
         return nil
     }
 
-    /// "Open at 0:06" when the recording's app can be told the moment (QuickTime Player, IINA), else "Open". A PDF
-    /// opens with your words in Preview's search, but Preview doesn't go to the page by itself. Code opens in the
-    /// editor chosen for it: "Open in Zed".
+    /// "Open at 0:06" when the recording's app can be told the moment (QuickTime Player, IINA), "Open p. N" for PDF
+    /// pages after the first, else "Open file". Code opens in the editor chosen for it: "Open in Zed".
     var openTitle: String {
         if kind == .code, !CodeEditor.current.id.isEmpty { return "Open in \(CodeEditor.current.name)" }
+        if let page, page > 1 { return "Open p. \(page)" }
         if let moment, moment >= 1, Opener.jumpsToMoments(url) { return "Open at \(Self.clock(moment))" }
-        return "Open"
+        return "Open file"
     }
 
     /// The line a code result opens at: where the name is defined or the query's words are, else where its stretch
@@ -198,28 +198,78 @@ enum Opener {
         let errors = Pipe(), output = Pipe()
         process.standardError = errors
         process.standardOutput = output
-        process.terminationHandler = { process in
-            guard process.terminationStatus != 0 else {
-                let at = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                DispatchQueue.main.async {
-                    log("open: QuickTime Player is at \(at.trimmingCharacters(in: .whitespacesAndNewlines)) s")
-                }
-                return
-            }
-            let message = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            DispatchQueue.main.async {
-                log("open: QuickTime Player didn't go to the moment (\(message.trimmingCharacters(in: .whitespacesAndNewlines)))")
-                // Not allowed to control it (-1743), no answer to macOS's question (-1712), or any other failure: open
-                // it the plain way (a recording that did open just comes forward).
-                NSWorkspace.shared.open(url)
-            }
+        let outData = LockedData()
+        let errData = LockedData()
+        let exitStatus = LockedStatus()
+        let group = DispatchGroup()
+        let outHandle = LockedHandle(output.fileHandleForReading)
+        let errHandle = LockedHandle(errors.fileHandleForReading)
+        group.enter()
+        process.terminationHandler = { finished in
+            exitStatus.set(finished.terminationStatus)
+            group.leave()
         }
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
+            group.leave()
+            try? outHandle.handle.close()
+            try? errHandle.handle.close()
             NSWorkspace.shared.open(url)
+            return
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outData.set(outHandle.handle.readDataToEndOfFile())
+            try? outHandle.handle.close()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData.set(errHandle.handle.readDataToEndOfFile())
+            try? errHandle.handle.close()
+            group.leave()
+        }
+        group.notify(queue: .main) {
+            MainActor.assumeIsolated {
+                if exitStatus.value() == 0 {
+                    let at = String(data: outData.value(), encoding: .utf8) ?? ""
+                    log("open: QuickTime Player is at \(at.trimmingCharacters(in: .whitespacesAndNewlines)) s")
+                } else {
+                    let message = String(data: errData.value(), encoding: .utf8) ?? ""
+                    log("open: QuickTime Player didn't go to the moment (\(message.trimmingCharacters(in: .whitespacesAndNewlines)))")
+                    // Not allowed to control it (-1743), no answer to macOS's question (-1712), or any other failure: open
+                    // it the plain way (a recording that did open just comes forward).
+                    NSWorkspace.shared.open(url)
+                }
+            }
         }
     }
+}
+
+private nonisolated final class LockedHandle: @unchecked Sendable {
+    let handle: FileHandle
+
+    init(_ handle: FileHandle) {
+        self.handle = handle
+    }
+}
+
+private nonisolated final class LockedData: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+
+    func set(_ data: Data) { lock.withLock { storage = data } }
+    func value() -> Data { lock.withLock { storage } }
+}
+
+private nonisolated final class LockedStatus: @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: Int32 = -1
+
+    func set(_ value: Int32) { lock.withLock { status = value } }
+    func value() -> Int32 { lock.withLock { status } }
 }
 
 /// Plays the selected recording in the preview pane, from the moment that matched. One at a time; it stops when the
@@ -232,10 +282,13 @@ final class PreviewPlayback {
     private(set) var isPlaying = false
     /// Seconds into the recording, while it plays.
     private(set) var time: Double = 0
+    /// Plain error message when playback fails for the current item.
+    private(set) var error: String?
     @ObservationIgnored private(set) var player: AVPlayer?
     @ObservationIgnored private var observer: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var seeking = false
     @ObservationIgnored private var ended = false
     @ObservationIgnored private var generation = 0
@@ -244,9 +297,9 @@ final class PreviewPlayback {
 
     func isCurrent(_ row: ResultRow) -> Bool { playingKey == row.previewKey }
 
-    /// Play/pause for this row; a different row (or one that reached the end) starts from its moment.
+    /// Play/pause for this row; a different row (or one that reached the end or failed) starts from its moment.
     func toggle(_ row: ResultRow) {
-        if isCurrent(row), let player {
+        if isCurrent(row), let player, error == nil {
             if isPlaying {
                 player.pause()
                 isPlaying = false
@@ -271,6 +324,7 @@ final class PreviewPlayback {
         let moment = (row.moment.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }) ?? 0
         let start = CMTime(seconds: moment, preferredTimescale: 600)
         ended = false
+        error = nil
         seeking = true
         endObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
@@ -281,11 +335,26 @@ final class PreviewPlayback {
                 self.ended = true
             }
         }
+        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            let failed = observed.status == .failed
+            let reason = observed.error?.localizedDescription
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == current, failed else { return }
+                    let message = reason.flatMap { $0.isEmpty ? nil : $0 } ?? "Unable to play this file."
+                    log("preview: playback failed (\(message))")
+                    self.player?.pause()
+                    self.seeking = false
+                    self.isPlaying = false
+                    self.error = message
+                }
+            }
+        }
         statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, change in
             let controlStatus = change.newValue
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.generation == current, !self.seeking else { return }
+                    guard let self, self.generation == current, !self.seeking, self.error == nil else { return }
                     let playing = controlStatus == .playing || controlStatus == .waitingToPlayAtSpecifiedRate
                     if self.isPlaying != playing { self.isPlaying = playing }
                     if playing { self.ended = false }
@@ -297,7 +366,7 @@ final class PreviewPlayback {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == current else { return }
                     self.seeking = false
-                    guard finished else {
+                    guard finished, self.error == nil else {
                         self.isPlaying = false
                         return
                     }
@@ -318,14 +387,18 @@ final class PreviewPlayback {
         log("preview: playing \(row.name) from \(ResultRow.clock(moment))")
     }
 
-    func stop() {
+    func stop(for key: String? = nil) {
+        if let key, playingKey != key { return }
         generation += 1
         seeking = false
         statusObservation?.invalidate()
         statusObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         ended = false
+        error = nil
         guard let player else { return }
         player.pause()
         if let observer { player.removeTimeObserver(observer) }

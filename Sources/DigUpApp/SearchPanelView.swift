@@ -28,14 +28,14 @@ struct SearchPanelView: View {
             // A search of code shows it: the field's magnifier becomes code's mark.
             Image(systemName: controller.isCode ? FileKind.code.symbol : "magnifyingglass")
                 .font(.system(size: controller.isCode ? Typography.iconMedium : Typography.titleSize, weight: .semibold))
-                .foregroundStyle(Brand.ember)
+                .foregroundStyle(.secondary)
                 .frame(width: 24)
                 .help(controller.isCode ? "Searching your code" : "")
             SearchField(text: $controller.query, fontSize: Typography.titleSize,
                         placeholder: controller.model.hasCode
                             ? "Search files, or type code:…"
                             : "Search files…") {
-                controller.field = $0
+                controller.didMakeField($0)
             }
             if controller.phase == .words, controller.encoder == .starting {
                 ProgressView().controlSize(.small)
@@ -43,14 +43,14 @@ struct SearchPanelView: View {
             if let activity = controller.model.activityBadge {
                 Text(activity)
                     .font(Typography.captionMedium.monospacedDigit())
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Brand.warningText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+                    .background(Capsule().fill(Brand.warningBackground))
                     .help(controller.model.statusLine)
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, LayoutMetrics.horizontalMargin)
         .frame(height: SearchPanelController.fieldHeight)
     }
 
@@ -85,7 +85,7 @@ struct SearchPanelView: View {
                                message: controller.model.hasCode
                                    ? "Type code: to search your code, or add folders for other files."
                                    : "DigUp only searches the folders you pick.",
-                               actionTitle: "Choose Folders…",
+                               actionTitle: "Choose folders…",
                                action: { controller.chooseFolders() })
             } else if controller.isCode {
                 EmptyStateView(symbol: FileKind.code.symbol,
@@ -129,8 +129,8 @@ struct SearchPanelView: View {
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
         }
-        .font(Typography.caption)
-        .padding(.horizontal, 16)
+        .font(Typography.caption.monospacedDigit())
+        .padding(.horizontal, LayoutMetrics.horizontalMargin)
         .frame(height: 30)
     }
 
@@ -140,10 +140,10 @@ struct SearchPanelView: View {
         let row = controller.selectedRow
         if let row, row.kind == .code {
             let line = row.segment == .lines ? " at line \(row.codeLine)" : ""
-            return "↩ \(row.openTitle)\(line)   ⌘↩ Reveal   Space Quick Look   ⌘C Copy File"
+            return "↩ \(row.openTitle)\(line)   ⌘↩ Reveal   Space Quick Look   ⌘C Copy file"
         }
         let place = row?.jump.map { " at \($0)" } ?? ""
-        return "↩ \(row?.openTitle ?? "Open")   ⌘↩ Reveal   Space Quick Look\(place)   ⌘C Copy File"
+        return "↩ \(row?.openTitle ?? "Open file")   ⌘↩ Reveal   Space Quick Look\(place)   ⌘C Copy file"
     }
 
     private var statusText: String {
@@ -157,13 +157,13 @@ struct SearchPanelView: View {
             return controller.phase == .codeOff ? "Code search is off" : "Searching your code"
         case .meaning, .empty:
             if controller.isCode, let indexing = controller.model.status.code.indexing, indexing.total > 0 {
-                return "Still indexing code (\(Int(Double(indexing.done) / Double(indexing.total) * 100))%): some files are not in yet"
+                return "Still indexing code (\(percentText(done: indexing.done, total: indexing.total))): some files are not in yet"
             }
             if !controller.isCode, let caveat = controller.model.resultsCaveat { return caveat }
             let count = controller.results.ranked.count
             let weaker = controller.results.weaker.count
-            return (count == 1 ? "1 result" : "\(count) results") + (controller.isCode ? " in your code" : "")
-                + (weaker > 0 ? ", \(weaker) weaker" : "")
+            return (count == 1 ? "1 result" : "\(count.formatted()) results") + (controller.isCode ? " in your code" : "")
+                + (weaker > 0 ? ", \(weaker.formatted()) weaker" : "")
         }
     }
 }
@@ -185,13 +185,13 @@ private struct ResultList: View {
                             Button {
                                 controller.openInWindow(group.kind)
                             } label: {
-                                Text("Show all \(group.total) \(group.kind.title.lowercased())…")
-                                    .font(Typography.captionMedium)
+                                Text("Show all \(group.total.formatted()) \(group.kind.title.lowercased())…")
+                                    .font(Typography.captionMedium.monospacedDigit())
                                     .foregroundStyle(Color.accentColor)
-                                    .padding(.horizontal, 10)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .rowHover()
+                                    .rowHover(cornerRadius: 10)
                             }
                             .buttonStyle(.plain)
                             .help("Open them in the DigUp window (⌘O shows everything)")
@@ -199,7 +199,8 @@ private struct ResultList: View {
                     }
                     if !controller.results.weaker.isEmpty {
                         WeakerMatchesRow(count: controller.results.weaker.count, expanded: controller.showWeaker,
-                                         selected: controller.selection == SearchPanelController.weakerToggle) {
+                                         selected: controller.selection == SearchPanelController.weakerToggle,
+                                         cornerRadius: 10) {
                             controller.toggleWeaker()
                         }
                         .id(SearchPanelController.weakerToggle)
@@ -230,7 +231,7 @@ struct GroupHeader: View {
         Text(title)
             .font(Typography.captionSemibold)
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.top, 10)
             .padding(.bottom, 3)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -269,7 +270,8 @@ private struct PanelRow: View {
     var body: some View {
         HStack(spacing: 10) {
             // Code's thumbnail would be a page of tiny text: its file type's icon says more.
-            ThumbnailView(url: row.url, side: 36, iconOnly: row.kind == .code)
+            ThumbnailView(url: row.url, side: 36, iconOnly: row.kind == .code, cornerRadius: 5,
+                          modified: row.modified.timeIntervalSince1970)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(row.title)
@@ -298,7 +300,7 @@ private struct PanelRow: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(selected ? Color.accentColor.opacity(0.24)
                   : hovering ? Color.primary.opacity(0.06) : Color.clear))
         .accessibilityElement(children: .combine)
@@ -307,7 +309,7 @@ private struct PanelRow: View {
     }
 }
 
-private struct WeakerExplainer: View {
+struct WeakerExplainer: View {
     let count: Int
     let expanded: Bool
 
@@ -316,8 +318,8 @@ private struct WeakerExplainer: View {
             Image(systemName: "line.3.horizontal.decrease.circle")
                 .font(.system(size: Typography.iconLarge, weight: .light))
                 .foregroundStyle(.tertiary)
-            Text(expanded ? "Weaker matches" : "\(count) weaker \(count == 1 ? "match" : "matches")")
-                .font(Typography.heading)
+            Text(expanded ? "Weaker matches" : "\(count.formatted()) weaker \(count == 1 ? "match" : "matches")")
+                .font(Typography.heading.monospacedDigit())
             Text("Lower-confidence matches. Press Return to \(expanded ? "hide" : "show") them.")
                 .font(Typography.body)
                 .foregroundStyle(.secondary)
@@ -334,32 +336,35 @@ struct ThumbnailView: View {
     var side: CGFloat = ThumbnailView.side
     /// The file type's icon, not a picture of the file.
     var iconOnly = false
+    var cornerRadius: CGFloat? = nil
+    var modified: TimeInterval? = nil
     @State private var image: NSImage?
     @Environment(\.displayScale) private var scale
 
     var body: some View {
+        let radius = cornerRadius ?? (side > 60 ? 8 : 5)
         ZStack {
             if let image {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                Image(nsImage: FileIcons.icon(forPath: url.path))
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .padding(2)
             }
         }
         .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: side > 60 ? 8 : 6, style: .continuous))
-        .task(id: "\(url.path)|\(Int(side))|\(iconOnly)") {
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .task(id: "\(url.path)|\(Int(side))|\(scale)|\(modified ?? 0)|\(iconOnly)") {
             guard !iconOnly else {
                 image = nil
                 return
             }
-            image = Thumbnails.shared.cached(url, side: side)
+            image = Thumbnails.shared.cached(url, side: side, scale: scale, modified: modified)
             if image == nil {
-                let loaded = await Thumbnails.shared.load(url, side: side, scale: scale)
+                let loaded = await Thumbnails.shared.load(url, side: side, scale: scale, modified: modified)
                 guard !Task.isCancelled else { return }
                 image = loaded
             }
@@ -442,7 +447,7 @@ final class FocusReportingField: NSTextField {
 struct FileDragArea: NSViewRepresentable {
     let url: URL
     /// "Open at 0:06": what double-click and the menu's first item do.
-    var openTitle = "Open"
+    var openTitle = "Open file"
     let onClick: () -> Void
     let onOpen: () -> Void
     var onReveal: (() -> Void)? = nil
@@ -462,7 +467,7 @@ struct FileDragArea: NSViewRepresentable {
 
 final class FileDragView: NSView, NSDraggingSource {
     var url: URL?
-    var openTitle = "Open"
+    var openTitle = "Open file"
     var onClick: () -> Void = {}
     var onOpen: () -> Void = {}
     var onReveal: (() -> Void)?
@@ -525,7 +530,9 @@ final class FileDragView: NSView, NSDraggingSource {
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
         let point = convert(down.locationInWindow, from: nil)
         let side: CGFloat = 44
-        let image = Thumbnails.shared.cached(url, side: ThumbnailView.side) ?? NSWorkspace.shared.icon(forFile: url.path)
+        let scale = window?.backingScaleFactor ?? 2
+        let image = Thumbnails.shared.cached(url, side: ThumbnailView.side, scale: scale)
+            ?? FileIcons.icon(forPath: url.path)
         item.setDraggingFrame(NSRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side),
                               contents: image)
         beginDraggingSession(with: [item], event: down, source: self)

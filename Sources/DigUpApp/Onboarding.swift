@@ -79,6 +79,7 @@ final class OnboardingState {
     private(set) var hotkeyWorked = false
     var launchAtLogin: Bool
     private(set) var loginProblem: String?
+    private(set) var loginNeedsApproval = false
     var indexOnBattery: Bool
     /// File types to skip as typed ("heic, txt"): applied on Return, focus loss, and continuing.
     var skippedTypesText: String
@@ -234,10 +235,12 @@ final class OnboardingState {
         if launchAtLogin != app.launchesAtLogin {
             if let problem = app.setLaunchAtLogin(launchAtLogin) {
                 loginProblem = problem
+                loginNeedsApproval = app.loginItemRequiresApproval
                 launchAtLogin = app.launchesAtLogin
                 return
             }
             loginProblem = nil
+            loginNeedsApproval = false
         }
         log("onboarding: done (\(model.settings.roots.count) folders, login item \(launchAtLogin ? "on" : "off"))")
         close()
@@ -248,17 +251,17 @@ final class OnboardingState {
         app.hotkeyTester = nil
     }
 
-    // MARK: Folders (applied on Start Indexing, from the first pass on; Settings has the same for later)
+    // MARK: Folders (applied on Start indexing, from the first pass on; Settings has the same for later)
 
     func addFolders(from window: NSWindow?) {
-        app.pickFolders(for: window, prompt: "Add Folders") { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Add folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.folders.add(picked)
         }
     }
 
     func skipFolders(from window: NSWindow?) {
-        app.pickFolders(for: window, prompt: "Skip Folders") { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Skip folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.folders.skip(picked)
         }
@@ -275,7 +278,7 @@ final class OnboardingState {
     }
 
     func addCodeFolders(from window: NSWindow?) {
-        app.pickFolders(for: window, prompt: "Add Folders") { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Add folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.userEditedCodeFolders = true
             self?.codeFolders.add(picked)
@@ -289,6 +292,11 @@ struct OnboardingView: View {
     static let size = CGSize(width: 680, height: 600)
     @Bindable var state: OnboardingState
 
+    private var downloadFailed: Bool {
+        if case .failed = state.download.phase { return true }
+        return false
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Group {
@@ -300,10 +308,18 @@ struct OnboardingView: View {
                 case .ready: ReadyStep(state: state)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: state.step == .welcome ? .center : .top)
-            .padding(.horizontal, 48)
+            .frame(width: LayoutMetrics.contentWidth)
+            .frame(maxHeight: .infinity, alignment: state.step == .welcome ? .center : .top)
             .padding(.top, 46)
             Divider()
+            if state.step != .welcome, downloadFailed {
+                DownloadStatus(download: state.download, hostWindow: state.hostWindow, banner: true)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Brand.warningBackground)
+                Divider()
+            }
             footer
         }
         .frame(width: Self.size.width, height: Self.size.height)
@@ -312,13 +328,13 @@ struct OnboardingView: View {
     private var footer: some View {
         HStack(spacing: 14) {
             StepDots(current: state.steps.firstIndex(of: state.step) ?? 0, count: state.steps.count)
-            if state.step != .welcome {
+            if state.step != .welcome, !downloadFailed {
                 DownloadStatus(download: state.download, hostWindow: state.hostWindow)
             }
             Spacer(minLength: 8)
             if state.step == .folders || (state.step == .code && state.searchCode) {
                 Text(state.step == .code ? codeSummary : foldersSummary)
-                    .font(Typography.caption)
+                    .font(Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -336,11 +352,11 @@ struct OnboardingView: View {
 
     private var continueTitle: String {
         switch state.step {
-        case .welcome: "Choose Folders"
-        case .folders: "Start Indexing"
-        case .code: state.searchCode && !state.codeFolders.roots.isEmpty ? "Index Code" : "Skip Code Search"
-        case .shortcut: "Review Settings"
-        case .ready: "Start Searching"
+        case .welcome: "Choose folders"
+        case .folders: "Start indexing"
+        case .code: state.searchCode && !state.codeFolders.roots.isEmpty ? "Index code" : "Skip code search"
+        case .shortcut: "Review settings"
+        case .ready: "Start searching"
         }
     }
 
@@ -348,14 +364,15 @@ struct OnboardingView: View {
         guard !state.codeFolders.roots.isEmpty else { return "Select folders with your code" }
         guard state.codeFolders.estimatesDone else { return "Estimating code…" }
         let seconds = state.codeFolders.totalSeconds
-        return (seconds < 1 ? "Under a second" : "About \(roughDuration(seconds))")
+        return (seconds < 1 ? "< 1 s" : "about \(roughDuration(seconds))")
             + ", \(roughBytes(state.codeFolders.totalBytes))"
     }
 
     private var foldersSummary: String {
         guard !state.folders.roots.isEmpty else { return "Choose at least one folder" }
         guard state.folders.estimatesDone else { return "Estimating folders…" }
-        return "First pass: about \(roughDuration(state.folders.totalSeconds))"
+        let seconds = state.folders.totalSeconds
+        return "First pass: " + (seconds < 1 ? "< 1 s" : "about \(roughDuration(seconds))")
     }
 }
 
@@ -380,24 +397,30 @@ private struct StepDots: View {
 struct DownloadStatus: View {
     let download: ModelDownload
     var hostWindow: () -> NSWindow? = { nil }
+    var banner = false
 
     var body: some View {
         if download.phase != .ready {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 switch download.phase {
                 case .ready:
                     EmptyView()
                 case .failed(let message):
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(message).lineLimit(1)
-                    Button("Retry Download") { download.start() }.controlSize(.small)
-                    Button("Select Model Files…") { download.chooseFiles(for: hostWindow()) }
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Brand.warningText)
+                    Text(message)
+                        .foregroundStyle(.primary)
+                        .lineLimit(banner ? 2 : 1)
+                        .fixedSize(horizontal: false, vertical: banner)
+                    if banner { Spacer(minLength: 8) }
+                    Button("Retry download") { download.start() }.controlSize(.small)
+                    Button("Select model files…") { download.chooseFiles(for: hostWindow()) }
                         .controlSize(.small)
                         .help("Select the model files if you downloaded them elsewhere.")
                 case .needed:
                     Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
                     Text("Model not downloaded")
-                    Button("Download Model") { download.start() }.controlSize(.small)
+                    Button("Download model") { download.start() }.controlSize(.small)
                 default:
                     ProgressView(value: download.fraction)
                         .progressViewStyle(.circular)
@@ -406,7 +429,7 @@ struct DownloadStatus: View {
                         .lineLimit(1)
                 }
             }
-            .font(Typography.caption)
+            .font(Typography.caption.monospacedDigit())
             .foregroundStyle(.secondary)
         }
     }
@@ -433,18 +456,19 @@ private struct WelcomeStep: View {
                 Feature(symbol: "waveform", title: "Moments inside audio and video",
                         example: "“where they talk about sleep”, “the part with the drums”")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 28)
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "lock.shield")
                     .font(.system(size: Typography.iconMedium))
                     .foregroundStyle(.secondary)
                 Text("Indexed and searched on this Mac. Downloads a \(bytes(ModelFiles.totalBytes)) model once.")
-                    .font(Typography.caption)
+                    .font(Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.top, 24)
-            .frame(maxWidth: 470, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity)
         .padding(.bottom, 32)
@@ -460,15 +484,15 @@ private struct Feature: View {
         HStack(spacing: 14) {
             Image(systemName: symbol)
                 .font(.system(size: Typography.iconMedium, weight: .medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(.secondary)
                 .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Brand.moss))
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(Typography.bodySemibold)
                 Text(example).font(Typography.caption).foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: 470, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -497,7 +521,7 @@ private struct FoldersStep: View {
                       subtitle: "Open a folder to choose specific subfolders.")
             ScrollView {
                 VStack(spacing: 6) {
-                    FolderList(choices: state.folders, addTitle: "Add Folder…") {
+                    FolderList(choices: state.folders, addTitle: "Add folder…") {
                         state.addFolders(from: state.hostWindow())
                     }
                     SkipChoices(state: state)
@@ -526,12 +550,12 @@ private struct SkipChoices: View {
                 Button {
                     state.skipFolders(from: state.hostWindow())
                 } label: {
-                    Label("Skip a Folder…", systemImage: "plus")
+                    Label("Skip a folder…", systemImage: "plus")
                 }
                 .controlSize(.small)
                 HStack(spacing: 8) {
                     Text("File types")
-                    TextField("Extensions", text: $state.skippedTypesText, prompt: Text("e.g. heic, txt"))
+                    TextField("File types", text: $state.skippedTypesText, prompt: Text("e.g. heic, txt"))
                         .labelsHidden()
                         .controlSize(.small)
                         .focused($typesFocused)
@@ -542,19 +566,17 @@ private struct SkipChoices: View {
                         .onDisappear { state.folders.setTypes(state.skippedTypesText) }
                 }
                 .font(Typography.caption)
-                Text("Code, keys, certificates, hidden folders, app bundles, and caches are always skipped.")
+                Text("Code, private keys, certificates, hidden folders, apps, and caches are always skipped.")
                     .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.top, 8)
-            .padding(.leading, 4)
         } label: {
             Text("Skip some folders or file types")
                 .font(Typography.captionMedium)
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 4)
         .padding(.top, 4)
         .onAppear {
             expanded = !state.folders.selection.effectiveSkips.isEmpty || !state.folders.types.isEmpty
@@ -572,12 +594,11 @@ private struct CodeStep: View {
             StepTitle(title: "Code search",
                       subtitle: "Search code separately by behavior or symbol name with code:. You can change this later in Code settings.")
             SettingToggleRow(title: "Search my code", isOn: $state.searchCode)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
+                .padding(.horizontal, -8)
             if state.searchCode {
                 ScrollView {
                     VStack(spacing: 6) {
-                        FolderList(choices: state.codeFolders, addTitle: "Add Folder…") {
+                        FolderList(choices: state.codeFolders, addTitle: "Add folder…") {
                             state.addCodeFolders(from: state.hostWindow())
                         }
                         CodeFolderNote().padding(.top, 4)
@@ -607,7 +628,7 @@ private struct ShortcutStep: View {
             Group {
                 if state.hotkeyWorked {
                     Label("Shortcut verified", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Brand.success)
                 } else if let hotkey = state.model.hotkey {
                     Text("Try it now: press \(hotkey.display).")
                         .foregroundStyle(.secondary)
@@ -615,7 +636,6 @@ private struct ShortcutStep: View {
             }
             .font(Typography.bodyMedium)
             .padding(.top, 18)
-            .animation(.default, value: state.hotkeyWorked)
         }
     }
 }
@@ -627,31 +647,37 @@ private struct ReadyStep: View {
         VStack(spacing: 0) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: Typography.iconLarge))
-                .foregroundStyle(Brand.moss)
+                .foregroundStyle(Brand.success)
                 .padding(.top, 16)
             Text("Indexing started")
                 .font(Typography.title)
                 .padding(.top, 12)
             Text(progressNote)
-                .font(Typography.body)
+                .font(Typography.body.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 470)
+                .frame(maxWidth: .infinity)
                 .padding(.top, 8)
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 SettingToggleRow(title: "Open DigUp when you log in",
                                  detail: state.loginProblem,
                                  detailIsError: state.loginProblem != nil,
                                  isOn: $state.launchAtLogin)
+                    .padding(.horizontal, -8)
+                if state.loginNeedsApproval {
+                    Button("Open Login Items…") { state.app.openLoginItemsSettings() }
+                        .buttonStyle(.link)
+                        .font(Typography.caption)
+                        .padding(.bottom, 2)
+                }
                 Divider()
                 SettingToggleRow(title: AppSettings.batteryTitle,
                                  detail: AppSettings.batteryDetail,
                                  isOn: $state.indexOnBattery)
+                    .padding(.horizontal, -8)
             }
-            .padding(12)
-            .frame(maxWidth: 470, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 26)
         }
         .frame(maxWidth: .infinity)

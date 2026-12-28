@@ -598,6 +598,93 @@ import Musl
             _ = try ro.insert(Candidate(path: "/ro/new.txt", kind: .doc, size: 1, mtime: 1, inode: 2, device: 1))
         }
     }
+
+    @Test func requeueFailedSupportsMultipleRootsAndDeduplicates() throws {
+        let store = try IndexStore(directory: folder.appendingPathComponent("requeue-roots-\(UUID().uuidString)"))
+        let a1 = try store.insert(Candidate(path: "/rootA/sub/one.pdf", kind: .pdf, size: 10, mtime: 1, inode: 1, device: 1))
+        let a2 = try store.insert(Candidate(path: "/rootA/two.jpg", kind: .image, size: 20, mtime: 2, inode: 2, device: 1))
+        let b1 = try store.insert(Candidate(path: "/rootB/three.txt", kind: .doc, size: 30, mtime: 3, inode: 3, device: 1))
+        let c1 = try store.insert(Candidate(path: "/rootC/four.txt", kind: .doc, size: 40, mtime: 4, inode: 4, device: 1))
+        let c2 = try store.insert(Candidate(path: "/rootC/five.txt", kind: .doc, size: 50, mtime: 5, inode: 5, device: 1))
+        let ok = try store.insert(Candidate(path: "/rootA/ok.txt", kind: .doc, size: 60, mtime: 6, inode: 6, device: 1))
+        let skip = try store.insert(Candidate(path: "/rootB/skip.png", kind: .image, size: 70, mtime: 7, inode: 7, device: 1))
+
+        try store.finish(a1, state: "failed", detail: "err")
+        try store.finish(a2, state: "failed", detail: "err")
+        try store.finish(b1, state: "failed", detail: "err")
+        try store.finish(c1, state: "failed", detail: "err")
+        try store.finish(c2, state: "failed", detail: "err")
+        try store.finish(ok, state: "done")
+        try store.finish(skip, state: "skipped", detail: "tiny")
+
+        // Non-matching root returns 0 without requeuing everything.
+        let empty = try store.requeueFailed(roots: ["/does-not-exist"])
+        #expect(empty.requeued == 0 && empty.ids.isEmpty)
+        #expect(try store.failedFilesDetailed().total == 5)
+
+        // `paths` + `under` must intersect (not union), and `paths: []` must return 0 even when `under` is set.
+        let outsideOnly = try store.requeueFailed(paths: ["/outside"], under: "/rootA")
+        #expect(outsideOnly.requeued == 0 && outsideOnly.ids.isEmpty)
+        let emptyPathsWithUnder = try store.requeueFailed(paths: [], under: "/rootA")
+        #expect(emptyPathsWithUnder.requeued == 0 && emptyPathsWithUnder.ids.isEmpty)
+        #expect(try store.failedFilesDetailed().total == 5)
+
+        // Overlapping roots + explicit path inside rootA + explicit path outside roots (c1).
+        let bulk = try store.requeueFailed(
+            paths: ["/rootA/two.jpg", "/rootC/four.txt"],
+            roots: ["/rootA", "/rootA/sub", "/rootB"]
+        )
+        #expect(bulk.requeued == 4)
+        #expect(Set(bulk.ids) == Set([a1, a2, b1, c1]))
+
+        let remaining = try store.failedFilesDetailed()
+        #expect(remaining.total == 1)
+        #expect(remaining.items.map(\.id) == [c2])
+        #expect(try store.skippedFilesDetailed().total == 1)
+    }
+
+    @Test func markStoppedMatchesWindowsCaseAndSeparators() throws {
+        let store = try IndexStore(directory: folder.appendingPathComponent("stopped-win-\(UUID().uuidString)"))
+        let id = try store.insert(Candidate(
+            path: "C:\\Users\\Alice\\Docs\\Runaway.PDF",
+            kind: .pdf, size: 1024, mtime: 10, inode: 1, device: 1
+        ))
+        let partialID = try store.insert(Candidate(
+            path: "D:/Projects/Big\\Spec.pdf",
+            kind: .pdf, size: 2048, mtime: 20, inode: 2, device: 1
+        ))
+        try store.finish(partialID, state: "partial", info: ["pages": "50", "read_to": "10", "read_end": "50"])
+
+        // Exact case mismatch fails when case-sensitive, succeeds with Windows folding.
+        #expect(try store.markStopped("c:/users/alice/docs/runaway.pdf", why: "timed out", caseInsensitiveWindows: false) == false)
+        #expect(try store.markStopped("c:/users/alice/docs/runaway.pdf", why: "timed out", caseInsensitiveWindows: true) == true)
+        #expect(try store.markStopped("d:\\projects\\big/spec.pdf", why: "ran out of memory", caseInsensitiveWindows: true) == true)
+
+        let files = try store.failedFiles(limit: 10)
+        #expect(files.count == 1)
+        #expect(files[0].path == "C:\\Users\\Alice\\Docs\\Runaway.PDF")
+        #expect(files[0].detail == "It timed out")
+        let partialRow = try store.files(under: ["D:/Projects"]).first { $0.id == partialID }
+        #expect(partialRow?.state == "done")
+        #expect(id > 0)
+    }
+
+    @Test func isAbsolutePathHandlesPOSIXDriveAndUNCPaths() {
+        #expect(FolderSelection.isAbsolutePath("/Users/alice/doc.pdf", isWindows: false) == true)
+        #expect(FolderSelection.isAbsolutePath("relative/doc.pdf", isWindows: false) == false)
+        #expect(FolderSelection.isAbsolutePath("C:\\Users\\alice\\doc.pdf", isWindows: false) == false)
+
+        #expect(FolderSelection.isAbsolutePath("C:\\Users\\alice\\doc.pdf", isWindows: true) == true)
+        #expect(FolderSelection.isAbsolutePath("c:/Users/alice/doc.pdf", isWindows: true) == true)
+        #expect(FolderSelection.isAbsolutePath("\\\\server\\share\\file.txt", isWindows: true) == true)
+        #expect(FolderSelection.isAbsolutePath("//server/share/file.txt", isWindows: true) == true)
+        #expect(FolderSelection.isAbsolutePath("/abs/path", isWindows: true) == true)
+        #expect(FolderSelection.isAbsolutePath("C:relative.txt", isWindows: true) == false)
+        #expect(FolderSelection.isAbsolutePath("C:", isWindows: true) == false)
+        #expect(FolderSelection.isAbsolutePath("1:\\bad\\path", isWindows: true) == false)
+        #expect(FolderSelection.isAbsolutePath("\\drive-relative.txt", isWindows: true) == false)
+        #expect(FolderSelection.isAbsolutePath("", isWindows: true) == false)
+    }
 }
 
 /// Sets an environment variable of this process, or removes it (nil).

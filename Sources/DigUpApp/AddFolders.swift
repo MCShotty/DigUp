@@ -34,6 +34,26 @@ final class AddFoldersController: NSObject, NSWindowDelegate {
         let selection = code
             ? FolderSelection(skipped: settings.codeExcluded.map(\.path), kept: settings.codeRoots.map(\.path))
             : FolderSelection(skipped: settings.excludedFolders.map(\.path), kept: settings.roots.map(\.path))
+        if code, UserDefaults.standard.string(forKey: "codeLocations") == nil {
+            let choices = FolderChoices(rows: [], selection: selection, types: [], code: true)
+            choices.loading = true
+            self.choices = choices
+            present(choices, on: window)
+            let searchedRoots = settings.roots
+            Task { [weak self] in
+                let found = await Task.detached(priority: .userInitiated) {
+                    CodeFolders.candidates(searched: searchedRoots)
+                }.value
+                guard let self, self.choices === choices else { return }
+                let suggestions = found.filter { !selection.isSearched($0.path) }
+                choices.loading = false
+                if !suggestions.isEmpty {
+                    choices.add(suggestions)
+                }
+                log("add code folders: \(choices.rows.count) to choose from")
+            }
+            return
+        }
         let suggestions = (code ? CodeFolders.candidates(searched: settings.roots) : OnboardingState.candidates())
             .filter { !selection.isSearched($0.path) }
         let choices = FolderChoices(rows: suggestions, selection: selection, types: code ? [] : settings.excludedTypes,
@@ -41,7 +61,7 @@ final class AddFoldersController: NSObject, NSWindowDelegate {
         self.choices = choices
         // Snapshot runs never put an open panel on screen (-debugChoices picks folders instead).
         guard suggestions.isEmpty, !AppController.offscreen else { return present(choices, on: window) }
-        app.pickFolders(for: window, prompt: "Add Folders") { [weak self] picked in
+        app.pickFolders(for: window, prompt: "Add folders") { [weak self] picked in
             guard let self, self.choices === choices else { return }
             guard !picked.isEmpty else {
                 self.choices = nil
@@ -62,7 +82,7 @@ final class AddFoldersController: NSObject, NSWindowDelegate {
         panel.title = code ? "Add Code Folders" : "Add Folders"
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        panel.setContentSize(NSSize(width: 600, height: 540))
+        panel.setContentSize(NSSize(width: LayoutMetrics.contentWidth + 40, height: 540))
         if let parent = window, parent.isVisible {
             let parentFrame = parent.frame
             let size = panel.frame.size
@@ -73,13 +93,13 @@ final class AddFoldersController: NSObject, NSWindowDelegate {
         }
         self.sheet = panel
         choices.startEstimates()
-        log("add folders: \(choices.rows.count) to choose from")
+        if !choices.loading { log("add folders: \(choices.rows.count) to choose from") }
         guard !AppController.offscreen else { return }   // snapshot runs draw it without showing it
         app.present(panel)
     }
 
     private func pick() {
-        app.pickFolders(for: sheet, prompt: "Add Folders") { [weak self] picked in
+        app.pickFolders(for: sheet, prompt: "Add folders") { [weak self] picked in
             guard !picked.isEmpty else { return }
             self?.choices?.add(picked)
         }
@@ -138,24 +158,32 @@ private struct AddFoldersView: View {
                               subtitle: "Open a folder to pick specific subfolders.")
                 }
                 ScrollView {
-                    FolderList(choices: choices, addTitle: "Choose Another Folder…", add: pick)
+                    if choices.code, !choices.loading, choices.rows.isEmpty {
+                        Text("No code folders found in your home folder. Add folders that hold your repositories.")
+                            .font(Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 6)
+                    }
+                    FolderList(choices: choices, addTitle: "Choose another folder…", add: pick)
                     if choices.code { CodeFolderNote().padding(.top, 8) }
                 }
                 .scrollBounceBehavior(.basedOnSize)
             }
-            .padding(.horizontal, 28)
+            .frame(width: LayoutMetrics.contentWidth)
+            .padding(.horizontal, 20)
             .padding(.top, 24)
             .padding(.bottom, 12)
             Divider()
             HStack(spacing: 12) {
                 Spacer(minLength: 8)
                 Text(summary)
-                    .font(Typography.caption)
+                    .font(Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Button("Cancel", action: cancel)
                     .keyboardShortcut(.cancelAction)
-                Button(choices.code ? "Add Code Folders" : "Add Folders", action: add)
+                Button(choices.code ? "Add code folders" : "Add folders", action: add)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!choices.changesSomething)
             }
@@ -163,13 +191,14 @@ private struct AddFoldersView: View {
             .padding(.horizontal, 20)
             .frame(height: 60)
         }
-        .frame(width: 600, height: 540)
+        .frame(width: LayoutMetrics.contentWidth + 40, height: 540)
     }
 
     private var summary: String {
+        guard !choices.loading else { return "Finding folders…" }
         guard choices.changesSomething else { return "Select folders to add" }
         guard choices.estimatesDone else { return "Estimating folders…" }
-        let time = choices.totalSeconds < 1 ? "under a second" : "about \(roughDuration(choices.totalSeconds))"
+        let time = choices.totalSeconds < 1 ? "< 1 s" : "about \(roughDuration(choices.totalSeconds))"
         if choices.code {
             return "Adds \(time) of indexing and \(roughBytes(choices.totalBytes))"
         }

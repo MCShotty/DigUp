@@ -12,7 +12,8 @@
   (function (d) {
     try { var t = localStorage.getItem("digup-theme"); if (t === "dark" || t === "light") d.setAttribute("data-theme", t); } catch (e) {}
     var ua = navigator.userAgent || "", p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
-    var os = /Mac/i.test(p) && !/iPhone|iPad/.test(ua) ? "mac" : /Win/i.test(p) ? "windows" : /Linux|X11|CrOS/i.test(p) && !/Android/i.test(ua) ? "linux" : "";
+    var isIPad = /iPad/.test(ua) || (/Mac/i.test(p) && navigator.maxTouchPoints > 1);
+    var os = /Mac/i.test(p) && !/iPhone/.test(ua) && !isIPad ? "mac" : /Win/i.test(p) ? "windows" : /Linux|X11|CrOS/i.test(p) && !/Android/i.test(ua) ? "linux" : "";
     if (os) d.setAttribute("data-os", os);
     d.classList.add("js");
   })(document.documentElement);
@@ -22,8 +23,8 @@
 <link rel="icon" href="{{ asset('img/icon.svg') }}" type="image/svg+xml">
 <link rel="apple-touch-icon" href="{{ asset('img/icon-180.png') }}">
 <link rel="alternate" type="application/atom+xml" title="DigUp releases" href="{{ url('changelog/feed.xml') }}">
-<meta name="theme-color" content="#f5f7f1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0f1712" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf9f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1e1e20" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="DigUp">
 <meta property="og:title" content="{{ 'DigUp. Describe it. Dig it up.' if page.url == '' else full_title }}">
@@ -47,15 +48,15 @@
       <a href="{{ url('docs/') }}"{% if page.url.startswith('docs/') and page.url != 'docs/troubleshooting/' %} aria-current="page"{% endif %}>Docs</a>
       <a href="{{ url('docs/troubleshooting/') }}"{% if page.url == 'docs/troubleshooting/' %} aria-current="page"{% endif %}>Help</a>
       <a href="{{ url('changelog/') }}"{% if page.url == 'changelog/' %} aria-current="page"{% endif %}>Changelog</a>
-      <a class="nav-donate" href="{{ url('donate/') }}"{% if page.url == 'donate/' %} aria-current="page"{% endif %}>{{ icon('heart') }}Donate</a>
+      <a href="{{ url('donate/') }}"{% if page.url == 'donate/' %} aria-current="page"{% endif %}>Donate</a>
     </div>
     <div class="nav-tools">
       <button class="search-trigger" type="button" data-search-open aria-label="Search the site">
         {{ icon('search') }}<span class="search-trigger-label">Search</span><kbd class="os-mac">⌘K</kbd><kbd class="os-other">Ctrl K</kbd>
       </button>
-      <a class="gh" href="{{ site.github }}" aria-label="DigUp on GitHub, {{ stars }} stars">{{ icon('github') }}<span data-stars>{{ ('%.1fk' % (stars / 1000)).replace('.0k', 'k') if stars >= 1000 else stars }}</span></a>
+      <a class="gh" href="{{ site.github }}" aria-label="DigUp on GitHub{% if stars %}, {{ stars }} stars{% endif %}">{{ icon('github') }}<span data-stars{% if not stars %} hidden{% endif %}>{% if stars %}{{ ('%.1fk' % (stars / 1000)).replace('.0k', 'k') if stars >= 1000 else stars }}{% endif %}</span></a>
       <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch between light and dark">{{ icon('moon', 'moon') }}{{ icon('sun', 'sun') }}</button>
-      <a class="btn btn-primary btn-sm nav-download" href="{{ url('download/') }}"{% if page.url == 'download/' %} aria-current="page"{% endif %}>Download</a>
+      <a class="btn btn-quiet btn-sm nav-download" href="{{ url('download/') }}"{% if page.url == 'download/' %} aria-current="page"{% endif %}>Download</a>
       <details class="nav-menu">
         <summary aria-label="Menu">{{ icon('menu', 'open') }}{{ icon('close', 'shut') }}</summary>
         <div class="nav-sheet">
@@ -64,7 +65,7 @@
           <a href="{{ url('docs/') }}">Docs</a>
           <a href="{{ url('docs/troubleshooting/') }}">Help</a>
           <a href="{{ url('changelog/') }}">Changelog</a>
-          <a class="nav-donate" href="{{ url('donate/') }}">{{ icon('heart') }}Donate</a>
+          <a href="{{ url('donate/') }}">Donate</a>
           <a href="{{ site.github }}">GitHub</a>
         </div>
       </details>
@@ -124,7 +125,8 @@
 <dialog class="finder" data-finder aria-label="Search DigUp's site">
   <div class="finder-field">
     {{ icon('search') }}
-    <input id="finder-input" type="search" autocomplete="off" spellcheck="false" enterkeyhint="go"
+    <input id="finder-input" type="search" role="combobox" aria-expanded="false" aria-autocomplete="list"
+           autocomplete="off" spellcheck="false" enterkeyhint="go"
            placeholder="Describe it: “model download blocked”, “shortcut on Wayland”…" aria-controls="finder-list">
     <button class="finder-esc" type="button" data-finder-close>esc</button>
   </div>
