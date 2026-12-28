@@ -102,7 +102,6 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         let header = NSMenuItem()
         let view = AutoSizingMenuView(rootView: MenuStatusView(model: model))
-        view.sizingOptions = .intrinsicContentSize
         view.frame.size = view.fittingSize
         header.view = view
         menu.addItem(header)
@@ -164,14 +163,39 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 }
 
 /// Resizes its height whenever the hosted SwiftUI menu status grows or shrinks while the menu is open.
-private final class AutoSizingMenuView<Content: View>: NSHostingView<Content> {
+/// Wraps `NSHostingView` in a plain `NSView` instead of subclassing generic `NSHostingView<Content>` so Apple
+/// Swift 6.3's release SIL inliner doesn't crash on synthesized `deinit`.
+private final class AutoSizingMenuView: NSView {
+    private let hosting: NSHostingView<MenuStatusView>
+
+    init(rootView: MenuStatusView) {
+        self.hosting = NSHostingView(rootView: rootView)
+        super.init(frame: .zero)
+        hosting.sizingOptions = .intrinsicContentSize
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var fittingSize: NSSize { hosting.fittingSize }
+
     override func layout() {
         super.layout()
-        let fit = fittingSize
+        let fit = hosting.fittingSize
         guard abs(frame.size.height - fit.height) > 0.5 else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let latest = self.fittingSize
+            let latest = self.hosting.fittingSize
             guard abs(self.frame.size.height - latest.height) > 0.5 else { return }
             self.frame.size = NSSize(width: max(self.frame.size.width, latest.width), height: latest.height)
             if let item = self.enclosingMenuItem {
