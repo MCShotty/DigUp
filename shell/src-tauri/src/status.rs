@@ -101,10 +101,12 @@ impl Status {
                     }
                 }
                 "file" => {
-                    self.code_pending = self.code_pending.saturating_sub(1);
-                    if matches!(event["state"].as_str(), Some("done" | "partial")) {
-                        self.code_searchable += 1;
-                    }
+                    advance_file_counts(
+                        self.code_files,
+                        &mut self.code_searchable,
+                        &mut self.code_pending,
+                        event["state"].as_str(),
+                    );
                     if self.code_only_indexing && self.files == 0 {
                         self.current_file = None;
                         self.current_kind = None;
@@ -188,10 +190,12 @@ impl Status {
                 self.last_error = None;
                 self.activity = Activity::Indexing { done: count("done"), total: count("total") };
                 // The counts come with a sync; each file read since leaves "waiting".
-                self.pending = self.pending.saturating_sub(1);
-                if matches!(event["state"].as_str(), Some("done" | "partial")) {
-                    self.searchable += 1;
-                }
+                advance_file_counts(
+                    self.files,
+                    &mut self.searchable,
+                    &mut self.pending,
+                    event["state"].as_str(),
+                );
             }
             "rest" => {
                 self.code_only_indexing = false;
@@ -450,6 +454,22 @@ impl Status {
             },
             "model": model,
         })
+    }
+}
+
+/// Updates `(searchable, pending)` on a `"file"` event without double-counting already-searchable modified files
+/// when `files` is known from a prior count-bearing event.
+fn advance_file_counts(files: u64, searchable: &mut u64, pending: &mut u64, state: Option<&str>) {
+    *pending = pending.saturating_sub(1);
+    if matches!(state, Some("done" | "partial")) {
+        if files > 0 {
+            let cap = files.saturating_sub(*pending);
+            if *searchable < cap {
+                *searchable = searchable.saturating_add(1).min(cap);
+            }
+        } else {
+            *searchable = searchable.saturating_add(1);
+        }
     }
 }
 
@@ -728,5 +748,31 @@ mod tests {
 
         let unlabeled = json!({"state": "npu_setup"});
         assert_eq!(status.line(true, &unlabeled), "Setting up OpenVINO…");
+    }
+
+    #[test]
+    fn reindexed_modified_files_do_not_double_count_searchable() {
+        let mut status = Status::default();
+        // 10 files already searchable, 2 modified files pending.
+        status.apply(&json!({"event": "sync", "new": 2, "files": 10, "searchable": 10, "pending": 2}));
+        status.apply(&json!({"event": "file", "state": "done", "done": 1, "total": 2}));
+        status.apply(&json!({"event": "file", "state": "done", "done": 2, "total": 2}));
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.searchable, 10);
+
+        // Mixed: 5 new + 5 already searchable (files=20, searchable=15, pending=10).
+        status.apply(&json!({"event": "sync", "new": 10, "files": 20, "searchable": 15, "pending": 10}));
+        for i in 1..=10 {
+            status.apply(&json!({"event": "file", "state": "done", "done": i, "total": 10}));
+        }
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.searchable, 20);
+
+        // Same clamping applies to code-index counts.
+        status.apply(&json!({"event": "sync", "code": true, "new": 2, "files": 5, "searchable": 5, "pending": 2}));
+        status.apply(&json!({"event": "file", "code": true, "state": "partial", "done": 1, "total": 2}));
+        status.apply(&json!({"event": "file", "code": true, "state": "done", "done": 2, "total": 2}));
+        assert_eq!(status.code_pending, 0);
+        assert_eq!(status.code_searchable, 5);
     }
 }

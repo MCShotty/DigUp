@@ -27,9 +27,6 @@ final class SearchPanelController {
     static let expandedHeight: CGFloat = 480
     static let rowsPerGroup = 6
     static let typingPause: Duration = .milliseconds(120)
-    /// It fades in and out, like Spotlight's panel.
-    static let fadeIn: TimeInterval = 0.15
-    static let fadeOut: TimeInterval = 0.12
     /// The selectable row that folds and unfolds the weaker matches.
     static let weakerToggle = "\u{0}weaker"
 
@@ -50,6 +47,7 @@ final class SearchPanelController {
     @ObservationIgnored private unowned let app: AppController
     @ObservationIgnored private var window: SearchPanelWindow?
     @ObservationIgnored weak var field: NSTextField?
+    @ObservationIgnored private var pendingFocus = false
     @ObservationIgnored private var generation = 0
     /// The generation whose final (meaning) results are showing; late keyword results must not replace them.
     @ObservationIgnored private var finalGeneration = -1
@@ -60,8 +58,6 @@ final class SearchPanelController {
     @ObservationIgnored private var resignObserver: NSObjectProtocol?
     @ObservationIgnored private var keyWindowObserver: NSObjectProtocol?
     @ObservationIgnored private var shownAt = Date.distantPast
-    /// Fading out: still on screen, but gone as far as everything else is concerned.
-    @ObservationIgnored private var fading = false
     /// The panel took the Dock icon away from an open window (see `show()`); it comes back once the panel is gone.
     @ObservationIgnored private var withoutDockIcon = false
     @ObservationIgnored private var activity: NSObjectProtocol?
@@ -80,7 +76,7 @@ final class SearchPanelController {
         engine = app.engine
     }
 
-    var isVisible: Bool { window?.isVisible == true && !fading }
+    var isVisible: Bool { window?.isVisible == true }
     var windowNumber: Int { window?.windowNumber ?? 0 }
     var isPreviewing: Bool { QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible }
     /// The selectable rows in order: strong results group by group, the fold, then the weaker ones if unfolded.
@@ -91,6 +87,25 @@ final class SearchPanelController {
     }
     var rows: [ResultRow] { results.groups.flatMap(\.rows) + (showWeaker ? results.weaker : []) }
     var selectedRow: ResultRow? { rows.first { $0.id == selection } }
+
+    func didMakeField(_ field: NSTextField) {
+        self.field = field
+        guard pendingFocus else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pendingFocus, self.isVisible else { return }
+            self.focusSearchField()
+        }
+    }
+
+    private func focusSearchField() {
+        guard let window, let field else {
+            pendingFocus = true
+            return
+        }
+        pendingFocus = false
+        window.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)   // like Spotlight: the last query, selected
+    }
 
     // MARK: Showing
 
@@ -115,19 +130,11 @@ final class SearchPanelController {
         // Activate for real: a background app's main thread drops to efficiency cores (App Nap), which can make
         // search 5× slower.
         bringAppToFront()
-        fading = false   // shown again while it faded out: it comes back from where it got to
         window.ignoresMouseEvents = false
         window.canHide = true
-        if !window.isVisible { window.alphaValue = 0 }
+        window.alphaValue = 1
         window.makeKeyAndOrderFront(nil)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Self.fadeIn
-            window.animator().alphaValue = 1
-        }
-        if let field {
-            window.makeFirstResponder(field)
-            field.currentEditor()?.selectAll(nil)   // like Spotlight: the last query, selected
-        }
+        focusSearchField()
         installKeyMonitor()
         if activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
@@ -141,40 +148,31 @@ final class SearchPanelController {
     }
 
     func hide() {
+        pendingFocus = false
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
         removeKeyMonitor()
-        PreviewPlayback.shared.stop()
+        if let key = selectedRow?.previewKey { PreviewPlayback.shared.stop(for: key) }
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
-        guard let window, window.isVisible, !fading else {
+        guard let window, window.isVisible else {
             DispatchQueue.main.async { [weak self] in self?.app.clearCachesIfIdle() }
             return
         }
-        fading = true
-        DispatchQueue.main.async { [weak self] in self?.app.clearCachesIfIdle() }
         window.ignoresMouseEvents = true
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Self.fadeOut
-            window.animator().alphaValue = 0
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.fading else { return }   // shown again meanwhile
-                self.fading = false
-                window.orderOut(nil)
-                window.canHide = true
-                if self.withoutDockIcon {
-                    self.withoutDockIcon = false
-                    // Back, unless the window it stepped away for closed meanwhile.
-                    if NSApp.windows.contains(where: {
-                        $0 !== window && $0.level == .normal && ($0.isVisible || $0.isMiniaturized)
-                    }) {
-                        NSApp.setActivationPolicy(.regular)
-                    }
-                }
+        window.orderOut(nil)
+        window.canHide = true
+        if withoutDockIcon {
+            withoutDockIcon = false
+            // Back, unless the window it stepped away for closed meanwhile.
+            if NSApp.windows.contains(where: {
+                $0 !== window && $0.level == .normal && ($0.isVisible || $0.isMiniaturized)
+            }) {
+                NSApp.setActivationPolicy(.regular)
             }
         }
+        DispatchQueue.main.async { [weak self] in self?.app.clearCachesIfIdle() }
     }
 
     // MARK: Searching
@@ -408,6 +406,7 @@ final class SearchPanelController {
     func select(_ row: ResultRow) {
         selection = row.id
         navigated = true
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { updateQuickLook() }
     }
 
     // MARK: Actions

@@ -47,6 +47,10 @@ final class ModelDownload {
     @ObservationIgnored private let ioQueue = DispatchQueue(label: "DigUp.modelDownload", qos: .utility)
     /// Files whose `.partial` was chosen by hand (`use`): one that fails its check says so rather than downloading.
     @ObservationIgnored private var chosen = Set<String>()
+    /// Files whose Hugging Face cache copy failed to copy or failed verification: bypassed in favor of HTTP download.
+    @ObservationIgnored private var failedCacheCopies = Set<String>()
+    /// The file currently being verified from the Hugging Face cache (so a bad copy doesn't burn HTTP retry attempts).
+    @ObservationIgnored private var activeCacheCopy: String?
 
     init(folder: URL) {
         self.folder = folder
@@ -72,9 +76,9 @@ final class ModelDownload {
         switch phase {
         case .needed: return "Not downloaded yet"
         case .downloading:
-            let percent = "\(Int((fraction * 100).rounded(.down)))%"
+            let percent = percentText(fraction)
             guard let left = secondsLeft else { return percent }
-            return percent + ", " + (left < 50 ? "less than a minute left" : "about \(roughDuration(left)) left")
+            return percent + ", " + (left < 60 ? "< 1 min left" : "about \(roughDuration(left)) left")
         case .verifying: return "Checking the download…"
         case .retrying: return "Waiting for the network…"
         case .failed(let message): return message
@@ -99,6 +103,7 @@ final class ModelDownload {
         guard let file = missing.first else {
             phase = .ready
             received = total
+            activeCacheCopy = nil
             log("model: ready in \(tildePath(folder.path))")
             onReady()
             return
@@ -110,7 +115,7 @@ final class ModelDownload {
             var folder = self.folder
             try folder.setResourceValues(values)
         } catch {
-            phase = .failed("Can't create \(tildePath(folder.path))")
+            phase = .failed("Can't create \(tildePath(folder.path)). Check disk permissions or free space.")
             log("model: can't create \(folder.path): \(error)")
             return
         }
@@ -118,18 +123,21 @@ final class ModelDownload {
             sum + max(0, item.bytes - min(partialBytes(of: item), item.bytes))
         } + 200_000_000
         if let free = freeSpace(), free < needed {
-            phase = .failed("Needs \(bytes(needed)) free on this disk")
+            phase = .failed("Needs \(bytes(needed)) free on this disk. Free up space and retry.")
             log("model: needs \(bytes(needed)) free, \(bytes(free)) is free")
             return
         }
-        if !chosen.contains(file.name), let cached = ModelFiles.cachedCopy(of: file) {
+        if !chosen.contains(file.name), !failedCacheCopies.contains(file.name),
+           let cached = ModelFiles.cachedCopy(of: file) {
             phase = .verifying
+            activeCacheCopy = file.name
             let current = attempts.next()
             let partial = folder.appendingPathComponent(file.name + ".partial")
             ioQueue.async { [weak self, attempts] in
                 guard attempts.isCurrent(current) else { return }
                 try? FileManager.default.removeItem(at: partial)
-                let copied = (try? FileManager.default.copyItem(at: cached, to: partial)) != nil
+                let resolved = cached.resolvingSymlinksInPath()
+                let copied = (try? FileManager.default.copyItem(at: resolved, to: partial)) != nil
                 DispatchQueue.main.async { [weak self] in
                     guard let self, attempts.isCurrent(current) else { return }
                     log("model: \(file.name) " + (copied ? "copied from the Hugging Face cache"
@@ -138,6 +146,8 @@ final class ModelDownload {
                         fileStarted = Date()
                         finished(file, .downloaded(partial))
                     } else {
+                        activeCacheCopy = nil
+                        failedCacheCopies.insert(file.name)
                         download(file)
                     }
                 }
@@ -148,11 +158,13 @@ final class ModelDownload {
     }
 
     private func download(_ file: ModelFiles.File) {
+        activeCacheCopy = nil
         let done = completedBytes()
         let resumeAt = partialBytes(of: file)
         log("model: downloading \(file.name)" + (resumeAt > 0 ? " from \(bytes(resumeAt)) (resumed)" : ""))
         phase = .downloading
         fileStarted = Date()
+        bytesPerSecond = 0
         samples = []
         let current = attempts.next()   // callbacks from an earlier attempt are ignored
         let fetcher = FileFetcher(file: file, folder: folder, progress: { [weak self, attempts] written in
@@ -200,6 +212,7 @@ final class ModelDownload {
             phase = .verifying
             let started = Date()
             let current = attempts.next()
+            let fromCache = activeCacheCopy == file.name
             ioQueue.async { [weak self, folder, attempts] in
                 guard attempts.isCurrent(current) else { return }
                 let size = FileFetcher.size(of: partial)
@@ -226,23 +239,34 @@ final class ModelDownload {
                     if let moveFailure {
                         log("model: couldn't install \(file.name): \(moveFailure)")
                         chosen.remove(file.name)
+                        activeCacheCopy = nil
                         received = bytesOnDisk()
-                        phase = .failed("Couldn't save \(file.name) in \(tildePath(folder.path))")
+                        phase = .failed("Couldn't save \(file.name): \(moveFailure). Check free space and permissions.")
                         return
                     }
                     log("model: \(file.name) \(good ? "checked" : "FAILED its check (\(size) of \(file.bytes) bytes)") in "
                         + "\(ms(since: started)), downloaded in \(String(format: "%.1f s", seconds))")
                     if good {
                         chosen.remove(file.name)
+                        failedCacheCopies.remove(file.name)
+                        activeCacheCopy = nil
+                        failedChecks = 0
                         next()
                     } else if chosen.remove(file.name) != nil {
+                        activeCacheCopy = nil
                         // Chosen by hand: say so, rather than download what the network may block.
-                        phase = .failed("The chosen \(file.name) isn't the right file")
+                        phase = .failed("The selected \(file.name) didn't match the expected checksum. Download or select the original file.")
+                    } else if fromCache {
+                        activeCacheCopy = nil
+                        failedCacheCopies.insert(file.name)
+                        received = bytesOnDisk()
+                        log("model: cached copy of \(file.name) failed verification; downloading instead")
+                        next()
                     } else {
                         failedChecks += 1
                         received = bytesOnDisk()
                         if failedChecks >= 2 {
-                            phase = .failed("The download was damaged twice. Try again later.")
+                            phase = .failed("The downloaded file failed verification twice. Retry download or select the model files manually.")
                         } else {
                             next()
                         }
@@ -252,6 +276,7 @@ final class ModelDownload {
         case .failed(let message, let retry):
             received = bytesOnDisk()
             bytesPerSecond = 0
+            activeCacheCopy = nil
             guard retry else {
                 phase = .failed(message)
                 log("model: stopped: \(message)")
@@ -282,12 +307,13 @@ final class ModelDownload {
         let missing = ModelFiles.missing(in: folder)
         var picked: [(file: ModelFiles.File, url: URL)] = []
         var alreadyPresent = false
-        var problem = "Those aren't the model's files"
+        let expected = ModelFiles.all.map { "\($0.name) (\(bytes($0.bytes)))" }.joined(separator: " and ")
+        var problem = "Those aren't the expected model files: \(expected)."
         for url in urls {
             let size = FileFetcher.size(of: url)
             guard let file = ModelFiles.all.first(where: { $0.bytes == size }) else {
                 if let named = ModelFiles.all.first(where: { $0.name == url.lastPathComponent }) {
-                    problem = "The chosen \(named.name) is \(bytes(size)), not \(bytes(named.bytes))"
+                    problem = "The selected \(named.name) is \(bytes(size)), expected \(bytes(named.bytes))."
                 }
                 continue
             }
@@ -307,23 +333,32 @@ final class ModelDownload {
                     onReady()
                     return
                 }
-                problem = "That file is already installed; choose \(missing.map(\.name).joined(separator: " and "))"
+                problem = "That file is already installed; select \(missing.map(\.name).joined(separator: " and "))."
             }
             log("model: none of the chosen files is a model file (\(urls.map(\.lastPathComponent))): \(problem)")
-            if phase != .ready, !isActive { phase = .failed(problem) }
+            if case .retrying = phase {
+                retryWork?.cancel()
+                retryWork = nil
+                fetcher?.cancel()
+                fetcher = nil
+                phase = .failed(problem)
+            } else if phase != .ready, !isActive {
+                phase = .failed(problem)
+            }
             return
         }
         let copyNeeded = picked.reduce(Int64(0)) { sum, item in
             sum + max(0, item.file.bytes - min(partialBytes(of: item.file), item.file.bytes))
         } + 200_000_000
         if let free = freeSpace(), free < copyNeeded {
-            phase = .failed("Needs \(bytes(copyNeeded)) free on this disk")
+            phase = .failed("Needs \(bytes(copyNeeded)) free on this disk. Free up space and retry.")
             log("model: chosen files need \(bytes(copyNeeded)) free, \(bytes(free)) is free")
             return
         }
         // What was downloading stops: these take its place (a stopped fetcher's callbacks are ignored).
         fetcher?.cancel()
         fetcher = nil
+        activeCacheCopy = nil
         let current = attempts.next()
         retryWork?.cancel()
         phase = .verifying
@@ -360,9 +395,9 @@ final class ModelDownload {
             DispatchQueue.main.async { [weak self] in
                 guard let self, attempts.isCurrent(current) else { return }
                 if copiedFiles.isEmpty {
-                    let detail = copyFailure ?? "couldn't copy the chosen files"
+                    let detail = copyFailure ?? "permission denied or unreadable file"
                     log("model: couldn't copy chosen files: \(detail)")
-                    phase = .failed("Couldn't copy the chosen files (\(detail))")
+                    phase = .failed("Couldn't copy the selected files (\(detail)). Check free space and permissions.")
                     return
                 }
                 chosen.formUnion(copiedFiles)
@@ -370,7 +405,7 @@ final class ModelDownload {
                 if !failedFiles.isEmpty {
                     let detail = copyFailure ?? "copy failed"
                     log("model: copied \(copiedFiles.joined(separator: ", ")), failed \(failedFiles.joined(separator: ", ")): \(detail)")
-                    phase = .failed("Couldn't copy \(failedFiles.joined(separator: ", ")) (\(detail))")
+                    phase = .failed("Couldn't copy \(failedFiles.joined(separator: ", ")) (\(detail)). Check free space and permissions.")
                     return
                 }
                 log("model: chosen by hand: \(copiedFiles.joined(separator: ", "))")

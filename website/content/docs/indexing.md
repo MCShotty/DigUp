@@ -29,7 +29,7 @@ Index only at set hours, in Settings → Folders, keeps reading to the hours you
 
 DigUp watches the folders you chose. When something changes, it waits a moment for things to settle, compares sizes and dates, and reads only what's new or changed. A new screenshot is searchable about a second after it lands. There's no periodic rescan of your disk. On a Mac, changes DigUp wouldn't index, like a database or a log being rewritten, are ignored.
 
-The model runs in a helper process that quits when it's done. The app itself stays small, about {{ site.numbers.idle_mac }} of memory on a Mac while idle; during the first pass, the helper uses up to about 2 GB.
+The model runs in a background process that quits when it's done. The app itself stays small, about {{ site.numbers.idle_mac }} of memory on a Mac while idle; during the first pass, the background process uses up to about 2 GB.
 
 ## When the model changes
 

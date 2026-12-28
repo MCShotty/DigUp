@@ -1,3 +1,4 @@
+import AVKit
 import AppKit
 import DigUpKit
 import Observation
@@ -17,6 +18,12 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
     init(app: AppController) {
         self.app = app
         search = SearchModel(engine: app.engine)
+        super.init()
+        search.onSelectionChanged = { [weak self] in
+            if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
+                self?.updateQuickLook()
+            }
+        }
     }
 
     var isVisible: Bool { window?.isVisible == true }
@@ -24,13 +31,22 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
     func show(query: String? = nil, kind: ResultGroupKind? = nil) {
         app.engine.prewarm()
         let window = self.window ?? makeWindow()
+        if !app.model.hasCode, search.filter == .code {
+            search.setFilter(nil)
+        }
         if let query {
             search.set(query: query, filter: kind)
         } else {
             search.resumeIfNeeded()
         }
         app.present(window)
-        if !AppController.offscreen { window.makeFirstResponder(search.field) }
+        if !AppController.offscreen {
+            if let field = search.field {
+                window.makeFirstResponder(field)
+            } else {
+                search.focusOnAttach = true
+            }
+        }
         installKeyMonitor()
     }
 
@@ -68,7 +84,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         }
         removeKeyMonitor()
         search.cancel()
-        PreviewPlayback.shared.stop()
+        if let key = search.selectedRow?.previewKey { PreviewPlayback.shared.stop(for: key) }
         window?.contentView = nil
         window = nil
         app.windowClosed()
@@ -104,6 +120,22 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         mouseMonitor = nil
     }
 
+    private var controlOrMediaHasFocus: Bool {
+        var responder = window?.firstResponder
+        while let current = responder {
+            if current is NSButton || current is AVPlayerView || current is NSSegmentedControl
+                || current is NSSlider || current is NSPopUpButton {
+                return true
+            }
+            if let view = current as? NSView {
+                responder = view.superview
+            } else {
+                break
+            }
+        }
+        return false
+    }
+
     /// Arrows move through the grid (← → only once you've arrowed, so they still move the cursor while you type),
     /// ↩ opens, ⌘↩ reveals, Space previews, ⌘C copies, ⌥⌘C copies path, Esc closes the preview or clears the search.
     private func handle(_ event: NSEvent) -> Bool {
@@ -122,6 +154,11 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             guard modifiers.isEmpty, search.navigated || previewing else { return false }
             search.move(by: event.keyCode == 124 ? 1 : -1)
         case 36, 76:   // ↩
+            if event.window === window, controlOrMediaHasFocus { return false }
+            if search.selection == SearchPanelController.weakerToggle, modifiers.isEmpty {
+                search.toggleWeaker()
+                return true
+            }
             guard let row = search.selectedRow else { return false }
             if modifiers == .command {
                 NSWorkspace.shared.activateFileViewerSelecting([row.url])
@@ -130,8 +167,13 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             } else {
                 return false
             }
-        case 49 where modifiers.isEmpty && (search.navigated || previewing) && search.selectedRow != nil:   // Space
-            toggleQuickLook()
+        case 49 where modifiers.isEmpty && (search.navigated || previewing) && search.selection != nil:   // Space
+            if !previewing, controlOrMediaHasFocus { return false }
+            if search.selection == SearchPanelController.weakerToggle, !previewing {
+                search.toggleWeaker()
+            } else {
+                toggleQuickLook()
+            }
         case 18...23 where modifiers == .command:   // ⌘1 all, ⌘2…⌘6 one kind
             let kinds: [ResultGroupKind?] = [nil] + ResultGroupKind.files
             let index = [18, 19, 20, 21, 23, 22].firstIndex(of: Int(event.keyCode)) ?? 0   // key codes of 1…6
@@ -153,9 +195,13 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             if modifiers == .command, key == "y" {   // ⌘Y
                 toggleQuickLook()
                 handled = true
-            } else if modifiers == .command, key == "c", search.navigated {   // ⌘C
-                // Don't hijack copying selected text from the preview pane or search field.
-                if ((window?.firstResponder as? NSTextView)?.selectedRange().length ?? 0) > 0 { return false }
+            } else if modifiers == .command, key == "c" {   // ⌘C
+                // Don't hijack copying selected text from the preview pane or query field before navigating results.
+                let activeTextView = window?.firstResponder as? NSTextView
+                let previewTextSelected = activeTextView != nil && activeTextView !== search.field?.currentEditor()
+                    && (activeTextView?.selectedRange().length ?? 0) > 0
+                let queryTextSelected = (search.field?.currentEditor()?.selectedRange.length ?? 0) > 0
+                if previewTextSelected || (queryTextSelected && !search.navigated) { return false }
                 guard let row = search.selectedRow else { return false }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.writeObjects([row.url as NSURL])
@@ -241,6 +287,8 @@ final class SearchModel {
     /// The grid's columns right now (↑ ↓ move by a row).
     var columns = 4
     @ObservationIgnored weak var field: NSTextField?
+    @ObservationIgnored var focusOnAttach = false
+    @ObservationIgnored var onSelectionChanged: (() -> Void)?
     @ObservationIgnored private let engine: Engine
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -251,12 +299,38 @@ final class SearchModel {
         self.engine = engine
     }
 
+    /// Selectable row identifiers in order, including the weaker-matches fold row when present.
+    var rowIDs: [String] {
+        results.ranked.map(\.id)
+            + (results.weaker.isEmpty ? [] : [SearchPanelController.weakerToggle])
+            + (showWeaker ? results.weaker.map(\.id) : [])
+    }
+
     /// Every result shown, in order (strong ones, then the weaker ones once they're unfolded).
     var rows: [ResultRow] { results.ranked + (showWeaker ? results.weaker : []) }
 
     /// A search of code: the Code filter, or "code:" typed.
     var isCode: Bool { filter == .code || CodeQuery.text(of: query) != nil }
-    var selectedRow: ResultRow? { rows.first { $0.id == selection } ?? rows.first }
+    var selectedRow: ResultRow? {
+        if selection == SearchPanelController.weakerToggle { return nil }
+        return rows.first { $0.id == selection } ?? rows.first
+    }
+
+    func attachField(_ field: NSTextField) {
+        self.field = field
+        guard focusOnAttach else { return }
+        focusOnAttach = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let field = self.field else { return }
+            field.window?.makeFirstResponder(field)
+        }
+    }
+
+    func toggleWeaker() {
+        showWeaker.toggle()
+        selection = SearchPanelController.weakerToggle
+        navigated = true
+    }
 
     private var needsSearch: Bool {
         !hasResults && codePhase == nil && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -306,6 +380,7 @@ final class SearchModel {
     func select(_ row: ResultRow) {
         selection = row.id
         navigated = true
+        onSelectionChanged?()
     }
 
     /// A click in the search field: keys are the text's again.
@@ -325,7 +400,7 @@ final class SearchModel {
     }
 
     func move(by step: Int) {
-        let ids = rows.map(\.id)
+        let ids = rowIDs
         guard !ids.isEmpty else { return }
         let index = selection.flatMap { ids.firstIndex(of: $0) } ?? 0
         selection = ids[max(0, min(ids.count - 1, index + step))]
@@ -381,7 +456,7 @@ final class SearchModel {
                 resultsAreCode = true
                 results = ResultSet(hits, query: text, isCode: true)
                 showWeaker = false
-                if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+                if !rowIDs.contains(where: { $0 == selection }) { selection = rows.first?.id }
                 hasResults = true
                 log("window: code \"\(text)\": \(results.ranked.count) results + \(results.weaker.count) weaker")
             }
@@ -402,7 +477,7 @@ final class SearchModel {
             resultsAreCode = false
             results = ResultSet(shown, query: text)
             showWeaker = false
-            if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            if !rowIDs.contains(where: { $0 == selection }) { selection = rows.first?.id }
             hasResults = true
             log("window: \"\(text)\"\(filter.map { " in \($0.title)" } ?? ""): \(results.ranked.count) results "
                 + "+ \(results.weaker.count) weaker")
@@ -447,6 +522,11 @@ struct SearchWindowView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 820, minHeight: 520)
+        .onChange(of: model.hasCode) { _, hasCode in
+            if !hasCode, search.filter == .code {
+                search.setFilter(nil)
+            }
+        }
     }
 
     @ViewBuilder private var previewSidebar: some View {
@@ -464,14 +544,17 @@ struct SearchWindowView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             }
+        } else if search.hasResults, search.selection == SearchPanelController.weakerToggle {
+            WeakerExplainer(count: search.results.weaker.count, expanded: search.showWeaker)
+                .padding(16)
         } else {
             VStack(spacing: 0) {
                 PreviewSkeleton(imageSize: CGSize(width: 292, height: 230))
                     .padding(16)
                 Divider()
                 HStack(spacing: 8) {
-                    SkeletonBar(width: 72, height: 22, cornerRadius: 5)
-                    SkeletonBar(width: 108, height: 22, cornerRadius: 5)
+                    SkeletonBar(width: 72, height: 22, cornerRadius: 6)
+                    SkeletonBar(width: 108, height: 22, cornerRadius: 6)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 16)
@@ -486,22 +569,12 @@ struct SearchWindowView: View {
                 HStack(spacing: 9) {
                     Image(systemName: search.isCode ? FileKind.code.symbol : "magnifyingglass")
                         .font(.system(size: Typography.iconMedium, weight: .semibold))
-                        .foregroundStyle(Brand.ember)
+                        .foregroundStyle(.secondary)
                         .frame(width: 22)
                     SearchField(text: $search.query, fontSize: Typography.headingSize, placeholder: placeholder,
-                                onMake: { search.field = $0 }, onFocus: { fieldFocused = $0 })
+                                onMake: { search.attachField($0) }, onFocus: { fieldFocused = $0 })
                     if !search.query.isEmpty {
-                        Button {
-                            search.query = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: Typography.iconMedium))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Clear Search")
+                        ClearSearchButton { search.query = "" }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -510,9 +583,8 @@ struct SearchWindowView: View {
                 // Where typing goes, as a Mac text field shows it: a ring in the accent color while it has the cursor.
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(Color.accentColor.opacity(fieldFocused ? 0.6 : 0), lineWidth: 2))
-                .animation(.easeOut(duration: 0.15), value: fieldFocused)
                 ToolbarIconButton(symbol: "sidebar.right", active: search.showsPreview,
-                                  help: search.showsPreview ? "Hide Preview" : "Show Preview") {
+                                  help: search.showsPreview ? "Hide preview" : "Show preview") {
                     search.showsPreview.toggle()
                 }
                 ToolbarIconButton(symbol: "gearshape", active: false, help: "Settings (⌘,)") {
@@ -523,7 +595,7 @@ struct SearchWindowView: View {
             .frame(height: 52)
             KindFilters(search: search, showsCode: model.hasCode)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, LayoutMetrics.horizontalMargin)
         .padding(.bottom, 10)
     }
 
@@ -533,7 +605,7 @@ struct SearchWindowView: View {
             EmptyStateView(symbol: "folder",
                            title: "Choose folders to search",
                            message: "DigUp only searches the folders you pick.",
-                           actionTitle: "Choose Folders…",
+                           actionTitle: "Choose folders…",
                            action: { app.chooseFolders() })
         } else if let phase = search.codePhase {
             CodePromptView(isOff: phase == .codeOff,
@@ -580,12 +652,16 @@ struct SearchWindowView: View {
                 HStack(spacing: 5) {
                     if model.hasError {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Brand.warningText)
                     }
                     Text(model.statusLine)
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .rowHover(cornerRadius: 5)
             }
             .buttonStyle(.plain)
+            .padding(.horizontal, -6)
             .lineLimit(1)
             .help("Folders and indexing")
             Spacer()
@@ -599,15 +675,19 @@ struct SearchWindowView: View {
                     app.updates.checkNow()
                 } label: {
                     Label("DigUp \(version) is available", systemImage: "arrow.down.circle.fill")
-                        .foregroundStyle(Brand.ember)
+                        .foregroundStyle(Brand.warningText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .rowHover(cornerRadius: 5)
                 }
                 .buttonStyle(.plain)
+                .padding(.horizontal, -6)
                 .help("See what's new and update")
             }
         }
-        .font(Typography.caption)
+        .font(Typography.caption.monospacedDigit())
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, LayoutMetrics.horizontalMargin)
         .frame(height: 28)
     }
 
@@ -618,8 +698,28 @@ struct SearchWindowView: View {
 
     private var resultCount: String {
         let count = search.results.ranked.count
-        return (count == 1 ? "1 result" : "\(count) results")
-            + (search.results.weaker.isEmpty ? "" : ", \(search.results.weaker.count) weaker")
+        return (count == 1 ? "1 result" : "\(count.formatted()) results")
+            + (search.results.weaker.isEmpty ? "" : ", \(search.results.weaker.count.formatted()) weaker")
+    }
+}
+
+private struct ClearSearchButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: Typography.iconMedium))
+                .foregroundStyle(hovering ? .primary : .tertiary)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(hovering ? Color.primary.opacity(0.08) : Color.clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Clear search")
+        .accessibilityLabel("Clear search")
     }
 }
 
@@ -676,24 +776,42 @@ private struct KindFilters: View {
     private func chip(title: String, symbol: String?, count: Int?, selected: Bool, shortcut: Int? = nil,
                       action: @escaping () -> Void) -> some View {
         let number = shortcut ?? (ResultGroupKind.files.firstIndex { $0.title == title }).map { $0 + 2 } ?? 1
-        return Button(action: action) {
+        let shownCount = search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : count
+        return KindFilterChip(title: title, symbol: symbol, count: shownCount, selected: selected,
+                              shortcut: number, action: action)
+    }
+}
+
+private struct KindFilterChip: View {
+    let title: String
+    let symbol: String?
+    let count: Int?
+    let selected: Bool
+    let shortcut: Int
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
             HStack(spacing: 5) {
                 if let symbol { Image(systemName: symbol).font(.system(size: Typography.captionSize)) }
                 Text(title)
-                if let count, !search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("\(count)").monospacedDigit().opacity(0.6)
+                if let count {
+                    Text(count.formatted()).monospacedDigit().opacity(0.65)
                 }
             }
             .font(Typography.captionMedium)
-            .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+            .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Capsule().fill(selected ? AnyShapeStyle(Color.accentColor)
-                                                : AnyShapeStyle(Color.primary.opacity(0.06))))
+            .background(Capsule().fill(selected
+                ? AnyShapeStyle(Color.accentColor.opacity(hovering ? 0.22 : 0.16))
+                : AnyShapeStyle(Color.primary.opacity(hovering ? 0.1 : 0.06))))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help("\(title) (⌘\(number))")
+        .onHover { hovering = $0 }
+        .help("\(title) (⌘\(shortcut))")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -705,7 +823,7 @@ private struct ResultsGridSkeleton: View {
                       alignment: .leading, spacing: 18) {
                 ForEach(0..<12, id: \.self) { _ in GridCellSkeleton() }
             }
-            .padding(16)
+            .padding(LayoutMetrics.horizontalMargin)
         }
     }
 }
@@ -716,7 +834,8 @@ private struct CodeListSkeleton: View {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(0..<8, id: \.self) { _ in CodeRowSkeleton() }
             }
-            .padding(12)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 12)
         }
     }
 }
@@ -733,23 +852,25 @@ private struct ResultsGrid: View {
                               alignment: .leading, spacing: 18) {
                         ForEach(search.results.ranked) { row in cell(row) }
                     }
-                    .padding(16)
+                    .padding(LayoutMetrics.horizontalMargin)
                     if !search.results.weaker.isEmpty {
-                        WeakerMatchesRow(count: search.results.weaker.count, expanded: search.showWeaker) {
-                            search.showWeaker.toggle()
+                        WeakerMatchesRow(count: search.results.weaker.count, expanded: search.showWeaker,
+                                         selected: search.selection == SearchPanelController.weakerToggle) {
+                            search.toggleWeaker()
                         }
-                        .padding(.horizontal, 12)
+                        .id(SearchPanelController.weakerToggle)
+                        .padding(.horizontal, 8)
                         if search.showWeaker {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cell.width, maximum: 230),
                                                          spacing: 14)], alignment: .leading, spacing: 18) {
                                 ForEach(search.results.weaker) { row in cell(row).opacity(0.85) }
                             }
-                            .padding(16)
+                            .padding(LayoutMetrics.horizontalMargin)
                         }
                     }
                 }
                 .onChange(of: search.selection) { _, id in
-                    if let id { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id) } }
+                    if let id { proxy.scrollTo(id) }
                 }
             }
             .onAppear { updateColumns(geometry.size.width) }
@@ -790,14 +911,14 @@ private struct GridCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             // A fixed box the picture fills and is clipped to: a picture's own shape must never size the cell.
-            Color.primary.opacity(hovering && !selected ? 0.08 : 0.05)
+            Color.primary.opacity(0.05)
                 .frame(height: 132)
                 .frame(maxWidth: .infinity)
                 .overlay {
                     if row.kind == .audio {
                         Image(systemName: "waveform")
                             .font(.system(size: Typography.iconLarge, weight: .light))
-                            .foregroundStyle(Brand.ember)
+                            .foregroundStyle(.secondary)
                     } else {
                         MomentThumbnail(row: row)
                     }
@@ -818,11 +939,13 @@ private struct GridCell: View {
                         PlaceBadge(text: place, icon: row.placeSymbol, onImage: true).padding(6)
                     }
                 }
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor
-                                  : hovering ? Color.primary.opacity(0.24) : Color.primary.opacity(0.08),
-                                  lineWidth: selected ? 3 : 0.5)
-                    .padding(selected ? -3 : 0))
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color.accentColor, lineWidth: 3)
+                            .padding(-3)
+                    }
+                }
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.title)
                     .font(Typography.bodyMedium)
@@ -836,6 +959,9 @@ private struct GridCell: View {
             }
             .padding(.horizontal, 2)
         }
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(hovering && !selected ? Color.primary.opacity(0.06) : Color.clear)
+            .padding(-4))
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)")
@@ -853,19 +979,22 @@ private struct CodeResultsList: View {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(search.results.ranked) { row in item(row) }
                     if !search.results.weaker.isEmpty {
-                        WeakerMatchesRow(count: search.results.weaker.count, expanded: search.showWeaker) {
-                            search.showWeaker.toggle()
+                        WeakerMatchesRow(count: search.results.weaker.count, expanded: search.showWeaker,
+                                         selected: search.selection == SearchPanelController.weakerToggle) {
+                            search.toggleWeaker()
                         }
+                        .id(SearchPanelController.weakerToggle)
                         .padding(.vertical, 6)
                         if search.showWeaker {
                             ForEach(search.results.weaker) { row in item(row).opacity(0.85) }
                         }
                     }
                 }
-                .padding(12)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 12)
             }
             .onChange(of: search.selection) { _, id in
-                if let id { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id) } }
+                if let id { proxy.scrollTo(id) }
             }
             .onAppear { search.columns = 1 }
         }
@@ -899,7 +1028,8 @@ private struct CodeResultRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            ThumbnailView(url: row.url, side: 30, iconOnly: true)
+            ThumbnailView(url: row.url, side: 30, iconOnly: true, cornerRadius: 5,
+                          modified: row.modified.timeIntervalSince1970)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(row.title).font(Typography.bodySemibold).lineLimit(1)
@@ -919,7 +1049,7 @@ private struct CodeResultRow: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -945,14 +1075,14 @@ private struct MomentThumbnail: View {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: row.page == nil ? .center : .top)
             } else {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: row.url.path))
+                Image(nsImage: FileIcons.icon(forPath: row.url.path))
                     .resizable()
                     .frame(width: 48, height: 48)
             }
         }
-        .task(id: Previews.shared.key(row, 230)) {
+        .task(id: Previews.shared.key(row, 230, scale: scale)) {
             let side: CGFloat = 230
-            image = Previews.shared.cached(row, side: side)
+            image = Previews.shared.cached(row, side: side, scale: scale)
             if image == nil {
                 let loaded = await Previews.shared.load(row, side: side, scale: scale)
                 guard !Task.isCancelled else { return }
@@ -1007,7 +1137,7 @@ private struct SearchHome: View {
                     }
                 }
             }
-            .font(Typography.caption)
+            .font(Typography.caption.monospacedDigit())
             .foregroundStyle(.tertiary)
             .padding(.top, 26)
         }
@@ -1030,7 +1160,7 @@ private struct SearchHome: View {
 
     private var folders: String {
         let names = model.settings.roots.map(\.lastPathComponent)
-        return names.count <= 3 ? names.formatted(.list(type: .and)) : "\(names.count) folders"
+        return names.count <= 3 ? names.formatted(.list(type: .and)) : "\(names.count.formatted()) folders"
     }
 }
 
@@ -1046,13 +1176,13 @@ private struct ExampleChip: View {
             HStack(spacing: 6) {
                 Image(systemName: kind.symbol)
                     .font(.system(size: Typography.captionSize, weight: .medium))
-                    .foregroundStyle(Brand.leaf)
+                    .foregroundStyle(.secondary)
                 Text(text)
             }
             .font(Typography.body)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .background(Capsule().fill(Brand.leaf.opacity(hovering ? 0.2 : 0.1)))
+            .background(Capsule().fill(Color.primary.opacity(hovering ? 0.1 : 0.06)))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

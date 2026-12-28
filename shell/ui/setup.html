@@ -8,164 +8,171 @@
 </head>
 <body>
   <header class="setup-header" id="setup-header" hidden>
-    <ol class="setup-breadcrumbs" id="setup-breadcrumbs" aria-label="Setup steps"></ol>
-    <span class="setup-step-label" id="setup-step-label"></span>
+    <div class="setup-header-inner">
+      <ol class="setup-breadcrumbs" id="setup-breadcrumbs" aria-label="Setup steps"></ol>
+      <span class="setup-step-label" id="setup-step-label"></span>
+    </div>
   </header>
 
   <main id="setup-main">
-    <section class="page setup-loading" id="setup-loading" aria-label="Loading setup">
-      <div class="skeleton setup-skel-title"></div>
-      <div class="skeleton setup-skel-sub"></div>
-      <div class="folders">
-        <div class="folder-box skeleton-row setup-skel-folder">
-          <span class="skeleton setup-skel-box"></span>
-          <span class="setup-skel-text"><span class="skeleton setup-skel-name"></span><span class="skeleton setup-skel-path"></span></span>
-          <span class="skeleton setup-skel-time"></span>
-        </div>
-        <div class="folder-box skeleton-row setup-skel-folder">
-          <span class="skeleton setup-skel-box"></span>
-          <span class="setup-skel-text"><span class="skeleton setup-skel-name w-md"></span><span class="skeleton setup-skel-path"></span></span>
-          <span class="skeleton setup-skel-time"></span>
-        </div>
-        <div class="folder-box skeleton-row setup-skel-folder">
-          <span class="skeleton setup-skel-box"></span>
-          <span class="setup-skel-text"><span class="skeleton setup-skel-name w-sm"></span><span class="skeleton setup-skel-path w-md"></span></span>
-          <span class="skeleton setup-skel-time"></span>
-        </div>
-        <div class="folder-box skeleton-row setup-skel-folder">
-          <span class="skeleton setup-skel-box"></span>
-          <span class="setup-skel-text"><span class="skeleton setup-skel-name"></span><span class="skeleton setup-skel-path w-sm"></span></span>
-          <span class="skeleton setup-skel-time"></span>
-        </div>
-      </div>
-    </section>
-
-    <section class="page" id="welcome" hidden>
-      <div class="hero">
-        <img class="icon" src="icon.png" alt="">
-        <h1 tabindex="-1">DigUp</h1>
-      </div>
-      <ul class="features">
-        <li>
-          <span class="tile" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"/>
-            </svg>
-          </span>
-          <div>
-            <b>Screenshots and photos</b>
-            <span>Find images by content, text, or scene.</span>
+    <div class="setup-inner">
+      <section class="page setup-loading" id="setup-loading" aria-label="Loading setup">
+        <div class="skeleton setup-skel-title"></div>
+        <div class="skeleton setup-skel-sub"></div>
+        <div class="folders">
+          <div class="folder-box skeleton-row setup-skel-folder">
+            <span class="skeleton setup-skel-box"></span>
+            <span class="setup-skel-text"><span class="skeleton setup-skel-name"></span><span class="skeleton setup-skel-path"></span></span>
+            <span class="skeleton setup-skel-time"></span>
           </div>
-        </li>
-        <li>
-          <span class="tile" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 12 H16 M9 15 H16 M9 18 H13"/>
-            </svg>
-          </span>
-          <div>
-            <b>PDFs and documents</b>
-            <span>Search passages inside PDFs, notes, and office files.</span>
+          <div class="folder-box skeleton-row setup-skel-folder">
+            <span class="skeleton setup-skel-box"></span>
+            <span class="setup-skel-text"><span class="skeleton setup-skel-name w-md"></span><span class="skeleton setup-skel-path"></span></span>
+            <span class="skeleton setup-skel-time"></span>
           </div>
-        </li>
-        <li>
-          <span class="tile" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 12 H5 M7 8 V16 M10 5 V19 M13 9 V15 M16 6 V18 M19 10 V14 M21 12 H22"/>
-            </svg>
-          </span>
-          <div>
-            <b>Audio and video</b>
-            <span>Jump to spoken words or moments in recordings.</span>
+          <div class="folder-box skeleton-row setup-skel-folder">
+            <span class="skeleton setup-skel-box"></span>
+            <span class="setup-skel-text"><span class="skeleton setup-skel-name w-sm"></span><span class="skeleton setup-skel-path w-md"></span></span>
+            <span class="skeleton setup-skel-time"></span>
           </div>
-        </li>
-      </ul>
-      <p class="privacy" id="welcome-privacy">Everything stays on this computer. DigUp downloads its local model once, then works offline.</p>
-    </section>
+          <div class="folder-box skeleton-row setup-skel-folder">
+            <span class="skeleton setup-skel-box"></span>
+            <span class="setup-skel-text"><span class="skeleton setup-skel-name"></span><span class="skeleton setup-skel-path w-sm"></span></span>
+            <span class="skeleton setup-skel-time"></span>
+          </div>
+        </div>
+      </section>
 
-    <section class="page" id="folders" hidden>
-      <h2 id="folders-title" tabindex="-1">Folders to index</h2>
-      <p class="subtitle" id="folders-subtitle">Choose folders to search. Expand a folder to exclude specific subfolders.</p>
-      <div class="folders" id="folder-list"></div>
-      <button class="btn-link" id="add-folder" type="button">Add folder</button>
-    </section>
+      <section class="page" id="welcome" hidden>
+        <div class="hero">
+          <img class="icon" src="icon.png" alt="">
+          <h1 tabindex="-1">DigUp</h1>
+        </div>
+        <ul class="features">
+          <li>
+            <span class="tile" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"/>
+              </svg>
+            </span>
+            <div>
+              <b>Screenshots and photos</b>
+              <span>Find images by content, text, or scene.</span>
+            </div>
+          </li>
+          <li>
+            <span class="tile" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 12 H16 M9 15 H16 M9 18 H13"/>
+              </svg>
+            </span>
+            <div>
+              <b>PDFs and documents</b>
+              <span>Search passages inside PDFs, notes, and office files.</span>
+            </div>
+          </li>
+          <li>
+            <span class="tile" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 12 H5 M7 8 V16 M10 5 V19 M13 9 V15 M16 6 V18 M19 10 V14 M21 12 H22"/>
+              </svg>
+            </span>
+            <div>
+              <b>Audio and video</b>
+              <span>Jump to spoken words or moments in recordings.</span>
+            </div>
+          </li>
+        </ul>
+        <p class="privacy" id="welcome-privacy">Everything stays on this computer. DigUp downloads its search model once, then works offline.</p>
+      </section>
 
-    <section class="page" id="code" hidden>
-      <h2 tabindex="-1">Code folders</h2>
-      <p class="subtitle">Search source code by behavior using "code:" in search. Code uses a separate index and skips git-ignored files and build output.</p>
-      <div class="folders" id="code-list"></div>
-      <button class="btn-link" id="add-code-folder" type="button">Add folder</button>
-    </section>
+      <section class="page" id="folders" hidden>
+        <h2 id="folders-title" tabindex="-1">Folders to index</h2>
+        <p class="subtitle" id="folders-subtitle">Choose folders to search. Expand a folder to exclude specific subfolders.</p>
+        <div class="folders" id="folder-list"></div>
+        <button class="btn-link" id="add-folder" type="button">Add folder</button>
+      </section>
 
-    <section class="page" id="shortcut" hidden>
-      <h2 tabindex="-1">Search shortcut</h2>
-      <p class="subtitle">Open the search panel from any app.</p>
-      <div class="keys" id="keys"></div>
-      <button class="btn-link" id="change-shortcut" type="button" hidden>Change shortcut</button>
-      <p class="note" id="recording" role="status" aria-live="polite" hidden></p>
-      <p class="shortcut-note" id="shortcut-note" hidden></p>
-      <div class="command-row" id="shortcut-command-row" hidden>
-        <code class="command" id="shortcut-command"></code>
-        <button class="btn btn-sm btn-copy-cmd" id="copy-shortcut-command" type="button">Copy command</button>
+      <section class="page" id="code" hidden>
+        <h2 tabindex="-1">Code folders</h2>
+        <p class="subtitle">Search source code by behavior using "code:" in search. Code uses a separate index and skips git-ignored files and build output.</p>
+        <div class="folders" id="code-list"></div>
+        <button class="btn-link" id="add-code-folder" type="button">Add folder</button>
+      </section>
+
+      <section class="page" id="shortcut" hidden>
+        <h2 tabindex="-1">Search shortcut</h2>
+        <p class="subtitle">Open the search panel from any app.</p>
+        <div class="keys" id="keys"></div>
+        <button class="btn-link" id="change-shortcut" type="button" hidden>Change shortcut</button>
+        <p class="note" id="recording" role="status" aria-live="polite" hidden></p>
+        <p class="shortcut-note" id="shortcut-note" hidden></p>
+        <div class="command-row" id="shortcut-command-row" hidden>
+          <code class="command" id="shortcut-command"></code>
+          <button class="btn btn-sm btn-copy-cmd" id="copy-shortcut-command" type="button">Copy command</button>
+        </div>
+        <h3>In the search panel</h3>
+        <dl class="panel-keys">
+          <dt id="open-key">Enter</dt><dd>Open the selected file</dd>
+          <dt id="reveal-key">Ctrl+Enter</dt><dd id="reveal-text">Show in folder</dd>
+          <dt>↑ ↓</dt><dd>Move between results</dd>
+          <dt>Space</dt><dd>Preview selected result</dd>
+          <dt>Esc</dt><dd>Close the panel</dd>
+        </dl>
+      </section>
+
+      <section class="page" id="ready" hidden>
+        <div class="hero">
+          <img class="icon" src="icon.png" alt="">
+          <h2 id="ready-title" tabindex="-1">Setting up DigUp</h2>
+        </div>
+        <div class="progress-card" id="progress">
+          <div class="progress-line">
+            <span class="progress-what" id="progress-what"></span>
+            <span class="progress-left" id="progress-left"></span>
+          </div>
+          <div class="bar" id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Setup progress">
+            <div class="fill" id="bar-fill"></div>
+          </div>
+          <div class="npu-stage-track" id="npu-stage-track" role="progressbar" aria-valuemin="0" aria-valuemax="4" aria-label="Hardware setup progress" hidden>
+            <span class="npu-stage-seg"></span>
+            <span class="npu-stage-seg"></span>
+            <span class="npu-stage-seg"></span>
+            <span class="npu-stage-seg"></span>
+          </div>
+          <p class="progress-note" id="progress-note" aria-live="polite"></p>
+          <div class="progress-actions" id="progress-actions" hidden>
+            <button class="btn btn-sm" id="retry-model" type="button" hidden>Retry download</button>
+            <button class="btn btn-sm" id="retry-indexing" type="button" hidden>Retry indexing</button>
+            <button class="btn btn-sm" id="resume-indexing" type="button" hidden>Resume indexing</button>
+            <button class="btn btn-sm" id="open-diagnostics" type="button" hidden>Open diagnostics</button>
+          </div>
+        </div>
+        <p class="subtitle centered" id="ready-text">DigUp stays in the system tray. Closing this window does not stop indexing.</p>
+      </section>
+
+      <div class="page-error" id="page-error" role="alert" aria-live="assertive" hidden>
+        <span class="page-error-text" id="page-error-text"></span>
+        <button class="btn btn-sm btn-retry-inline" id="page-error-retry" type="button" hidden>Reload setup</button>
       </div>
-      <h3>In the search panel</h3>
-      <dl class="panel-keys">
-        <dt id="open-key">Enter</dt><dd>Open the selected file</dd>
-        <dt id="reveal-key">Ctrl+Enter</dt><dd id="reveal-text">Show in folder</dd>
-        <dt>↑ ↓</dt><dd>Move between results</dd>
-        <dt>Space</dt><dd>Preview selected result</dd>
-        <dt>Esc</dt><dd>Close the panel</dd>
-      </dl>
-    </section>
-
-    <section class="page" id="ready" hidden>
-      <div class="hero">
-        <img class="icon" src="icon.png" alt="">
-        <h2 id="ready-title" tabindex="-1">Setting up DigUp</h2>
-      </div>
-      <div class="progress-card" id="progress">
-        <div class="progress-line">
-          <span class="progress-what" id="progress-what"></span>
-          <span class="progress-left" id="progress-left"></span>
-        </div>
-        <div class="bar" id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Setup progress">
-          <div class="fill" id="bar-fill"></div>
-        </div>
-        <div class="npu-stage-track" id="npu-stage-track" role="progressbar" aria-valuemin="0" aria-valuemax="4" aria-label="OpenVINO setup progress" hidden>
-          <span class="npu-stage-seg"></span>
-          <span class="npu-stage-seg"></span>
-          <span class="npu-stage-seg"></span>
-          <span class="npu-stage-seg"></span>
-        </div>
-        <p class="progress-note" id="progress-note" aria-live="polite"></p>
-        <div class="progress-actions" id="progress-actions" hidden>
-          <button class="btn btn-sm" id="retry-model" type="button" hidden>Retry download</button>
-          <button class="btn btn-sm" id="retry-indexing" type="button" hidden>Retry indexing</button>
-          <button class="btn btn-sm" id="resume-indexing" type="button" hidden>Resume indexing</button>
-          <button class="btn btn-sm" id="open-diagnostics" type="button" hidden>Open diagnostics</button>
-        </div>
-      </div>
-      <p class="subtitle centered" id="ready-text">DigUp stays in the system tray. Closing this window does not stop indexing.</p>
-    </section>
-
-    <div class="page-error" id="page-error" role="alert" aria-live="assertive" hidden>
-      <span class="page-error-text" id="page-error-text"></span>
-      <button class="btn btn-sm btn-retry-inline" id="page-error-retry" type="button" hidden>Reload setup</button>
     </div>
   </main>
 
   <footer>
-    <div class="footer-status">
-      <span class="model" id="model" hidden></span>
-    </div>
-    <div class="footer-actions">
-      <span class="summary" id="summary" hidden></span>
-      <span class="buttons">
-        <button class="btn" id="back" type="button" hidden>Back</button>
-        <button class="btn btn-primary" id="next" type="button" disabled>Loading</button>
-      </span>
+    <div class="setup-footer-inner">
+      <div class="footer-status">
+        <span class="model" id="model" hidden></span>
+      </div>
+      <div class="footer-actions">
+        <span class="summary" id="summary" hidden></span>
+        <span class="buttons">
+          <button class="btn" id="back" type="button" hidden>Back</button>
+          <button class="btn btn-primary" id="next" type="button" disabled>Loading</button>
+        </span>
+      </div>
     </div>
   </footer>
+  <script src="format.js"></script>
   <script src="shortcut.js"></script>
   <script src="setup.js"></script>
 </body>

@@ -25,7 +25,7 @@ let usage = """
                                               list files that failed indexing, grouped by error reason
       digup skipped [--under DIR] [--kind K] [--limit 50] [--offset 0] [--code] [--json]
                                               list files skipped during indexing, grouped by reason
-      digup retry-failed [--path P]... [--under DIR] [--kind K] [--code] [--json]
+      digup retry-failed [--root DIR]... [--path P]... [--under DIR] [--kind K] [--code] [--json]
                                               re-queue failed files back to pending for the next indexing pass
       digup check [--deep] [--code] [--json]  check SQLite integrity, orphans, and storage health
       digup compact [--no-vacuum] [--code] [--json]
@@ -106,7 +106,7 @@ struct Arguments {
     ]
     static let repeated: Set<String> = [
         "--exclude", "--exclude-ext", "--code-root", "--code-exclude",
-        "--path", "--ext", "--in", "--folder",
+        "--root", "--path", "--ext", "--in", "--folder",
     ]
     static let booleanFlags: Set<String> = [
         "-h", "--help", "--json", "--code", "--include-code", "--include-datasets",
@@ -201,7 +201,7 @@ struct Arguments {
         case "failed", "skipped":
             return base.union(["--code", "--under", "--kind", "--limit", "-n", "--offset", "--json"])
         case "retry-failed":
-            return base.union(["--code", "--path", "--under", "--kind", "--json"])
+            return base.union(["--code", "--root", "--path", "--under", "--kind", "--json"])
         case "check":
             return base.union(["--code", "--deep", "--json"])
         case "compact":
@@ -930,10 +930,7 @@ func similar(_ args: Arguments) throws {
 
     let resolvedPath = rawPath.map { path -> String in
         let expanded = (path as NSString).expandingTildeInPath
-        if expanded.hasPrefix("/") || (expanded.count >= 2 && expanded[expanded.index(after: expanded.startIndex)] == ":") {
-            return expanded
-        }
-        return Arguments.folderURL(path).path
+        return FolderSelection.isAbsolutePath(expanded) ? expanded : Arguments.folderURL(path).path
     }
     let filter = try args.searchFilter()
     let sort = try args.sortOption() ?? .relevance
@@ -1110,26 +1107,41 @@ func retryFailed(_ args: Arguments) throws {
     let rawPaths = (args.lists["--path"] ?? []) + args.positional
     let paths: [String]? = rawPaths.isEmpty ? nil : rawPaths.map { path in
         let expanded = (path as NSString).expandingTildeInPath
-        if expanded.hasPrefix("/") || (expanded.count >= 2 && expanded[expanded.index(after: expanded.startIndex)] == ":") {
-            return expanded
+        return FolderSelection.isAbsolutePath(expanded) ? expanded : Arguments.folderURL(path).path
+    }
+    let rawRoots = args.lists["--root"] ?? []
+    var roots: [String] = []
+    for raw in rawRoots {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw UsageError("--root needs a non-empty folder path")
         }
-        return Arguments.folderURL(path).path
+        roots.append(Arguments.folderURL(trimmed).path)
     }
     let under = args.values["--under"].map { Arguments.folderURL($0).path }
     let kind = try args.singleKind()
 
     let store = try args.store()
-    let outcome = try store.requeueFailed(paths: paths, under: under, kind: kind)
+    let outcome = roots.isEmpty
+        ? try store.requeueFailed(paths: paths, under: under, kind: kind)
+        : try store.requeueFailed(paths: paths, roots: roots, under: under, kind: kind)
 
-    // Clear StoppedFile if it matches a retried path (or if all failed files were retried).
+    // Clear StoppedFile if it matches a retried path/root (or if all failed files were retried).
     if let stopped = StoppedFile.peek(from: args.indexFolder) {
         let shouldClear: Bool
-        if let paths, let stoppedPath = stopped.path {
-            shouldClear = paths.contains { sameCLIPath($0, stoppedPath) }
-        } else if let under, let stoppedPath = stopped.path {
-            shouldClear = FolderSelection.isInside(stoppedPath, under) || sameCLIPath(stoppedPath, under)
-        } else {
+        if paths == nil && roots.isEmpty && under == nil {
             shouldClear = true
+        } else if let stoppedPath = stopped.path {
+            let matchesUnderOrUnfiltered = under.map {
+                FolderSelection.isInside(stoppedPath, $0) || sameCLIPath(stoppedPath, $0)
+            } ?? true
+            let matchesPath = (paths?.contains { sameCLIPath($0, stoppedPath) } ?? false) && matchesUnderOrUnfiltered
+            let matchesRoot = roots.contains {
+                FolderSelection.isInside(stoppedPath, $0) || sameCLIPath(stoppedPath, $0)
+            } && matchesUnderOrUnfiltered
+            shouldClear = matchesPath || matchesRoot || (paths == nil && roots.isEmpty && matchesUnderOrUnfiltered)
+        } else {
+            shouldClear = false
         }
         if shouldClear {
             _ = StoppedFile.take(from: args.indexFolder)
@@ -1220,8 +1232,7 @@ func previewFile(_ args: Arguments) throws {
     let filterPage = args.values["--page"].flatMap(Int.init)
 
     let expanded = (rawPath as NSString).expandingTildeInPath
-    let absPath = (expanded.hasPrefix("/") || (expanded.count >= 2 && expanded[expanded.index(after: expanded.startIndex)] == ":"))
-        ? expanded : Arguments.folderURL(rawPath).path
+    let absPath = FolderSelection.isAbsolutePath(expanded) ? expanded : Arguments.folderURL(rawPath).path
 
     let store = try args.store()
     var fileID: Int64?
@@ -1507,12 +1518,18 @@ private struct SendableProcessBox<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
+func jsonDouble(_ raw: Any?) -> Double? {
+    guard let raw, !(raw is Bool), let num = raw as? NSNumber else { return nil }
+    let value = num.doubleValue
+    return value.isFinite ? value : nil
+}
+
 /// Times the model on a specific device (`"cpu"`, `"gpu"`, `"intel-gpu"`, or `"npu"`) in a child process (llama.cpp
 /// loads its backends once per process, and isolating GPU/OpenVINO drivers prevents a driver failure from crashing
 /// the parent speed check).
 func measureInSubprocess(device: String, folder: URL, tries: Int,
                          rival: Double? = nil) throws -> (measured: ModelSpeed.Measurement, load: Double) {
-    guard let program = Bundle.main.executableURL else { throw CLIError("where is digup?") }
+    guard let program = IntelNPU.currentExecutableURL() else { throw CLIError("where is digup?") }
     let process = Process()
     process.executableURL = program
     var arguments = ["speed", "--model", "--measure-only", "--json", "--tries", String(tries), "--index", folder.path]
@@ -1527,14 +1544,27 @@ func measureInSubprocess(device: String, folder: URL, tries: Int,
     process.environment = childEnv
     let output = Pipe()
     process.standardOutput = output
+    #if os(Windows)
+    // Use an immediately-closed anonymous pipe instead of `FileHandle.nullDevice` (non-inheritable on Windows).
+    let stdinPipe = Pipe()
+    process.standardInput = stdinPipe
+    #else
     process.standardInput = FileHandle.nullDevice
+    #endif
     do {
         try process.run()
     } catch {
+        #if os(Windows)
+        try? stdinPipe.fileHandleForReading.close()
+        try? stdinPipe.fileHandleForWriting.close()
+        #endif
         try? output.fileHandleForReading.close()
         try? output.fileHandleForWriting.close()
         throw CLIError("the \(device) speed check failed to start: \(error.localizedDescription)")
     }
+    #if os(Windows)
+    try? stdinPipe.fileHandleForWriting.close()
+    #endif
 
     let job = IntelNPU.ProcessJob(pid: process.processIdentifier)
     ParentWatch.registerChild(job)
@@ -1580,14 +1610,36 @@ func measureInSubprocess(device: String, folder: URL, tries: Int,
         guard trimmed.hasPrefix("{"),
               let reply = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any],
               (reply["event"] as? String) == "speed",
-              let seconds = reply["seconds"] as? [String: Double],
-              let load = reply["load"] as? Double, load.isFinite,
-              let times = ModelSpeed.Times(fields: seconds) else {
+              let rawSeconds = reply["seconds"] as? [String: Any],
+              let load = jsonDouble(reply["load"]) else {
             continue
         }
-        let vectors = (reply["vectors"] as? [String: [Double]] ?? [:]).mapValues { $0.map(Float.init) }
-        return (ModelSpeed.Measurement(times: times, vectors: vectors, tries: reply["tries"] as? [Double] ?? [],
-                                       steady: reply["steady"] as? Bool ?? true, others: reply["others"] as? Double ?? 0),
+        var seconds: [String: Double] = [:]
+        seconds.reserveCapacity(rawSeconds.count)
+        var validSeconds = true
+        for (key, value) in rawSeconds {
+            guard let d = jsonDouble(value) else {
+                validSeconds = false
+                break
+            }
+            seconds[key] = d
+        }
+        guard validSeconds, let times = ModelSpeed.Times(fields: seconds) else {
+            continue
+        }
+        var vectors: [String: [Float]] = [:]
+        if let rawVectors = reply["vectors"] as? [String: [Any]] {
+            for (key, values) in rawVectors {
+                let floats = values.compactMap { jsonDouble($0).map(Float.init) }
+                if floats.count == values.count {
+                    vectors[key] = floats
+                }
+            }
+        }
+        let triesList: [Double] = (reply["tries"] as? [Any])?.compactMap(jsonDouble) ?? []
+        let others = jsonDouble(reply["others"]) ?? 0
+        return (ModelSpeed.Measurement(times: times, vectors: vectors, tries: triesList,
+                                       steady: reply["steady"] as? Bool ?? true, others: others),
                 load)
     }
     throw CLIError("the \(device) speed check returned invalid output")
@@ -1741,15 +1793,15 @@ func modelSpeed(_ args: Arguments) throws {
         }
 
         if intelGpuCandidate {
-            speed.intelGpuChecked = true
-            speed.intelGpuRuntime = IntelNPU.modelInfo.runtime
-            compared["intel_gpu_checked"] = true
-            compared["intel_gpu_runtime"] = IntelNPU.modelInfo.runtime
             do {
                 let intelGpu = try measureInSubprocess(device: "intel-gpu", folder: folder, tries: tries, rival: kept.total)
                 let intelGpuAgreement = ModelSpeed.agreement(intelGpu.measured.vectors, cpu.measured.vectors)
                 // Cross-runtime comparison (OpenVINO INT8/FP32 on Intel GPU vs llama.cpp Q8_0 on CPU).
                 let valid = ModelSpeed.vectorsValid(intelGpu.measured.vectors) && intelGpuAgreement >= 0.95
+                speed.intelGpuChecked = true
+                speed.intelGpuRuntime = IntelNPU.modelInfo.runtime
+                compared["intel_gpu_checked"] = true
+                compared["intel_gpu_runtime"] = IntelNPU.modelInfo.runtime
                 compared["intel_gpu"] = fields(intelGpu.measured, load: intelGpu.load)
                 compared["intel_gpu_agreement"] = intelGpuAgreement
                 benchmark.intelGpu = deviceBenchmark(intelGpu.measured, load: intelGpu.load)
@@ -1763,21 +1815,22 @@ func modelSpeed(_ args: Arguments) throws {
                     runnersUp.append(intelGpu.measured)
                 }
             } catch {
+                compared["intel_gpu_checked"] = false
                 compared["intel_gpu_error"] = "\(error)"
             }
         }
 
         if npuCandidate {
-            speed.npuChecked = true
-            speed.npuRuntime = IntelNPU.modelInfo.runtime
-            compared["npu_checked"] = true
-            compared["npu_runtime"] = IntelNPU.modelInfo.runtime
             do {
                 let npu = try measureInSubprocess(device: "npu", folder: folder, tries: tries)
                 let npuAgreement = ModelSpeed.agreement(npu.measured.vectors, cpu.measured.vectors)
                 // Cross-runtime comparison (OpenVINO INT8/FP32 on NPU vs llama.cpp Q8_0 on CPU):
                 // both implement EmbeddingGemma 2 in the same vector space (typical cosine >= 0.99).
                 let valid = ModelSpeed.vectorsValid(npu.measured.vectors) && npuAgreement >= 0.95
+                speed.npuChecked = true
+                speed.npuRuntime = IntelNPU.modelInfo.runtime
+                compared["npu_checked"] = true
+                compared["npu_runtime"] = IntelNPU.modelInfo.runtime
                 compared["npu"] = fields(npu.measured, load: npu.load)
                 compared["npu_agreement"] = npuAgreement
                 benchmark.npu = deviceBenchmark(npu.measured, load: npu.load)
@@ -1800,6 +1853,7 @@ func modelSpeed(_ args: Arguments) throws {
                     runnersUp.append(npu.measured)
                 }
             } catch {
+                compared["npu_checked"] = false
                 compared["npu_error"] = "\(error)"
             }
         }
@@ -1811,36 +1865,37 @@ func modelSpeed(_ args: Arguments) throws {
         var bestLoad = 0.0
 
         if intelGpuCandidate {
-            speed.intelGpuChecked = true
-            speed.intelGpuRuntime = IntelNPU.modelInfo.runtime
-            compared["intel_gpu_checked"] = true
-            compared["intel_gpu_runtime"] = IntelNPU.modelInfo.runtime
             do {
                 let intelGpu = try measureInSubprocess(device: "intel-gpu", folder: folder, tries: tries)
                 guard ModelSpeed.vectorsValid(intelGpu.measured.vectors) else {
                     throw CLIError("Intel GPU speed check produced invalid vectors")
                 }
+                speed.intelGpuChecked = true
+                speed.intelGpuRuntime = IntelNPU.modelInfo.runtime
+                compared["intel_gpu_checked"] = true
+                compared["intel_gpu_runtime"] = IntelNPU.modelInfo.runtime
                 compared["intel_gpu"] = fields(intelGpu.measured, load: intelGpu.load)
                 benchmark.intelGpu = deviceBenchmark(intelGpu.measured, load: intelGpu.load)
                 bestDevice = "intel-gpu"
                 bestMeasured = intelGpu.measured
                 bestLoad = intelGpu.load
             } catch {
+                compared["intel_gpu_checked"] = false
                 compared["intel_gpu_error"] = "\(error)"
                 if !npuCandidate { throw error }
             }
         }
 
         if npuCandidate {
-            speed.npuChecked = true
-            speed.npuRuntime = IntelNPU.modelInfo.runtime
-            compared["npu_checked"] = true
-            compared["npu_runtime"] = IntelNPU.modelInfo.runtime
             do {
                 let npu = try measureInSubprocess(device: "npu", folder: folder, tries: tries)
                 guard ModelSpeed.vectorsValid(npu.measured.vectors) else {
                     throw CLIError("Intel NPU speed check produced invalid vectors")
                 }
+                speed.npuChecked = true
+                speed.npuRuntime = IntelNPU.modelInfo.runtime
+                compared["npu_checked"] = true
+                compared["npu_runtime"] = IntelNPU.modelInfo.runtime
                 compared["npu"] = fields(npu.measured, load: npu.load)
                 benchmark.npu = deviceBenchmark(npu.measured, load: npu.load)
                 if let existing = bestMeasured {
@@ -1858,6 +1913,7 @@ func modelSpeed(_ args: Arguments) throws {
                     bestLoad = npu.load
                 }
             } catch {
+                compared["npu_checked"] = false
                 compared["npu_error"] = "\(error)"
                 if bestMeasured == nil { throw error }
             }

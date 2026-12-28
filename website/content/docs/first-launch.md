@@ -20,7 +20,7 @@ The last screen, You're all set, says where DigUp lives and lists the keys of th
 
 ## The model
 
-DigUp downloads {{ site.model.by }}'s {{ site.model.name }} once: the text part ({{ site.model.text_part }}) and the image and audio encoders ({{ site.model.encoders }}), from [Hugging Face]({{ site.model.gguf_url }}). It checks each file's size and SHA-256 before using it, and a download that stops resumes where it left off when DigUp opens again. If your network blocks Hugging Face, see [the model download fails or is blocked](/docs/troubleshooting/#model-download-blocked).
+DigUp downloads {{ site.model.by }}'s {{ site.model.name }} once: the text part ({{ site.model.text_part }}) and the image and audio encoders ({{ site.model.encoders }}), from [Hugging Face]({{ site.model.gguf_url }}). It checks each file's size and SHA-256 checksum (file fingerprint) before using it, and a download that stops resumes where it left off when DigUp opens again. If your network blocks Hugging Face, see [the model download fails or is blocked](/docs/troubleshooting/#model-download-blocked).
 
 ## The first pass
 

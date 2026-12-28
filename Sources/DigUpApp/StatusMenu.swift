@@ -34,9 +34,10 @@ enum StatusIcon {
             if update {
                 // Cut a gap around it, so it reads as a dot on the logo and not part of it.
                 NSGraphicsContext.current?.compositingOperation = .clear
+                NSColor.clear.setFill()
                 NSBezierPath(ovalIn: NSRect(x: 11.5, y: 11.5, width: 7, height: 7)).fill()
                 NSGraphicsContext.current?.compositingOperation = .sourceOver
-                NSColor.systemRed.setFill()
+                Brand.warningNSColor.setFill()
                 NSBezierPath(ovalIn: NSRect(x: 12.75, y: 12.75, width: 4.5, height: 4.5)).fill()
             }
             return true
@@ -190,15 +191,15 @@ struct MenuStatusView: View {
                 if model.hasError {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: Typography.iconSmall))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Brand.warningText)
                 }
                 Text(model.statusLine)
-                    .font(Typography.bodySemibold)
+                    .font(Typography.bodySemibold.monospacedDigit())
                     .lineLimit(1)
             }
             if let detail {
                 Text(detail)
-                    .font(Typography.caption)
+                    .font(Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)

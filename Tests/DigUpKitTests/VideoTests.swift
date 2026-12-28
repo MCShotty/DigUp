@@ -92,6 +92,10 @@ import Testing
         let frames = try await VideoExtractor.keyframes(of: Self.shots, every: 3, maxPixel: 320, maxFrames: 2,
                                                         to: pctDir).frames
         #expect(!frames.isEmpty && frames.count <= 2)
+
+        let pctFrame = pctDir.appendingPathComponent("frame%20test.jpg")
+        try await VideoExtractor.frame(at: 5.0, of: Self.shots, pixels: 320, to: pctFrame)
+        #expect(try ImageTests.decode(pctFrame.path).quadrants[0] == "G")
     }
 
     @Test func probeParserHandlesStreamFallbackAndAttachedPic() {
@@ -130,12 +134,42 @@ import Testing
         #expect(abs((mp3Probe.duration ?? 0) - 180.25) < 1e-6)
     }
 
-    @Test(.enabled(if: FFmpeg.ffmpeg != nil)) func ffmpegRunTerminatesChildWhenReadThrows() {
+    @Test(.enabled(if: FFmpeg.ffmpeg != nil)) func ffmpegRunTerminatesChildWhenReadThrows() throws {
         struct StopRead: Error {}
+        func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        // Build a 1 s 16 kHz mono 16-bit PCM WAV using only enabled demuxer/decoder/muxer components
+        // (stripped bundled ffmpeg omits `lavfi` / `anullsrc`).
+        let sampleRate: UInt32 = 16_000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+        let byteRate: UInt32 = sampleRate * UInt32(blockAlign)
+        let dataSize: UInt32 = byteRate
+        var wavData = Data(capacity: 44 + Int(dataSize))
+        wavData.append(contentsOf: Array("RIFF".utf8))
+        appendLE(UInt32(36) + dataSize, to: &wavData)
+        wavData.append(contentsOf: Array("WAVEfmt ".utf8))
+        appendLE(UInt32(16), to: &wavData)
+        appendLE(UInt16(1), to: &wavData)
+        appendLE(channels, to: &wavData)
+        appendLE(sampleRate, to: &wavData)
+        appendLE(byteRate, to: &wavData)
+        appendLE(blockAlign, to: &wavData)
+        appendLE(bitsPerSample, to: &wavData)
+        wavData.append(contentsOf: Array("data".utf8))
+        appendLE(dataSize, to: &wavData)
+        wavData.append(Data(count: Int(dataSize)))
+
+        let wav = folder.appendingPathComponent("silence-\(UUID().uuidString).wav")
+        try wavData.write(to: wav)
+        defer { try? FileManager.default.removeItem(at: wav) }
+
         let start = Date()
         #expect(throws: StopRead.self) {
-            try FFmpeg.run(FFmpeg.ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
-                                           "-t", "30", "-f", "s16le", "-"]) { _ in
+            try FFmpeg.run(FFmpeg.ffmpeg, ["-v", "error", "-nostdin", "-re", "-stream_loop", "-1",
+                                           "-i", wav.path, "-t", "30", "-f", "s16le", "-"]) { _ in
                 throw StopRead()
             }
         }

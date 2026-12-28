@@ -17,12 +17,12 @@ final class Previews {
         cache.totalCostLimit = 48 << 20
     }
 
-    func cached(_ row: ResultRow, side: CGFloat) -> NSImage? {
-        cache.object(forKey: key(row, side))
+    func cached(_ row: ResultRow, side: CGFloat, scale: CGFloat) -> NSImage? {
+        cache.object(forKey: key(row, side, scale: scale))
     }
 
     func load(_ row: ResultRow, side: CGFloat, scale: CGFloat) async -> NSImage? {
-        if let image = cached(row, side: side) { return image }
+        if let image = cached(row, side: side, scale: scale) { return image }
         var picture: CGImage?
         if row.kind == .video, let loc = row.loc {
             picture = await Self.frame(of: row.url, at: loc, pixels: side * scale)
@@ -33,7 +33,7 @@ final class Previews {
         guard let picture else { return nil }
         let image = NSImage(cgImage: picture, size: NSSize(width: CGFloat(picture.width) / scale,
                                                            height: CGFloat(picture.height) / scale))
-        cache.setObject(image, forKey: key(row, side), cost: picture.bytesPerRow * picture.height)
+        cache.setObject(image, forKey: key(row, side, scale: scale), cost: picture.bytesPerRow * picture.height)
         return image
     }
 
@@ -41,9 +41,10 @@ final class Previews {
         cache.removeAllObjects()
     }
 
-    /// What a picture depends on: the file, the page or moment, and for a page the words marked on it.
-    func key(_ row: ResultRow, _ side: CGFloat) -> NSString {
-        "\(Int(side)) \(row.previewKey) \(row.page == nil ? "" : (row.foundWords + row.terms).joined(separator: " "))"
+    /// What a picture depends on: size, scale, file mtime, page/moment, and for a page the words marked on it.
+    func key(_ row: ResultRow, _ side: CGFloat, scale: CGFloat) -> NSString {
+        "\(Int(side))|\(scale)|\(row.modified.timeIntervalSince1970)|\(row.previewKey) "
+            + "\(row.page == nil ? "" : (row.foundWords + row.terms).joined(separator: " "))"
             as NSString
     }
 
@@ -129,6 +130,7 @@ struct PreviewPane: View {
     let imageSize: CGSize
     /// A double-click on the picture or passage: the file in its app, like Open.
     var open: () -> Void = {}
+    @State private var hoveringFolder = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -143,14 +145,18 @@ struct PreviewPane: View {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([row.url])
                 } label: {
-                    Text(row.folder).lineLimit(1).truncationMode(.head)
+                    Text(row.folder)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .underline(hoveringFolder)
                 }
                 .buttonStyle(.plain)
                 .font(Typography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(hoveringFolder ? .primary : .secondary)
+                .onHover { hoveringFolder = $0 }
                 .help("Show in Finder")
                 Text(row.details)
-                    .font(Typography.caption)
+                    .font(Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -203,6 +209,25 @@ struct PreviewPicture: View {
                 Passage(row: row)
                     .frame(maxWidth: size.width, maxHeight: size.height)
                     .onTapGesture(count: 2, perform: open)
+            } else if row.moment != nil, PreviewPlayback.shared.isCurrent(row),
+                      let error = PreviewPlayback.shared.error {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: Typography.iconMedium))
+                        .foregroundStyle(Brand.warningText)
+                    Text("Can't play this video")
+                        .font(Typography.bodyMedium)
+                    Text(error)
+                        .font(Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 16)
+                    Button("Retry") { PreviewPlayback.shared.play(row) }
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: size.width, maxHeight: size.height)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045)))
             } else if row.moment != nil, let player = PreviewPlayback.shared.player,
                       PreviewPlayback.shared.isCurrent(row) {
                 PlayerView(player: player)
@@ -217,8 +242,6 @@ struct PreviewPicture: View {
                     .onTapGesture(count: 2, perform: open)
                     .overlay { if row.moment != nil { PlayButton(row: row) } }
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
                     .frame(maxWidth: size.width, maxHeight: size.height)
             } else if !loaded {
                 SkeletonBar(height: size.height, cornerRadius: 8)
@@ -227,7 +250,7 @@ struct PreviewPicture: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
                     .overlay {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: row.url.path))
+                        Image(nsImage: FileIcons.icon(forPath: row.url.path))
                             .resizable()
                             .frame(width: 56, height: 56)
                     }
@@ -238,14 +261,14 @@ struct PreviewPicture: View {
             }
         }
         .frame(height: size.height)
-        .onChange(of: row.previewKey) { PreviewPlayback.shared.stop() }
+        .onChange(of: row.previewKey) { oldKey, _ in PreviewPlayback.shared.stop(for: oldKey) }
         // The pane went away (the weaker-matches row selected, no results, the window's preview hidden): no sound
         // without its controls.
-        .onDisappear { if PreviewPlayback.shared.isCurrent(row) { PreviewPlayback.shared.stop() } }
-        .task(id: Previews.shared.key(row, max(size.width, size.height))) {
+        .onDisappear { PreviewPlayback.shared.stop(for: row.previewKey) }
+        .task(id: Previews.shared.key(row, max(size.width, size.height), scale: scale)) {
             guard row.segment != .chunk, row.kind != .code, row.kind != .audio else { return }
             let side = max(size.width, size.height)
-            image = Previews.shared.cached(row, side: side)
+            image = Previews.shared.cached(row, side: side, scale: scale)
             loaded = image != nil
             if image == nil {
                 let fetched = await Previews.shared.load(row, side: side, scale: scale)
@@ -280,23 +303,41 @@ struct PreviewPicture: View {
 struct AudioMoment: View {
     let row: ResultRow
     private var playback: PreviewPlayback { .shared }
+    @State private var hoveringPlay = false
 
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 16) {
                 Image(systemName: "waveform")
                     .font(.system(size: Typography.iconLarge, weight: .light))
-                    .foregroundStyle(Brand.ember)
+                    .foregroundStyle(.secondary)
                 Button { playback.toggle(row) } label: {
                     Image(systemName: playback.isCurrent(row) && playback.isPlaying ? "pause.circle.fill"
                                                                                      : "play.circle.fill")
                         .font(.system(size: Typography.iconLarge))
                         .foregroundStyle(Color.accentColor)
+                        .opacity(hoveringPlay ? 0.8 : 1)
+                        .padding(4)
+                        .background(Circle().fill(hoveringPlay ? Color.primary.opacity(0.08) : Color.clear))
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .onHover { hoveringPlay = $0 }
                 .help(row.loc.map { "Play from \(ResultRow.clock($0))" } ?? "Play")
             }
-            if let loc = row.loc {
+            if playback.isCurrent(row), let error = playback.error {
+                Label {
+                    Text(error)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Brand.warningText)
+                }
+                .font(Typography.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+            } else if let loc = row.loc {
                 VStack(spacing: 5) {
                     if let duration = row.duration, duration > 0 {
                         MomentBar(start: loc, end: row.locEnd ?? loc + 30, duration: duration,
@@ -331,8 +372,8 @@ struct WhyItMatched: View {
             Label {
                 Text(row.reason)
             } icon: {
-                Image(systemName: row.matchedMeaning ? "sparkle.magnifyingglass" : "textformat")
-                    .foregroundStyle(row.matchedMeaning ? AnyShapeStyle(Brand.ember) : AnyShapeStyle(.secondary))
+                Image(systemName: row.matchedMeaning ? "magnifyingglass" : "textformat")
+                    .foregroundStyle(.secondary)
             }
             .font(Typography.bodyMedium)
             // Code shows its lines above, the words marked there.
@@ -351,6 +392,7 @@ struct WhyItMatched: View {
 /// ▶ on a video's frame: plays it in the pane from the moment that matched.
 struct PlayButton: View {
     let row: ResultRow
+    @State private var hovering = false
 
     var body: some View {
         Button { PreviewPlayback.shared.play(row) } label: {
@@ -358,10 +400,12 @@ struct PlayButton: View {
                 .font(.system(size: Typography.titleSize, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 48, height: 48)
-                .background(Circle().fill(.black.opacity(0.5)))
-                .overlay(Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1.5))
+                .background(Circle().fill(.black.opacity(hovering ? 0.72 : 0.5)))
+                .overlay(Circle().strokeBorder(.white.opacity(hovering ? 0.95 : 0.7), lineWidth: 1.5))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .help(row.moment.map { "Play from \(ResultRow.clock($0))" } ?? "Play")
         .accessibilityLabel(row.moment.map { "Play from \(ResultRow.clock($0))" } ?? "Play")
     }
@@ -405,8 +449,6 @@ struct Passage: View {
             if let part = partLabel { PlaceBadge(text: part, onImage: true).padding(8) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.12),
-                                                                                    lineWidth: 0.5))
         .task(id: row.segmentID) {
             text = nil
             loaded = false
@@ -422,7 +464,7 @@ struct Passage: View {
         guard let part = row.loc.map(Int.init), let parts = row.info["chunks"].flatMap(Int.init), parts > 1 else {
             return nil
         }
-        return "Part \(part) of \(parts)"
+        return "Part \(part.formatted()) of \(parts.formatted())"
     }
 
     /// Up to ~900 characters from just before the first marked word, the words marked like a search in Preview.
@@ -520,8 +562,6 @@ struct CodeLines: View {
             if let span = row.span { PlaceBadge(text: span, onImage: true).padding(8) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.1),
-                                                                                    lineWidth: 0.5))
         .task(id: row.segmentID) {
             text = nil
             loaded = false
@@ -542,7 +582,12 @@ struct CodeLines: View {
 
     private func number(_ offset: Int) -> String { "\(firstNumber + offset)" }
 
-    private var gutter: CGFloat { CGFloat(String(firstNumber + max(lines.count, 1)).count) * 7 + 2 }
+    private var gutter: CGFloat {
+        let digits = String(firstNumber + max(lines.count, 1)).count
+        let sample = String(repeating: "8", count: digits)
+        let font = NSFont.monospacedSystemFont(ofSize: Typography.captionSize, weight: .regular)
+        return ceil((sample as NSString).size(withAttributes: [.font: font]).width) + 2
+    }
 
     /// The line it opens at, in the stretch.
     private var focusOffset: Int? {

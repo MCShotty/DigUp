@@ -42,8 +42,11 @@ final class FolderChoices {
     }
 
     deinit {
-        for helper in helpers where helper.isRunning { helper.terminate() }
+        for helper in helpers where helper.isRunning { Estimates.cancel(helper) }
     }
+
+    /// True while candidate code folders are still being discovered off-MainActor.
+    var loading = false
 
     /// Estimates the rows that have none yet. They read the folders, so macOS may ask for access: only from a step
     /// that says so.
@@ -51,7 +54,7 @@ final class FolderChoices {
         estimate(rows.filter { runs[$0.path] == nil })
     }
 
-    var estimatesDone: Bool { rows.allSatisfy { estimates[$0.path] != nil } }
+    var estimatesDone: Bool { !loading && rows.allSatisfy { estimates[$0.path] != nil } }
 
     // MARK: Checkboxes
 
@@ -219,7 +222,7 @@ final class FolderChoices {
         // Terminate any earlier estimate helpers whose folders have all been superseded by newer runs.
         for entry in helperRuns where entry.process.isRunning {
             if entry.folders.allSatisfy({ runs[$0] != entry.run }) {
-                entry.process.terminate()
+                Estimates.cancel(entry.process)
             }
         }
         helperRuns.removeAll { !$0.process.isRunning }
@@ -251,19 +254,22 @@ struct FolderList: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            ForEach(choices.rows, id: \.path) { row in
-                FolderRow(choices: choices, row: row)
+            if choices.loading && choices.rows.isEmpty {
+                FolderRowSkeleton().padding(.horizontal, 12)
+                FolderRowSkeleton().padding(.horizontal, 12)
+            } else {
+                ForEach(choices.rows, id: \.path) { row in
+                    FolderRow(choices: choices, row: row)
+                }
             }
             Button(action: add) {
                 Label(addTitle, systemImage: "plus")
                     .font(Typography.bodyMedium)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(hoveringAdd ? .primary : .secondary)
                     .frame(maxWidth: .infinity, minHeight: 42)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(hoveringAdd ? Color.primary.opacity(0.05) : Color.clear))
+                        .fill(Color.primary.opacity(hoveringAdd ? 0.08 : 0.04)))
                     .contentShape(Rectangle())
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.18), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             }
             .buttonStyle(.plain)
             .onHover { hoveringAdd = $0 }
@@ -284,6 +290,13 @@ private struct FolderRow: View {
     @State private var showAll = false
     @State private var hoveringHeader = false
 
+    static let headerLeading: CGFloat = 6
+    static let headerSpacing: CGFloat = 10
+    static let chevronWidth: CGFloat = 16
+    static let checkboxWidth: CGFloat = 18
+    /// Aligns subfolder checkboxes under the parent row's folder icon.
+    static let subfolderLeading: CGFloat = headerLeading + chevronWidth + headerSpacing + checkboxWidth + headerSpacing
+
     static let laterHelp = "The first pass takes this long. Long PDFs and documents get their first pages in it, "
         + "and the rest afterwards, once everything else is in."
     static let codeHelp = "How long indexing this code takes initially, and about how much space its index needs. After "
@@ -300,17 +313,17 @@ private struct FolderRow: View {
         VStack(spacing: 0) {
             header(estimate, mark: mark, canOpen: !subfolders.isEmpty, open: open)
             if open {
-                Divider().padding(.leading, 56)
+                Divider().padding(.leading, Self.subfolderLeading)
                 VStack(spacing: 0) {
                     ForEach(showAll ? subfolders : Array(subfolders.prefix(Self.shortList))) { subfolder in
                         SubfolderRow(choices: choices, subfolder: subfolder)
                     }
                     if !showAll, subfolders.count > Self.shortList {
-                        Button("Show \(subfolders.count - Self.shortList) more") { showAll = true }
+                        Button("Show \((subfolders.count - Self.shortList).formatted()) more") { showAll = true }
                             .buttonStyle(.link)
-                            .font(Typography.caption)
+                            .font(Typography.caption.monospacedDigit())
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 56)
+                            .padding(.leading, Self.subfolderLeading)
                             .padding(.vertical, 5)
                     }
                 }
@@ -329,15 +342,15 @@ private struct FolderRow: View {
             part.add(estimate)
             return part
         } : choices.searchedPart(of: row)
-        return HStack(spacing: 10) {
+        return HStack(spacing: Self.headerSpacing) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) { choices.toggleExpanded(row) }
+                choices.toggleExpanded(row)
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: Typography.captionSize, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 16, height: 30)
+                    .frame(width: Self.chevronWidth, height: 30)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -347,20 +360,21 @@ private struct FolderRow: View {
             .accessibilityLabel(open ? "Hide the subfolders of \(row.lastPathComponent)"
                                 : "Show the subfolders of \(row.lastPathComponent)")
             Checkbox(mark: mark, label: row.lastPathComponent) { choices.toggle(row) }
-            Image(nsImage: NSWorkspace.shared.icon(forFile: row.path))
+                .frame(width: Self.checkboxWidth)
+            Image(nsImage: FileIcons.icon(forPath: row.path))
                 .resizable()
                 .frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.lastPathComponent).font(Typography.bodySemibold)
                 if let estimate, estimate.failed {
-                    Text("Could not estimate folder.")
+                    Text("Could not estimate. It can still be indexed.")
                         .font(Typography.caption)
                         .foregroundStyle(.secondary)
                 } else if let estimate, !estimate.readable {
                     HStack(spacing: 6) {
                         Text("macOS is blocking access to this folder.")
                             .font(Typography.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Brand.warningText)
                         Button("Allow in Settings…", action: openFolderPrivacySettings)
                             .buttonStyle(.link)
                             .font(Typography.caption)
@@ -401,7 +415,7 @@ private struct FolderRow: View {
             }
             .frame(minWidth: 74, minHeight: 28, alignment: .trailing)
         }
-        .padding(.leading, 6)
+        .padding(.leading, Self.headerLeading)
         .padding(.trailing, 12)
         .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -424,7 +438,8 @@ private struct SubfolderRow: View {
         let name = (subfolder.folder as NSString).lastPathComponent
         HStack(spacing: 8) {
             Checkbox(mark: on ? .on : .off, label: name) { choices.toggle(subfolder: subfolder.folder) }
-            Image(nsImage: NSWorkspace.shared.icon(forFile: subfolder.folder))
+                .frame(width: FolderRow.checkboxWidth)
+            Image(nsImage: FileIcons.icon(forPath: subfolder.folder))
                 .resizable()
                 .frame(width: 18, height: 18)
             Text(name)
@@ -442,7 +457,7 @@ private struct SubfolderRow: View {
                 .foregroundStyle(on ? .secondary : .tertiary)
                 .help(choices.code ? FolderRow.codeHelp : FolderRow.laterHelp)
         }
-        .padding(.leading, 56)
+        .padding(.leading, FolderRow.subfolderLeading)
         .padding(.trailing, 12)
         .padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 6, style: .continuous)

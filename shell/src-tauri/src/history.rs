@@ -88,8 +88,11 @@ impl History {
     }
 
     /// Removes a specific recent search (case-insensitively) or clears all recent searches when `query` is `None`.
+    /// When `filter` and `code` are both `None`, removes all entries matching `query` (backwards-compatible).
+    /// When `code` is `Some(c)`, matches `(query_ci, normalized_filter_ci, c)` exactly (including `filter: None`).
+    /// When only `filter` is `Some`, matches `(query_ci, normalized_filter_ci)` regardless of `code`.
     /// Returns `true` if anything was removed.
-    pub fn remove_recent(&mut self, query: Option<&str>) -> bool {
+    pub fn remove_recent(&mut self, query: Option<&str>, filter: Option<&str>, code: Option<bool>) -> bool {
         let before = self.recent.len();
         match query {
             None => self.recent.clear(),
@@ -98,7 +101,24 @@ impl History {
                 if needle.is_empty() {
                     return false;
                 }
-                self.recent.retain(|entry| entry.query.to_lowercase() != needle);
+                let f_lower = filter
+                    .map(|f| f.trim().to_lowercase())
+                    .filter(|f| !f.is_empty());
+                self.recent.retain(|entry| {
+                    if entry.query.to_lowercase() != needle {
+                        return true;
+                    }
+                    match (filter, code) {
+                        (None, None) => false,
+                        (_, Some(c)) => {
+                            !(entry.filter.as_deref().map(str::to_lowercase) == f_lower
+                                && entry.code == c)
+                        }
+                        (Some(_), None) => {
+                            entry.filter.as_deref().map(str::to_lowercase) != f_lower
+                        }
+                    }
+                });
             }
         }
         self.recent.len() != before
@@ -199,11 +219,27 @@ mod tests {
         assert_eq!(h.recent.len(), MAX_RECENT_SEARCHES);
         assert_eq!(h.recent[0].query, "query-19");
 
-        // Remove single query case-insensitively, then clear all.
-        assert!(h.remove_recent(Some("QUERY-19")));
+        // Remove single query case-insensitively (backwards-compatible when filter/code are None), then clear all.
+        assert!(h.remove_recent(Some("QUERY-19"), None, None));
         assert_eq!(h.recent.len(), MAX_RECENT_SEARCHES - 1);
-        assert!(!h.remove_recent(Some("nonexistent")));
-        assert!(h.remove_recent(None));
+        assert!(!h.remove_recent(Some("nonexistent"), None, None));
+        assert!(h.remove_recent(None, None, None));
+        assert!(h.recent.is_empty());
+
+        // Scoped removal only deletes matching (query, filter, code).
+        assert!(h.record_recent_at("invoice", None, false, 400));
+        assert!(h.record_recent_at("invoice", Some("pdf".into()), false, 401));
+        assert!(h.record_recent_at("invoice", Some("pdf".into()), true, 402));
+        // Removing (invoice, None, Some(false)) must keep both pdf variants.
+        assert!(h.remove_recent(Some("INVOICE"), None, Some(false)));
+        assert_eq!(h.recent.len(), 2);
+        // Removing (invoice, Some("PDF"), Some(false)) must keep the code variant.
+        assert!(h.remove_recent(Some("invoice"), Some("PDF"), Some(false)));
+        assert_eq!(h.recent.len(), 1);
+        assert!(h.recent[0].code);
+        assert_eq!(h.recent[0].filter.as_deref(), Some("pdf"));
+        // Removing with only filter matches across code modes.
+        assert!(h.remove_recent(Some("invoice"), Some("pdf"), None));
         assert!(h.recent.is_empty());
     }
 

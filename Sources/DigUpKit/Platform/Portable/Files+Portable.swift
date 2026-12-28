@@ -52,7 +52,7 @@ extension Rules {
     static func hasScreenshotMarker(_ url: URL) -> Bool { false }
 }
 
-enum FileSystem {
+public enum FileSystem {
     /// What the crawl asks of each URL.
     static let crawlKeys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
 
@@ -64,75 +64,6 @@ enum FileSystem {
     ]
     static func isPackage(_ url: URL, _ values: URLResourceValues?) -> Bool {
         (values?.isDirectory ?? url.hasDirectoryPath) && packageExtensions.contains(url.pathExtension.lowercased())
-    }
-
-    /// Normalizes a Windows path for Win32 wide APIs (`\\?\` or `\\?\UNC\`), trimming non-root trailing backslashes.
-    static func win32Path(_ path: String) -> String {
-        guard !path.isEmpty else { return path }
-        var native = path.replacingOccurrences(of: "/", with: "\\")
-        func normalizeSegments(_ tail: Substring, preservePrefixCount: Int) -> [Substring] {
-            var parts: [Substring] = []
-            for segment in tail.split(separator: "\\", omittingEmptySubsequences: true) {
-                if segment == "." { continue }
-                if segment == ".." {
-                    if parts.count > preservePrefixCount { parts.removeLast() }
-                    continue
-                }
-                parts.append(segment)
-            }
-            return parts
-        }
-        func isDrivePrefix(_ text: Substring) -> Bool {
-            guard text.count >= 2 else { return false }
-            let i0 = text.startIndex
-            let i1 = text.index(after: i0)
-            let c0 = text[i0]
-            guard ((c0 >= "A" && c0 <= "Z") || (c0 >= "a" && c0 <= "z")), text[i1] == ":" else { return false }
-            if text.count == 2 { return true }
-            let i2 = text.index(after: i1)
-            return text[i2] == "\\"
-        }
-        if native.first == "\\", isDrivePrefix(native.dropFirst()) {
-            native.removeFirst()
-        }
-        if native.count >= 8, native.prefix(8).lowercased() == "\\\\?\\unc\\" {
-            let rest = native.dropFirst(8)
-            let parts = normalizeSegments(rest, preservePrefixCount: 2)
-            return parts.count >= 2 ? "\\\\?\\UNC\\" + parts.joined(separator: "\\") : native
-        }
-        if native.hasPrefix("\\\\?\\") {
-            let rest = native.dropFirst(4)
-            if isDrivePrefix(rest) {
-                let drive = rest.prefix(2)
-                let tail = rest.count > 3 ? rest.dropFirst(3) : Substring()
-                let parts = normalizeSegments(tail, preservePrefixCount: 0)
-                return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
-            }
-            var trimmed = native
-            while trimmed.count > 4, trimmed.hasSuffix("\\") { trimmed.removeLast() }
-            return trimmed
-        }
-        if native.hasPrefix("\\\\.\\") {
-            var trimmed = native
-            while trimmed.count > 4, trimmed.hasSuffix("\\") { trimmed.removeLast() }
-            return trimmed
-        }
-        if native.hasPrefix("\\\\") {
-            let parts = normalizeSegments(native.dropFirst(2), preservePrefixCount: 2)
-            if parts.count >= 2 { return "\\\\?\\UNC\\" + parts.joined(separator: "\\") }
-            var trimmed = native
-            while trimmed.count > 2, trimmed.hasSuffix("\\") { trimmed.removeLast() }
-            return trimmed
-        }
-        if isDrivePrefix(native[...]) {
-            let drive = native.prefix(2)
-            let tail = native.count > 3 ? native.dropFirst(3) : Substring()
-            let parts = normalizeSegments(tail, preservePrefixCount: 0)
-            return parts.isEmpty ? "\\\\?\\\(drive)\\" : "\\\\?\\\(drive)\\" + parts.joined(separator: "\\")
-        }
-        var trimmed = native
-        while trimmed.count > 1, trimmed.hasSuffix("\\") { trimmed.removeLast() }
-        return trimmed
     }
 
     /// Wildcard search pattern for `FindFirstFileExW`, avoiding double backslashes on drive roots (`\\?\C:\*`).

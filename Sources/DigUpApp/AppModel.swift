@@ -61,17 +61,14 @@ final class AppModel {
         case .failed(let problem): return problem
         case .syncing: return "Checking folders…"
         case .indexing(let done, let total):
-            let percent = total > 0 ? Int((Double(done) / Double(total) * 100).rounded(.down)) : 0
-            return "Indexing \(percent)% (\(done.formatted()) of \(total.formatted()))"
+            return "Indexing \(percentText(done: done, total: total)) (\(done.formatted()) of \(total.formatted()))"
         case .finishing(let done, let total, let files):
-            let percent = total > 0 ? Int((Double(done) / Double(total) * 100).rounded(.down)) : 0
             let which = files > 0 ? "\(files.formatted()) long \(files == 1 ? "file" : "files")" : "long files"
-            return "Finishing \(which) (\(percent)%)"
+            return "Finishing \(which) (\(percentText(done: done, total: total)))"
         case .idle:
             if let line = downloadLine { return line }
             if let code = status.code.indexing, code.total > 0 {
-                let percent = Int((Double(code.done) / Double(code.total) * 100).rounded(.down))
-                return "Indexing code \(percent)% (\(code.done.formatted()) of \(code.total.formatted()))"
+                return "Indexing code \(percentText(done: code.done, total: code.total)) (\(code.done.formatted()) of \(code.total.formatted()))"
             }
             let waiting = "\(status.pending.formatted()) \(status.pending == 1 ? "file" : "files") waiting"
             if status.pending > 0, status.paused { return "Paused (\(waiting))" }
@@ -97,7 +94,7 @@ final class AppModel {
     private var downloadLine: String? {
         switch download.phase {
         case .ready: nil
-        case .downloading: "Downloading model (\(Int(download.fraction * 100))%)"
+        case .downloading: "Downloading model (\(percentText(download.fraction)))"
         case .verifying: "Verifying model download…"
         case .retrying: "Model download waiting for network"
         case .failed: "Model download stopped"
@@ -124,8 +121,7 @@ final class AppModel {
         guard hasCode else { return "Code search is off" }
         if !download.isReady { return "Code indexes once the model finishes downloading" }
         if let indexing = code.indexing, indexing.total > 0 {
-            let percent = Int((Double(indexing.done) / Double(indexing.total) * 100).rounded(.down))
-            return "Indexing code \(percent)% (\(indexing.done.formatted()) of \(indexing.total.formatted()))"
+            return "Indexing code \(percentText(done: indexing.done, total: indexing.total)) (\(indexing.done.formatted()) of \(indexing.total.formatted()))"
         }
         let waiting = code.pending > 0 ? ", \(code.pending.formatted()) waiting" : ""
         if code.pending > 0, status.paused { return "Paused (\(code.pending.formatted()) code files waiting)" }
@@ -152,7 +148,7 @@ final class AppModel {
     var meaningUnavailable: String? {
         guard !download.isReady else { return nil }
         if download.isActive {
-            return "Matching words only until the model downloads (\(Int(download.fraction * 100))%)"
+            return "Matching words only until the model downloads (\(percentText(download.fraction)))"
         }
         return "Matching words only: model not downloaded"
     }
@@ -161,7 +157,7 @@ final class AppModel {
     var resultsCaveat: String? {
         if let meaningUnavailable { return meaningUnavailable }
         if case .indexing(let done, let total) = status.activity, total > 0 {
-            return "Still indexing (\(Int(Double(done) / Double(total) * 100))%): some files are not indexed yet"
+            return "Still indexing (\(percentText(done: done, total: total))): some files are not indexed yet"
         }
         if status.pending > 0 {
             return "\(status.pending.formatted()) \(status.pending == 1 ? "file is" : "files are") not indexed yet"

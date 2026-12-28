@@ -111,6 +111,10 @@ nonisolated final class Engine: @unchecked Sendable {
     private var startWanted = false
     /// When the helper's watchdog ended it lately (`stoppedOnFile`).
     private var watchdogStops: [Date] = []
+    /// Fatal error text emitted by the current helper run, preserved across `helperExited`.
+    private var helperFailedMessage: String?
+    /// True once `stopHelper()` intentionally asked the current helper to stop (Pause / schedule / folder swap).
+    private var stopRequested = false
     /// The helper's exit status when its watchdog ended it on a file (`digup`'s Watchdog: EX_TEMPFAIL).
     private static let stoppedOnFile: Int32 = 75
     /// The next helper drops files under folders that are no longer chosen. At launch too, in case the folders
@@ -222,8 +226,10 @@ nonisolated final class Engine: @unchecked Sendable {
     /// finds it on its queue; then starts the indexing helper, which syncs with the folders.
     func start() {
         searchQueue.async { [self] in
-            guard openSearcher() else {
-                update { $0.activity = .failed("Can't open the index") }
+            if let error = openSearcher() {
+                update {
+                    $0.activity = .failed("Can't open the search index (\(error)). Restart DigUp or check the index folder.")
+                }
                 return
             }
             indexQueue.async { [self] in startHelper() }
@@ -335,7 +341,7 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func openSearcher() -> Bool {
+    private func openSearcher() -> String? {
         let started = Date()
         do {
             // Keyword search only until the panel opens: the vectors load then, and leave with the query encoder.
@@ -347,10 +353,10 @@ nonisolated final class Engine: @unchecked Sendable {
             log("engine: searcher ready in \(ms(since: started))")
             if hasCode { openCodeSearcher() }
             returnFreedMemory()
-            return true
+            return nil
         } catch {
             log("can't open the index at \(indexDirectory.path): \(error)")
-            return false
+            return error.localizedDescription
         }
     }
 
@@ -562,6 +568,8 @@ nonisolated final class Engine: @unchecked Sendable {
         let generation = helperGeneration
         helperStdoutEOF = false
         helperExitStatus = nil
+        helperFailedMessage = nil
+        stopRequested = false
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -590,7 +598,9 @@ nonisolated final class Engine: @unchecked Sendable {
             try? output.fileHandleForReading.close()
             try? output.fileHandleForWriting.close()
             log("indexer: can't start \(process.executableURL?.path ?? "the helper"): \(error)")
-            update { $0.activity = .failed("Can't start indexing") }
+            update {
+                $0.activity = .failed("Can't start indexing (\(error.localizedDescription)). Restart or reinstall DigUp.")
+            }
             return
         }
         try? stderrHandle?.close()   // child inherited its own descriptor
@@ -599,7 +609,8 @@ nonisolated final class Engine: @unchecked Sendable {
         helperStarted = Date()
         helperOutput = Data()
         pruneWanted = false
-        update {   // the helper says first if any are still missing or unreadable
+        update {   // clear stale failures on a fresh launch; the helper reports any still missing or unreadable
+            if case .failed = $0.activity { $0.activity = .syncing }
             $0.missingRoots = []
             $0.unreadableRoots = []
             $0.code.missingRoots = []
@@ -612,6 +623,7 @@ nonisolated final class Engine: @unchecked Sendable {
     /// stuck in one file never gets to the next, and Pause or a change of folders has to work anyway. What it was
     /// reading is read again next time.
     private func stopHelper(within seconds: Double = 15) {
+        stopRequested = true
         send("stop")
         guard let process = helper else { return }
         indexQueue.asyncAfter(deadline: .now() + seconds) { [self] in
@@ -639,6 +651,15 @@ nonisolated final class Engine: @unchecked Sendable {
             guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             handle(event)
         }
+    }
+
+    private static func failureMessage(from event: [String: Any], prefix: String = "Indexing stopped") -> String {
+        guard let raw = (event["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return "\(prefix). Resume indexing or check indexer.log."
+        }
+        let clipped = raw.count > 160 ? String(raw.prefix(157)) + "…" : raw
+        return "\(prefix): \(clipped)"
     }
 
     private func handle(_ event: [String: Any]) {
@@ -715,9 +736,12 @@ nonisolated final class Engine: @unchecked Sendable {
             log("indexer: the model or settings changed, indexing everything again (was: \(event["from"] as? String ?? "?"))")
         case "error":
             log("indexer: \(event["message"] as? String ?? "error")")
-            update {
-                if event["fatal"] as? Bool == true { $0.activity = .failed("Indexing stopped") }
-                else if case .syncing = $0.activity { $0.activity = .idle }
+            if event["fatal"] as? Bool == true {
+                let message = Self.failureMessage(from: event)
+                helperFailedMessage = message
+                update { $0.activity = .failed(message) }
+            } else {
+                update { if case .syncing = $0.activity { $0.activity = .idle } }
             }
         default:
             break
@@ -769,7 +793,11 @@ nonisolated final class Engine: @unchecked Sendable {
             log("indexer: the model changed, the code index starts over")
         case "error":
             log("indexer: code: \(event["message"] as? String ?? "error")")
-            if event["fatal"] as? Bool == true { update { $0.activity = .failed("Indexing stopped") } }
+            if event["fatal"] as? Bool == true {
+                let message = Self.failureMessage(from: event, prefix: "Code indexing stopped")
+                helperFailedMessage = message
+                update { $0.activity = .failed(message) }
+            }
         default:
             break
         }
@@ -830,6 +858,10 @@ nonisolated final class Engine: @unchecked Sendable {
 
     private func helperExited(status: Int32, generation: Int) {
         guard generation == helperGeneration else { return }
+        let fatalMessage = helperFailedMessage
+        let wasStopRequested = stopRequested
+        helperFailedMessage = nil
+        stopRequested = false
         helperStdoutEOF = false
         helperExitStatus = nil
         try? helperInput?.close()
@@ -856,7 +888,18 @@ nonisolated final class Engine: @unchecked Sendable {
             // Its watchdog ended it on a file whose reading ran away: the next one skips that file and goes on. Not
             // over and over, though, if something else is wrong.
             watchdogStops = watchdogStops.filter { Date().timeIntervalSince($0) < 600 } + [Date()]
-            if watchdogStops.count <= 3 { startHelper() } else { log("indexer: stopped on files 4 times in 10 min") }
+            if watchdogStops.count <= 3 {
+                startHelper()
+            } else {
+                log("indexer: stopped on files 4 times in 10 min")
+                update {
+                    $0.activity = .failed("Indexing paused after repeated crashes. Resume indexing or check indexer.log.")
+                }
+            }
+        } else if status != 0, !wasStopRequested {
+            let message = fatalMessage
+                ?? "Indexing stopped unexpectedly (exit \(status)). Resume indexing or check indexer.log."
+            update { $0.activity = .failed(message) }
         } else if (syncWantedAt != nil || codeSyncWantedAt != nil), status == 0 {
             // A sync asked for while it was on its way out still has to happen.
             startHelper()
@@ -1091,13 +1134,23 @@ nonisolated final class Engine: @unchecked Sendable {
             if runningEncoder() != nil { scheduleIdleExit() }
         }
         searchQueue.async { [self] in
-            guard let searcher, !searcher.vectorsLoaded else { return }
-            let started = Date()
-            do {
-                try searcher.reload()
-                log("engine: \(searcher.vectorCount) vectors loaded in \(ms(since: started))")
-            } catch {
-                log("can't load vectors: \(error)")
+            if let searcher, !searcher.vectorsLoaded {
+                let started = Date()
+                do {
+                    try searcher.reload()
+                    log("engine: \(searcher.vectorCount) vectors loaded in \(ms(since: started))")
+                } catch {
+                    log("can't load vectors: \(error)")
+                }
+            }
+            if let codeSearcher, !codeSearcher.vectorsLoaded {
+                let started = Date()
+                do {
+                    try codeSearcher.reload()
+                    log("engine: \(codeSearcher.vectorCount) code vectors loaded in \(ms(since: started))")
+                } catch {
+                    log("can't load code vectors: \(error)")
+                }
             }
         }
     }

@@ -1075,4 +1075,44 @@ final class CLIBugFixesTests {
         #expect(URL(fileURLWithPath: argv[cacheIdx + 1]).standardizedFileURL.path == expectedCache)
     }
     #endif
+
+    @Test func retryFailedRootRequeuesAllFailedUnderGivenRoots() throws {
+        let indexDir = folder.appendingPathComponent("retry-root-idx")
+        let rootA = folder.appendingPathComponent("rootA")
+        let rootB = folder.appendingPathComponent("rootB")
+        let rootC = folder.appendingPathComponent("rootC")
+        for dir in [rootA, rootB, rootC] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let store = try IndexStore(directory: indexDir)
+        let fA = try store.insert(Candidate(
+            path: rootA.appendingPathComponent("a.pdf").path,
+            kind: .pdf, size: 100, mtime: 1, inode: 1, device: 1
+        ))
+        let fB = try store.insert(Candidate(
+            path: rootB.appendingPathComponent("b.jpg").path,
+            kind: .image, size: 200, mtime: 2, inode: 2, device: 1
+        ))
+        let fC = try store.insert(Candidate(
+            path: rootC.appendingPathComponent("c.txt").path,
+            kind: .doc, size: 300, mtime: 3, inode: 3, device: 1
+        ))
+        try store.finish(fA, state: "failed", detail: "corrupt")
+        try store.finish(fB, state: "failed", detail: "decode error")
+        try store.finish(fC, state: "failed", detail: "unreadable")
+
+        let res = try runCLI([
+            "retry-failed", "--index", indexDir.path,
+            "--root", rootA.path, "--root", rootB.path, "--json",
+        ])
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        let payload = try parseJSONObject(res.stdout)
+        #expect((payload["ok"] as? Bool) == true)
+        #expect((payload["requeued"] as? Int) == 2)
+        #expect((payload["code"] as? Bool) == false)
+
+        let remaining = try store.failedFilesDetailed()
+        #expect(remaining.total == 1)
+        #expect(remaining.items.map(\.id) == [fC])
+    }
 }

@@ -1,6 +1,7 @@
 /* Shared DigUp design tokens and base primitives across Panel, Search Window, Settings, and Setup.
-   Warm paper light surfaces and espresso-charcoal dark surfaces with moss and ember brand accents,
-   tuned for WCAG AA contrast and Windows High Contrast (forced-colors). Zero glows, zero gradients. */
+   Warm paper light surfaces and espresso-charcoal dark surfaces with a single primary moss brand accent
+   and semantic ember (warning) / danger (error) colors, tuned for WCAG AA contrast and forced-colors.
+   Zero glows, zero gradients. */
 
 :root {
   color-scheme: light dark;
@@ -10,6 +11,11 @@
   --text-sm: 13px;
   --text-md: 15px;
   --text-lg: 20px;
+
+  /* Shared layout geometry */
+  --gutter: 16px;
+  --card-pad: 14px;
+  --status-height: 30px;
 
   /* Surfaces & borders */
   --surface: #faf9f7;
@@ -26,36 +32,48 @@
   --mark: rgba(242, 162, 42, 0.30);
   --bar-track: rgba(29, 29, 31, 0.09);
   --bar-muted: rgba(29, 29, 31, 0.24);
-  --kind-audio: #5e6d7e;
-  --kind-video: #8a5678;
+
+  /* Restrained monochrome tonal moss + neutral ramp for Index breakdown (zero warning/error collisions) */
+  --kind-1: #264d3d;
+  --kind-2: #3b6f59;
+  --kind-3: #578f75;
+  --kind-4: #7eaa92;
+  --kind-5: #b2cbbd;
+  --kind-6: #525259;
+  --kind-7: #8a8a93;
+  --kind-8: #c6c6cc;
 
   /* Typography colors (AA >= 4.5:1 on --surface and --card) */
   --ink: #1d1d1f;
   --muted: #57575d;
   --subtle: #66666d;
 
-  /* Brand controls: moss (primary brand) & amber/ember (semantic accent) */
-  --moss: #31604d;
-  --moss-hover: #264d3d;
+  /* Primary brand accent: moss green (sole interactive brand accent across all windows) */
+  --moss: #31604d;           /* 7.21:1 with #ffffff; 6.86:1 on --surface */
+  --moss-hover: #264d3d;     /* 9.50:1 with #ffffff */
   --moss-soft: rgba(49, 96, 77, 0.11);
-  --moss-text: #265240;
-  --leaf: #4f8058;
-  --leaf-text: #31603c;
+  --moss-soft-strong: rgba(49, 96, 77, 0.18);
+  --moss-text: #265240;      /* 8.44:1 on --surface; 7.25:1 on --moss-soft */
+  --moss-ring: #31604d;      /* 6.86:1 on --surface */
+  --leaf: #3b6f59;
+  --leaf-text: #265240;
   --sprout: #a2c78e;
 
+  /* Semantic warning (reserved strictly for warnings, paused states, caveats) */
   --amber: #f2a22a;
   --ember: #c96e10;          /* 3.55:1 on light surface (WCAG AA non-text >= 3:1) */
   --ember-soft: rgba(201, 110, 16, 0.12);
-  --ember-text: #9c5106;     /* 6.1:1 on light surface */
+  --ember-text: #9c5106;     /* 5.55:1 on light surface */
 
-  /* Selection & interactive accent */
-  --accent: #0066d6;         /* 5.56:1 with #ffffff */
-  --accent-soft: rgba(0, 102, 214, 0.14);
-  --accent-icon: #0066d6;
-  --focus-ring: #0066d6;
+  /* Unified interactive aliases routed through moss */
+  --accent: var(--moss);
+  --accent-soft: var(--moss-soft-strong);
+  --accent-icon: var(--moss-ring);
+  --focus-ring: var(--moss-ring);
+  --link: var(--moss-text);
 
   /* Semantic alerts */
-  --danger: #b83b14;         /* 5.8:1 on light surface */
+  --danger: #b83b14;         /* 5.43:1 on light surface */
   --danger-soft: rgba(184, 59, 20, 0.09);
   --danger-solid: #b83b14;
   --danger-solid-hover: #9b300f;
@@ -68,7 +86,7 @@
   --hover-bg: var(--hover);
   --muted-bg: var(--fill);
   --ok-bg: var(--moss-soft);
-  --ok-border: rgba(49, 96, 77, 0.25);
+  --ok-border: rgba(49, 96, 77, 0.24);
   --warn-bg: var(--ember-soft);
   --warn-border: rgba(201, 110, 16, 0.28);
   --danger-bg: var(--danger-soft);
@@ -79,6 +97,7 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Ubuntu, Cantarell,
     "Noto Sans", sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
@@ -101,37 +120,43 @@
     --mark: rgba(242, 162, 42, 0.36);
     --bar-track: rgba(255, 255, 255, 0.10);
     --bar-muted: rgba(255, 255, 255, 0.26);
-    --kind-audio: #8a9bb0;
-    --kind-video: #be86aa;
+
+    /* Monochrome tonal moss + neutral ramp (dark mode) */
+    --kind-1: #93cf9e;
+    --kind-2: #6eb582;
+    --kind-3: #4f9468;
+    --kind-4: #387351;
+    --kind-5: #29523c;
+    --kind-6: #aeaeb5;
+    --kind-7: #76767f;
+    --kind-8: #4a4a52;
 
     /* Typography colors (AA >= 4.5:1 on --surface, --card, and --fill) */
     --ink: #f2f2f7;
     --muted: #aeaeb5;
     --subtle: #9e9ea6;
 
-    /* Brand controls */
-    --moss: #356652;
-    --moss-hover: #3f7860;
+    /* Primary brand accent: moss green (dark mode) */
+    --moss: #356652;         /* 6.62:1 with #ffffff */
+    --moss-hover: #3f7860;   /* 5.16:1 with #ffffff */
     --moss-soft: rgba(147, 207, 158, 0.14);
-    --moss-text: #93cf9e;
-    --leaf-text: #a2c78e;
+    --moss-soft-strong: rgba(147, 207, 158, 0.22);
+    --moss-text: #93cf9e;    /* 9.24:1 on --surface; 8.27:1 on --card */
+    --moss-ring: #6cb383;    /* 6.67:1 on --surface; 5.97:1 on --card */
+    --leaf: #4f9468;
+    --leaf-text: #93cf9e;
 
+    /* Semantic warning */
     --amber: #f5c352;
-    --ember: #e8832a;          /* Distinct from --amber in dark mode; ~7.0:1 on #1e1e20 */
+    --ember: #e8832a;
     --ember-soft: rgba(232, 131, 42, 0.16);
-    --ember-text: #f5ad42;
-
-    /* Selection & interactive accent */
-    --accent: #0b6fe0;
-    --accent-soft: rgba(94, 176, 255, 0.24);
-    --accent-icon: #5eb0ff;
-    --focus-ring: #5eb0ff;     /* 7.2:1 on dark surface */
+    --ember-text: #f5ad42;   /* 8.67:1 on --surface */
 
     /* Semantic alerts */
-    --danger: #ff7a59;
+    --danger: #ff7a59;       /* 6.48:1 on --surface */
     --danger-soft: rgba(255, 122, 89, 0.14);
     --danger-solid: #c4441c;
-    --danger-solid-hover: #a83714;   /* >= 5.9:1 with #ffffff */
+    --danger-solid-hover: #a83714;
     --warn: #f5b841;
 
     /* Compatibility aliases */
@@ -142,8 +167,8 @@
   }
 }
 
-/* Global slim scrollbars without arrow buttons */
-* {
+/* Slim scrollbars without arrow buttons */
+html, body, main, div, pre, section, aside, nav, ul, ol {
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
 }
@@ -276,6 +301,163 @@
   padding: 0;
 }
 
+/* Shared inline text action link */
+.btn-link {
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--link);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 8px 0 2px;
+  cursor: pointer;
+  text-underline-offset: 2px;
+}
+
+.btn-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.btn-link:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btn-link.inline {
+  padding: 0;
+  font-size: inherit;
+}
+
+.btn-link.danger {
+  color: var(--danger);
+}
+
+/* Shared keycap primitive across Setup, Settings, and Search Window */
+.key,
+.keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 4px 9px;
+  text-align: center;
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--ink);
+  background: var(--surface-subtle);
+  border: 0;
+  box-shadow: inset 0 -1px 0 var(--line-strong);
+  border-radius: var(--radius-sm);
+}
+
+.keycap {
+  min-width: 20px;
+  padding: 2px 6px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  background: var(--fill);
+  border-radius: var(--radius-xs);
+}
+
+/* Shared PDF Page Scrubber (concentric inner button radius inside 6px bar) */
+.pdf-scrubber {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.pdf-scrubber button {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.pdf-scrubber button svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.pdf-scrubber button:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--ink);
+}
+
+.pdf-scrubber button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.pdf-scrubber .page-label {
+  padding: 0 6px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Shared dismissible warning banner across Panel and Search Window */
+.warning-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--ember-soft);
+  color: var(--ember-text);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
+.warning-banner .warning-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.warning-banner button {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  border-radius: var(--radius-xs);
+  padding: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.warning-banner button svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.warning-banner button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
 /* Shared boolean switch (34x20px track, 16px thumb) */
 input[type="checkbox"].switch {
   appearance: none;
@@ -336,7 +518,7 @@ input[type="checkbox"].switch:focus-visible {
   outline-offset: 2px;
 }
 
-/* Shared segmented control */
+/* Shared segmented control (flat tonal track, zero nested border clutter) */
 .seg-control {
   display: inline-flex;
   align-items: center;
@@ -344,7 +526,7 @@ input[type="checkbox"].switch:focus-visible {
   padding: 2px;
   border-radius: var(--radius-md);
   background: var(--fill);
-  border: 1px solid var(--line);
+  border: 0;
 }
 
 .seg-btn {
@@ -360,6 +542,7 @@ input[type="checkbox"].switch:focus-visible {
   font-family: inherit;
   font-size: var(--text-xs);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   line-height: 1.3;
   cursor: pointer;
   white-space: nowrap;
@@ -407,33 +590,33 @@ input[type="checkbox"].switch:focus-visible {
   outline-offset: -2px;
 }
 
-/* Exception-only badges (no routine OK/ready pills) */
+/* Exception-only badges (flat tonal fill, no nested borders) */
 .badge-warn,
 .badge-error {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   font-size: var(--text-xs);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1.3;
   white-space: nowrap;
+  border: 0;
 }
 
 .badge-warn {
   background: var(--warn-bg);
   color: var(--ember-text);
-  border: 1px solid var(--warn-border);
 }
 
 .badge-error {
   background: var(--danger-bg);
   color: var(--danger);
-  border: 1px solid var(--danger-border);
 }
 
-/* True live activity dot (only rendered while actively running) */
+/* True live activity dot (only rendered while actively running; static under reduced motion) */
 .live-dot {
   display: inline-block;
   width: 6px;
@@ -441,7 +624,12 @@ input[type="checkbox"].switch:focus-visible {
   flex: none;
   border-radius: 50%;
   background: var(--moss-text);
-  animation: digupLivePulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .live-dot {
+    animation: digupLivePulse 1.4s ease-in-out infinite;
+  }
 }
 
 .badge-warn .live-dot {
@@ -457,12 +645,17 @@ input[type="checkbox"].switch:focus-visible {
   50% { opacity: 1; }
 }
 
-/* Unified geometry-matched skeleton primitives */
+/* Unified geometry-matched skeleton primitives (static under reduced motion) */
 .skeleton {
   display: block;
   background: var(--fill);
   border-radius: var(--radius-sm);
-  animation: digupSkeletonPulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton {
+    animation: digupSkeletonPulse 1.4s ease-in-out infinite;
+  }
 }
 
 .skeleton-row {
@@ -485,17 +678,27 @@ input[type="checkbox"].switch:focus-visible {
   50% { opacity: 0.9; }
 }
 
+/* Visually hidden helper for screen-reader-only live announcements */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   .btn,
   input[type="checkbox"].switch,
   input[type="checkbox"].switch::after,
   .seg-btn,
-  .row-item.clickable,
-  .live-dot,
-  .skeleton {
+  .row-item.clickable {
     transition: none !important;
-    animation: none !important;
   }
 }
 
@@ -521,7 +724,8 @@ input[type="checkbox"].switch:focus-visible {
   .btn-primary,
   .btn-danger,
   .badge-warn,
-  .badge-error {
+  .badge-error,
+  .pdf-scrubber {
     border: 1px solid ButtonText;
   }
 

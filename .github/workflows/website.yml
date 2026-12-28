@@ -24,7 +24,7 @@ concurrency:
 jobs:
   # A release event runs on the release's tag, and Pages publishes only from main: ask for a run on main instead.
   after-release:
-    if: github.event_name == 'release'
+    if: github.repository == 'ARahim3/DigUp' && github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -45,13 +45,13 @@ jobs:
         run: uv run website/build.py --check
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - if: github.event_name != 'pull_request'
+      - if: github.repository == 'ARahim3/DigUp' && github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/dist
 
   deploy:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.repository == 'ARahim3/DigUp' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: build
     runs-on: ubuntu-latest
     permissions:

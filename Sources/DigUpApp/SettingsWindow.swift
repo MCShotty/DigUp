@@ -146,6 +146,7 @@ final class SettingsState {
     private(set) var codeIndexSize: Int64 = 0
     var launchAtLogin = false
     var loginProblem: String?
+    var loginNeedsApproval = false
     var checksForUpdates = false
     @ObservationIgnored let app: AppController
     @ObservationIgnored var hostWindow: () -> NSWindow? = { nil }
@@ -169,6 +170,8 @@ final class SettingsState {
         let current = refreshGeneration
         lastRefresh = Date()
         launchAtLogin = app.launchesAtLogin
+        loginNeedsApproval = app.loginItemRequiresApproval
+        if launchAtLogin { loginProblem = nil }
         checksForUpdates = app.updates.automaticallyChecks
         indexSize = app.engine.indexSize
         codeIndexSize = app.engine.codeIndexSize
@@ -207,9 +210,10 @@ final class SettingsState {
 private struct SettingsPane: View {
     let tab: SettingsTab
     let state: SettingsState
-    /// The content's own height. The window is that tall up to what the screen has room for, and scrolls past it (a
-    /// long list of folders ran it off the screen, Add Folders… with it).
+    /// The content's own height. The window is that tall up to what its display has room for, and scrolls past it (a
+    /// long list of folders ran it off the screen, Add folders… with it).
     @State private var height: CGFloat?
+    @State private var screenHeight: CGFloat = NSScreen.main?.visibleFrame.height ?? 800
 
     var body: some View {
         ScrollView(.vertical) {
@@ -221,17 +225,61 @@ private struct SettingsPane: View {
                 case .storage: StorageSettings(state: state)
                 }
             }
-            .frame(width: 580)
+            .frame(width: LayoutMetrics.contentWidth)
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 580, height: min(height ?? 420, Self.tallest))
+        .frame(width: LayoutMetrics.contentWidth, height: min(height ?? 420, max(300, screenHeight - 140)))
+        .background(WindowScreenObserver { height in screenHeight = height })
+    }
+}
+
+/// Tracks the visible height of the screen holding Settings' window across multi-display moves.
+private struct WindowScreenObserver: NSViewRepresentable {
+    let onHeight: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onHeight = onHeight
+        return view
     }
 
-    /// The screen's room below the menu bar, less the window's title bar and tabs and a margin.
-    private static var tallest: CGFloat {
-        (NSScreen.main?.visibleFrame.height ?? 800) - 140
+    func updateNSView(_ view: ObserverView, context: Context) {
+        view.onHeight = onHeight
+        view.report()
+    }
+
+    final class ObserverView: NSView {
+        var onHeight: (CGFloat) -> Void = { _ in }
+        nonisolated(unsafe) private var observer: NSObjectProtocol?
+        private var lastHeight: CGFloat = 0
+
+        deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            report()
+            guard let window else { return }
+            observer = NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification,
+                                                              object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.report() }
+            }
+        }
+
+        func report() {
+            let next = window?.screen?.visibleFrame.height ?? NSScreen.main?.visibleFrame.height ?? 800
+            guard abs(next - lastHeight) > 0.5 else { return }
+            lastHeight = next
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onHeight(next)
+            }
+        }
     }
 }
 
@@ -252,9 +300,17 @@ private struct GeneralSettings: View {
                                  detailIsError: state.loginProblem != nil,
                                  isOn: Binding(get: { state.launchAtLogin }, set: { on in
                                      state.loginProblem = state.app.setLaunchAtLogin(on)
+                                     state.loginNeedsApproval = state.app.loginItemRequiresApproval
                                      state.launchAtLogin = state.app.launchesAtLogin
                                  }),
                                  inForm: true)
+                if state.loginNeedsApproval {
+                    HStack {
+                        Spacer()
+                        Button("Open Login Items…") { state.app.openLoginItemsSettings() }
+                            .controlSize(.small)
+                    }
+                }
             }
             Section {
                 SettingToggleRow(title: "Check for updates automatically",
@@ -264,11 +320,12 @@ private struct GeneralSettings: View {
                                  }),
                                  inForm: true)
                 LabeledContent {
-                    Button("Check for Updates") { state.app.updates.checkNow() }
+                    Button("Check for updates") { state.app.updates.checkNow() }
                         .disabled(!state.model.canCheckForUpdates)
                 } label: {
                     Text(state.model.updateAvailable.map { "DigUp \($0) is available" }
                          ?? "DigUp \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                        .monospacedDigit()
                 }
             }
         }
@@ -306,19 +363,20 @@ private struct FolderSettings: View {
             } footer: {
                 HStack {
                     Button(action: state.addFolders) {
-                        Label("Add Folders…", systemImage: "plus")
+                        Label("Add folders…", systemImage: "plus")
                     }
                     Spacer()
                 }
             }
             Section {
                 ForEach(state.model.settings.excludedFolders, id: \.path) { folder in
-                    SkippedFolderRow(path: folder.path, help: "Search this folder again") {
+                    SkippedFolderRow(path: folder.path, help: "Search this folder again",
+                                     iconSide: 20, iconSlotWidth: 32, spacing: 12) {
                         state.app.setExcluded(state.model.settings.excludedFolders.filter { $0 != folder })
                     }
                 }
                 if state.model.settings.excludedFolders.isEmpty {
-                    Text("None. Code projects, app bundles, and caches are skipped automatically.")
+                    Text("None. Code projects, apps, and caches are skipped automatically.")
                         .foregroundStyle(.secondary)
                 }
             } header: {
@@ -326,13 +384,13 @@ private struct FolderSettings: View {
             } footer: {
                 HStack {
                     Button {
-                        state.app.pickFolders(for: state.hostWindow(), prompt: "Skip Folders") { folders in
+                        state.app.pickFolders(for: state.hostWindow(), prompt: "Skip folders") { folders in
                             guard !folders.isEmpty else { return }
                             state.app.setExcluded(state.model.settings.excludedFolders
                                 + folders.filter { !state.model.settings.excludedFolders.contains($0) })
                         }
                     } label: {
-                        Label("Skip a Folder…", systemImage: "plus")
+                        Label("Skip a folder…", systemImage: "plus")
                     }
                     Spacer()
                 }
@@ -342,7 +400,7 @@ private struct FolderSettings: View {
             } header: {
                 Text("Skip these file types")
             } footer: {
-                Text("Indexes images, PDFs, documents, audio, and video. Code, hidden folders, keys, and passwords are always skipped.")
+                Text("Indexes images, PDFs, documents, audio, and video. Code, hidden folders, private keys, and passwords are always skipped.")
                     .font(Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -378,7 +436,7 @@ private struct FolderSettings: View {
         .confirmationDialog(removalTitle,
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             presenting: removing) { target in
-            Button("Remove Folder", role: .destructive) {
+            Button("Remove folder", role: .destructive) {
                 state.app.removeFolder(URL(fileURLWithPath: target.path))
                 Task { await state.refresh() }
             }
@@ -406,7 +464,7 @@ private struct FolderSettings: View {
     }
 }
 
-/// Extensions typed as "heic, txt": applied on Return, focus loss, or disappearing.
+/// File types typed as "heic, txt": applied on Return, focus loss, or disappearing.
 private struct TypeExclusions: View {
     let types: [String]
     let apply: (String) -> Void
@@ -414,7 +472,7 @@ private struct TypeExclusions: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField("Extensions", text: $text, prompt: Text("e.g. heic, txt"))
+        TextField("File types", text: $text, prompt: Text("e.g. heic, txt"))
             .labelsHidden()
             .focused($focused)
             .onSubmit { apply(text) }
@@ -425,7 +483,7 @@ private struct TypeExclusions: View {
     }
 }
 
-/// What the index is doing, with Pause Indexing / Resume Indexing.
+/// What the index is doing, with Pause indexing / Resume indexing.
 private struct IndexProgress: View {
     let model: AppModel
     let togglePause: () -> Void
@@ -436,20 +494,20 @@ private struct IndexProgress: View {
                 HStack(spacing: 6) {
                     if model.hasError {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Brand.warningText)
                     }
-                    Text(model.statusLine).font(Typography.bodySemibold)
+                    Text(model.statusLine).font(Typography.bodySemibold.monospacedDigit())
                 }
                 if let progress = model.progress {
                     ProgressView(value: progress).controlSize(.small)
                 }
                 Text(detail)
-                    .font(Typography.caption)
+                    .font(Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Spacer()
             if model.hasAnyFolders {
-                Button(model.status.paused ? "Resume Indexing" : "Pause Indexing", action: togglePause)
+                Button(model.status.paused ? "Resume indexing" : "Pause indexing", action: togglePause)
             }
         }
     }
@@ -477,7 +535,7 @@ private struct FolderStatusRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: summary.missing ? "/Volumes" : summary.path))
+            Image(nsImage: FileIcons.icon(forPath: summary.missing ? "/Volumes" : summary.path))
                 .resizable()
                 .frame(width: 32, height: 32)
                 .opacity(summary.missing ? 0.5 : 1)
@@ -487,9 +545,10 @@ private struct FolderStatusRow: View {
                     if summary.missing || summary.unreadable {
                         Text(summary.missing ? "Not connected" : "No access")
                             .font(Typography.captionSemibold)
+                            .foregroundStyle(Brand.warningText)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.orange.opacity(0.2)))
+                            .background(Capsule().fill(Brand.warningBackground))
                     }
                     if summary.unreadable {
                         Button("Allow in Settings…", action: openFolderPrivacySettings)
@@ -514,17 +573,23 @@ private struct FolderStatusRow: View {
                     .font(Typography.captionMedium.monospacedDigit())
                 if !states.isEmpty {
                     if reasons.isEmpty && summary.failed == 0 {
-                        Text(states).font(Typography.caption).foregroundStyle(.secondary)
+                        Text(states)
+                            .font(Typography.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     } else {
                         Button { showingReasons.toggle() } label: {
                             HStack(spacing: 3) {
                                 Text(states)
                                 Image(systemName: "info.circle")
                             }
-                            .font(Typography.caption)
+                            .font(Typography.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .rowHover(cornerRadius: 5)
                         }
                         .buttonStyle(.plain)
+                        .padding(.trailing, -5)
                         .help("Why some files aren't searchable")
                         .popover(isPresented: $showingReasons, arrowEdge: .bottom) {
                             VStack(alignment: .leading, spacing: 6) {
@@ -546,7 +611,7 @@ private struct FolderStatusRow: View {
                                         }
                                         .padding(.vertical, 4)
                                     } else if failedFiles.isEmpty {
-                                        Text("\(summary.failed.formatted()) \(summary.failed == 1 ? "file" : "files") couldn't be read.")
+                                        Text("\(summary.failed.formatted()) \(summary.failed == 1 ? "file" : "files") couldn't be read. Check that files aren't damaged or encrypted.")
                                             .foregroundStyle(.secondary)
                                     } else {
                                         ScrollView {
@@ -565,7 +630,7 @@ private struct FolderStatusRow: View {
                                                                 .truncationMode(.middle)
                                                             if let detail = item.detail, !detail.isEmpty {
                                                                 Text(detail)
-                                                                    .font(Typography.caption)
+                                                                    .font(Typography.caption.monospacedDigit())
                                                                     .foregroundStyle(.secondary)
                                                                     .lineLimit(2)
                                                             }
@@ -583,10 +648,12 @@ private struct FolderStatusRow: View {
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                         }
                                         .frame(maxHeight: 220)
+                                        Text("Click a file to show it in Finder.")
+                                            .foregroundStyle(.tertiary)
                                     }
                                 }
                             }
-                            .font(Typography.caption)
+                            .font(Typography.caption.monospacedDigit())
                             .padding(12)
                             .frame(maxWidth: 360, alignment: .leading)
                             .task(id: summary.failed) {
@@ -605,16 +672,9 @@ private struct FolderStatusRow: View {
                     }
                 }
             }
-            Button(action: remove) {
-                Image(systemName: "minus.circle.fill")
-                    .font(.system(size: Typography.iconMedium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Stop searching this folder")
-            .accessibilityLabel("Remove \((summary.path as NSString).lastPathComponent)")
+            RemoveIconButton(help: "Stop searching this folder",
+                             accessibilityLabel: "Remove \((summary.path as NSString).lastPathComponent)",
+                             action: remove)
         }
         .padding(.vertical, 2)
     }
@@ -633,15 +693,15 @@ private struct FolderStatusRow: View {
     private var reasons: [String] {
         let crawl: [String: String] = [
             "other type": "of types DigUp doesn't read",
-            "app or bundle": "inside apps or bundles",
+            "app or bundle": "inside apps",
             "Photos library": "in a Photos library (its photos aren't read yet)",
-            "link or special file": "links or special files",
+            "link or special file": "shortcuts or special files",
             "in the cloud, not downloaded": "only in the cloud, not downloaded",
             "inside a code project": "inside code projects, where only screenshots count",
             "dataset": "in folders that look like datasets",
             "code or data file": "code or data files",
             "excluded type": "of the file types you skip",
-            "key or password file": "keys or password files",
+            "key or password file": "private keys or password files",
             "copy-protected": "copy-protected files",
         ]
         let leftOut = summary.leftOut.sorted { $0.value > $1.value }.map { reason, count in
@@ -655,20 +715,23 @@ private struct FolderStatusRow: View {
 
 private struct StorageSettings: View {
     let state: SettingsState
+    @State private var copiedLinks = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("EmbeddingGemma 2") {
-                    Text("Google, Apache 2.0, \(bytes(ModelFiles.totalBytes))")
+                LabeledContent("Search model") {
+                    Text(bytes(ModelFiles.totalBytes)).monospacedDigit()
                 }
                 LabeledContent("Status") {
                     HStack(spacing: 8) {
                         Text(state.model.download.isReady ? "Downloaded" : state.model.download.progressText)
+                            .monospacedDigit()
                         switch state.model.download.phase {
                         case .needed, .failed:
-                            Button("Download Model") { state.model.download.start() }.controlSize(.small)
-                            Button("Select Model Files…") { state.model.download.chooseFiles(for: state.hostWindow()) }
+                            Button("Download model") { state.model.download.start() }.controlSize(.small)
+                            Button("Select model files…") { state.model.download.chooseFiles(for: state.hostWindow()) }
                                 .controlSize(.small)
                         default:
                             EmptyView()
@@ -688,19 +751,30 @@ private struct StorageSettings: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button("Copy Download Links") {
+                        Button(copiedLinks ? "Copied links" : "Copy download links") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(ModelDownload.links, forType: .string)
+                            copiedLinks = true
+                            copyResetTask?.cancel()
+                            copyResetTask = Task {
+                                try? await Task.sleep(for: .seconds(1.6))
+                                guard !Task.isCancelled else { return }
+                                copiedLinks = false
+                            }
                         }
                         .controlSize(.small)
-                        .help("Copy the URLs of the two model files")
+                        .help("Copy download links for both model files")
                     }
                 }
             }
             Section("Index") {
-                LabeledContent("Size on disk", value: bytes(state.indexSize))
+                LabeledContent("Size on disk") {
+                    Text(bytes(state.indexSize)).monospacedDigit()
+                }
                 if state.model.hasCode {
-                    LabeledContent("Code index", value: bytes(state.codeIndexSize))
+                    LabeledContent("Code index") {
+                        Text(bytes(state.codeIndexSize)).monospacedDigit()
+                    }
                 }
                 LabeledContent("Location") {
                     PathButton(url: state.model.settings.indexDirectory)
@@ -720,6 +794,7 @@ private struct StorageSettings: View {
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
+        .onDisappear { copyResetTask?.cancel() }
     }
 }
 
@@ -746,7 +821,7 @@ private struct CodeSettings: View {
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(state.model.codeStatusLine).font(Typography.bodyMedium)
+                            Text(state.model.codeStatusLine).font(Typography.bodyMedium.monospacedDigit())
                             if let indexing = state.model.status.code.indexing, indexing.total > 0 {
                                 ProgressView(value: Double(indexing.done) / Double(indexing.total)).controlSize(.small)
                             }
@@ -777,7 +852,7 @@ private struct CodeSettings: View {
             } footer: {
                 HStack {
                     Button(action: state.addCodeFolders) {
-                        Label(state.model.hasCode ? "Add Folders…" : "Choose Code Folders…", systemImage: "plus")
+                        Label(state.model.hasCode ? "Add folders…" : "Choose code folders…", systemImage: "plus")
                     }
                     Spacer()
                 }
@@ -785,7 +860,8 @@ private struct CodeSettings: View {
             if state.model.hasCode {
                 Section {
                     ForEach(state.model.settings.codeExcluded, id: \.path) { folder in
-                        SkippedFolderRow(path: folder.path, help: "Search this folder's code again") {
+                        SkippedFolderRow(path: folder.path, help: "Search this folder's code again",
+                                         iconSide: 20, iconSlotWidth: 32, spacing: 12) {
                             state.app.applyCodeFolders(state.model.settings.codeRoots,
                                                        excluded: state.model.settings.codeExcluded.filter { $0 != folder })
                         }
@@ -799,14 +875,14 @@ private struct CodeSettings: View {
                 } footer: {
                     HStack {
                         Button {
-                            state.app.pickFolders(for: state.hostWindow(), prompt: "Skip Folders") { folders in
+                            state.app.pickFolders(for: state.hostWindow(), prompt: "Skip folders") { folders in
                                 guard !folders.isEmpty else { return }
                                 let excluded = state.model.settings.codeExcluded
                                 state.app.applyCodeFolders(state.model.settings.codeRoots,
                                                            excluded: excluded + folders.filter { !excluded.contains($0) })
                             }
                         } label: {
-                            Label("Skip a Folder…", systemImage: "plus")
+                            Label("Skip a folder…", systemImage: "plus")
                         }
                         Spacer()
                     }
@@ -829,7 +905,7 @@ private struct CodeSettings: View {
                 if state.model.hasCode {
                     HStack {
                         Spacer()
-                        Button("Turn Off Code Search…", role: .destructive) { dialog = .turnOff }
+                        Button("Turn off code search…", role: .destructive) { dialog = .turnOff }
                     }
                 }
             }
@@ -842,12 +918,12 @@ private struct CodeSettings: View {
                             presenting: dialog) { item in
             switch item {
             case .turnOff:
-                Button("Delete Code Index", role: .destructive) {
+                Button("Delete code index", role: .destructive) {
                     state.app.applyCodeFolders([], excluded: [])
                     Task { await state.refresh() }
                 }
             case .remove(let target):
-                Button("Remove Code Folder", role: .destructive) {
+                Button("Remove code folder", role: .destructive) {
                     state.app.removeCodeFolder(URL(fileURLWithPath: target.path))
                     Task { await state.refresh() }
                 }
@@ -884,13 +960,14 @@ private struct PathButton: View {
         } label: {
             HStack(spacing: 4) {
                 Text(tildePath(url.path)).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "arrow.right.circle.fill").foregroundStyle(.secondary)
+                Image(systemName: "folder").foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 5)
             .padding(.vertical, 2)
             .rowHover(cornerRadius: 6)
         }
         .buttonStyle(.plain)
+        .padding(.trailing, -5)
         .help("Show in Finder")
     }
 }

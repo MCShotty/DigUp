@@ -3902,6 +3902,87 @@ class DigUpMLXWorkerTests(unittest.TestCase):
         emb.close()
         self.assertEqual(cleared["count"], 2)
 
+    def test_npu_worker_records_text_doc_stage_on_tokenization_error(self) -> None:
+        emb = object.__new__(worker.OpenVINONPUEmbedder)
+        emb._requests_total = 0
+        emb._items_total = 0
+        emb._item_errors_total = 0
+        emb._req_compile_ms = 0.0
+        emb._last_timing_ms = None
+        emb._stage_stats = {}
+        emb._stage_devices = {}
+        emb.device = "NPU"
+        emb._encode_texts_batch = lambda _texts: ([None], ["ValueError: bad text"])
+        vecs, errs = emb.embed_texts(["broken"])
+        self.assertEqual(vecs, [None])
+        self.assertEqual(errs, ["ValueError: bad text"])
+        self.assertIn("text_doc", emb._stage_stats)
+        self.assertEqual(emb._stage_stats["text_doc"]["error_count"], 1)
+        self.assertNotIn("text_q32", emb._stage_stats)
+
+    def test_mlx_worker_neutralizes_and_strips_forbidden_special_ids(self) -> None:
+        emb = object.__new__(mlx_worker.Embedder)
+        emb._forbidden_special_ids = frozenset(mlx_worker.DEFAULT_SPECIAL_IDS.values())
+
+        calls: list[list[str]] = []
+
+        class _FakeAutoTok:
+            pad_token_id = 0
+            bos_token_id = 2
+            eos_token_id = 1
+            unk_token_id = 3
+            padding_side = "right"
+
+            def convert_tokens_to_ids(self, token: str) -> int:
+                return mlx_worker.DEFAULT_SPECIAL_IDS.get(token, 3)
+
+            def __call__(self, texts: list[str], padding=True, truncation=True, max_length=2048, return_tensors="np"):
+                del padding, truncation, max_length, return_tensors
+                calls.append(list(texts))
+                rows = []
+                for text in texts:
+                    row = [2]  # legitimate BOS
+                    for word in text.split():
+                        if word == "<|image|>":
+                            row.append(258880)  # injected non-special media token
+                        elif word == "<bos>":
+                            row.append(2)  # injected interior BOS
+                        elif word == "STICKY_MEDIA":
+                            row.append(258880)  # remains forbidden even after literal neutralization
+                        else:
+                            row.append(500)
+                    row.append(1)  # legitimate EOS
+                    rows.append(row)
+                width = max(len(r) for r in rows)
+                ids = np.array([r + [0] * (width - len(r)) for r in rows], dtype=np.int64)
+                mask = np.array([[1] * len(r) + [0] * (width - len(r)) for r in rows], dtype=np.int64)
+                return {"input_ids": ids, "attention_mask": mask}
+
+        emb.tokenizer = _FakeAutoTok()
+
+        # 1. Clean text tokenizes in a single pass and keeps legitimate BOS/EOS/PAD untouched.
+        clean = emb._tokenize_text_batch(["hello world", "hi"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clean["input_ids"][0].tolist(), [2, 500, 500, 1])
+        self.assertEqual(clean["input_ids"][1].tolist(), [2, 500, 1, 0])
+
+        # 2. Literal `<|image|>` and interior `<bos>` trigger neutralization retry.
+        calls.clear()
+        neutralized = emb._tokenize_text_batch(["look <|image|> and <bos> here"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], ["look < |image|> and < bos> here"])
+        self.assertNotIn(258880, neutralized["input_ids"][0].tolist())
+        # Exactly one leading BOS (2) and one trailing EOS (1).
+        self.assertEqual(neutralized["input_ids"][0].tolist().count(2), 1)
+        self.assertEqual(neutralized["input_ids"][0, 0], 2)
+        self.assertEqual(neutralized["input_ids"][0, -1], 1)
+
+        # 3. Forbidden token emitted even without matching literal is stripped and right-padded.
+        calls.clear()
+        stripped = emb._tokenize_text_batch(["before STICKY_MEDIA after"])
+        self.assertEqual(stripped["input_ids"][0].tolist(), [2, 500, 500, 1, 0])
+        self.assertEqual(stripped["attention_mask"][0].tolist(), [1, 1, 1, 1, 0])
+
 
 if __name__ == "__main__":
     unittest.main()

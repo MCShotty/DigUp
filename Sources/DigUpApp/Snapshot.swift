@@ -45,7 +45,8 @@ enum Snapshot {
         guard let symbol = dlsym(rtldDefault, "CGWindowListCreateImage") else { throw Failure.noBitmap }
         let createImage = unsafeBitCast(symbol, to: CreateImage.self)
         // kCGWindowListOptionIncludingWindow, kCGWindowImageBoundsIgnoreFraming
-        guard let image = createImage(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue(),
+        guard window.windowNumber >= 0,
+              let image = createImage(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue(),
               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
         else { throw Failure.noBitmap }
         try png.write(to: url)

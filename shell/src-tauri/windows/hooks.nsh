@@ -7,8 +7,10 @@
   SetShellVarContext current
   System::Call 'Kernel32::SetEnvironmentVariableW(w "DIGUP_INSTDIR", w "$INSTDIR")'
   System::Call 'Kernel32::SetEnvironmentVariableW(w "DIGUP_LOCALAPPDATA", w "$LOCALAPPDATA")'
-  ; Kill `digup.exe` process trees first while `digup.exe` is still alive so any child it spawned ends with it.
-  nsExec::Exec /TIMEOUT=5000 `"$SYSDIR\taskkill.exe" /F /T /IM digup.exe`
+  ; Stop `digup.exe` process trees scoped to `$INSTDIR\helper` first (by PID, never global `/IM`) so any child it
+  ; spawned ends with it without killing unrelated dev/portable copies. Kept in separate `nsExec::Exec` calls to stay
+  ; safely under NSIS 3.x's 1024-byte `NSIS_MAX_STRLEN` limit.
+  nsExec::Exec /TIMEOUT=10000 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if ($$env:DIGUP_INSTDIR) { $$d = (Join-Path $$env:DIGUP_INSTDIR 'helper').TrimEnd('\') + '\'; $$tk = Join-Path $$env:SystemRoot 'System32\taskkill.exe'; Get-CimInstance Win32_Process -Filter \"Name='digup.exe'\" -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { & $$tk /F /T /PID $$_.ProcessId 2>$$null | Out-Null } }"`
   Pop $0
   ; Sweep any remaining bundled helper/runtime processes out of DigUp's install or NPU worker directories.
   nsExec::Exec /TIMEOUT=10000 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$roots = @(); if ($$env:DIGUP_INSTDIR) { $$roots += ((Join-Path $$env:DIGUP_INSTDIR 'helper').TrimEnd('\') + '\') }; if ($$env:DIGUP_LOCALAPPDATA) { $$roots += ((Join-Path $$env:DIGUP_LOCALAPPDATA 'DigUp\npu-worker').TrimEnd('\') + '\') }; Get-CimInstance Win32_Process -Filter \"Name='digup.exe' OR Name='ffmpeg.exe' OR Name='ffprobe.exe' OR Name='python.exe' OR Name='uv.exe'\" -ErrorAction SilentlyContinue | Where-Object { $$p = $$_.ExecutablePath; $$p -and ($$roots | Where-Object { $$p.StartsWith($$_, [System.StringComparison]::OrdinalIgnoreCase) }) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`

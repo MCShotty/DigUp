@@ -52,7 +52,7 @@
             <label class="option row-item clickable" id="center-option" hidden>
               <span class="text">
                 <span class="name">Center the search panel</span>
-                <span class="info">Center the panel on Wayland using a fullscreen transparent surface. Uses extra memory and CPU when hardware acceleration is unavailable.</span>
+                <span class="info">Centers the panel on Wayland using a full-screen window. Uses extra memory and CPU when graphics acceleration is off.</span>
               </span>
               <input type="checkbox" role="switch" class="switch" id="center">
             </label>
@@ -60,23 +60,23 @@
         </div>
 
         <div class="general-group" id="general-hardware-section">
-          <h3>Compute hardware</h3>
+          <h3>Speed and hardware</h3>
           <div class="card card-options">
             <div class="option option-select" id="device-option">
               <div class="text">
                 <div class="option-title-row">
-                  <label class="name" for="device-select">Compute device</label>
+                  <label class="name" for="device-select">Hardware</label>
                   <span class="live-status-slot" id="general-device-status"></span>
                 </div>
                 <select class="field" id="device-select"></select>
-                <span class="info" id="device-info">DigUp benchmarks available devices and picks the fastest.</span>
+                <span class="info" id="device-info">DigUp measures available hardware and picks the fastest.</span>
               </div>
             </div>
 
             <button type="button" class="option-nav row-item clickable" id="general-view-benchmark">
               <span class="text">
-                <span class="name">View benchmark</span>
-                <span class="info">Compare measured speeds across your hardware in Diagnostics.</span>
+                <span class="name">View speed comparison</span>
+                <span class="info">Compare measured speeds in Diagnostics.</span>
               </span>
               <svg class="row-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                 <path d="M9 6l6 6-6 6"/>
@@ -193,8 +193,8 @@
                 <input type="time" id="hours-end" aria-label="End time">
               </div>
               <div class="hours-presets">
-                <button type="button" class="btn btn-sm" data-hours-preset="60,420">Overnight (01:00-07:00)</button>
-                <button type="button" class="btn btn-sm" data-hours-preset="1140,480">After hours (19:00-08:00)</button>
+                <button type="button" class="btn btn-sm" data-hours-preset="60,420">Overnight</button>
+                <button type="button" class="btn btn-sm" data-hours-preset="1140,480">After hours</button>
               </div>
               <span class="hours-hint" id="hours-hint"></span>
             </div>
@@ -249,7 +249,7 @@
       <section class="tab" id="storage" role="tabpanel" aria-labelledby="tab-storage" hidden>
         <h3>Model</h3>
         <div class="card facts">
-          <div class="fact"><span>EmbeddingGemma 2</span><span id="model-summary">Google (Apache 2.0)</span></div>
+          <div class="fact"><span>Search model</span><span id="model-summary">Google (Apache 2.0)</span></div>
           <div class="fact">
             <span>Status</span>
             <span class="fact-val">
@@ -261,7 +261,7 @@
             <div class="bar" id="storage-model-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Model download progress" hidden>
               <div class="fill" id="storage-model-fill"></div>
             </div>
-            <div class="npu-stage-track" id="storage-npu-track" role="progressbar" aria-valuemin="0" aria-valuemax="4" aria-label="OpenVINO setup progress" hidden>
+            <div class="npu-stage-track" id="storage-npu-track" role="progressbar" aria-valuemin="0" aria-valuemax="4" aria-label="Hardware setup progress" hidden>
               <span class="npu-stage-seg"></span>
               <span class="npu-stage-seg"></span>
               <span class="npu-stage-seg"></span>
@@ -297,14 +297,14 @@
           <h3>Index breakdown</h3>
           <div class="seg-control" role="group" aria-label="Index breakdown metric" data-breakdown-toggle="storage">
             <button type="button" class="seg-btn active" data-metric="files" aria-pressed="true">Files</button>
-            <button type="button" class="seg-btn" data-metric="vectors" aria-pressed="false">Vectors</button>
+            <button type="button" class="seg-btn" data-metric="vectors" aria-pressed="false">Indexed parts</button>
             <button type="button" class="seg-btn" data-metric="source_bytes" aria-pressed="false">Source size</button>
           </div>
         </div>
         <div class="card breakdown-card" id="storage-breakdown"></div>
 
         <h3>Privacy</h3>
-        <p class="privacy-text">DigUp indexes your chosen folders locally on this computer. It only connects online to download its model and check for updates.</p>
+        <p class="privacy-text">DigUp indexes your chosen folders locally on this computer. It only connects online to download its search model and check for updates.</p>
         <p class="note"><span id="version"></span> <button class="btn-link inline" id="licenses" type="button" hidden>Licenses</button></p>
       </section>
 
@@ -318,7 +318,7 @@
           <div class="diag-subbar">
             <label class="diag-toggle">
               <input type="checkbox" role="switch" class="switch" id="diag-include-logs" checked>
-              <span>Include redacted logs</span>
+              <span>Include logs (personal paths hidden)</span>
             </label>
             <div class="diag-status-meta">
               <span class="diag-feedback" id="diag-feedback" role="status" aria-live="polite"></span>
@@ -330,7 +330,7 @@
 
         <div class="card diag-banner" id="diag-doctor-error" role="alert" hidden>
           <span class="diag-banner-text" id="diag-doctor-error-text"></span>
-          <button class="btn btn-sm" id="diag-retry-doctor" type="button">Retry diagnostics</button>
+          <button class="btn btn-sm" id="diag-retry-doctor" type="button">Retry check</button>
         </div>
 
         <div class="card diag-banner" id="diag-error" role="alert" hidden>
@@ -346,10 +346,10 @@
         </div>
 
         <div class="section-head">
-          <h3>Hardware benchmark</h3>
+          <h3>Speed comparison</h3>
           <div class="section-pills">
             <span class="section-meta-slot" id="diag-bench-pills"></span>
-            <button class="btn btn-sm" id="diag-rerun-speed" type="button">Re-run benchmark</button>
+            <button class="btn btn-sm" id="diag-rerun-speed" type="button">Re-run speed test</button>
           </div>
         </div>
         <div class="card" id="diag-benchmark"></div>
@@ -367,7 +367,7 @@
           </div>
           <div class="diag-col">
             <div class="section-head">
-              <h3>Search latency</h3>
+              <h3>Search speed</h3>
               <div class="section-pills" id="diag-search-pills"></div>
             </div>
             <div class="card diag-metric-card">
@@ -383,7 +383,7 @@
         <div class="card" id="diag-indexing-speed"></div>
 
         <div class="section-head">
-          <h3>Health and environment</h3>
+          <h3>System details</h3>
           <div class="section-pills" id="diag-health-pills"></div>
         </div>
         <div class="health-grid" id="diag-health"></div>
@@ -404,7 +404,7 @@
             </div>
             <div class="section-pills">
               <span id="diag-failed-pills"></span>
-              <button class="btn btn-primary btn-sm" id="diag-retry-all-failed" type="button" hidden>Retry all failed</button>
+              <button class="btn btn-sm" id="diag-retry-all-failed" type="button" hidden>Retry all failed</button>
             </div>
           </div>
           <div class="card issues-card">
@@ -431,13 +431,13 @@
           </div>
           <div class="diag-log-controls">
             <select class="field diag-log-select" id="diag-log-select" aria-label="Select log file">
-              <option value="index.log">index.log (indexer)</option>
-              <option value="worker.log">worker.log (OpenVINO / embedder)</option>
-              <option value="search.log">search.log (search service)</option>
-              <option value="worker-query.log">worker-query.log (search encoder)</option>
-              <option value="speed.log">speed.log (benchmark)</option>
-              <option value="model.log">model.log (downloads)</option>
-              <option value="updates.log">updates.log (updates)</option>
+              <option value="index.log">Indexing log</option>
+              <option value="worker.log">Hardware log</option>
+              <option value="search.log">Search log</option>
+              <option value="worker-query.log">Search process log</option>
+              <option value="speed.log">Speed test log</option>
+              <option value="model.log">Download log</option>
+              <option value="updates.log">Update log</option>
             </select>
             <div class="seg-control" role="group" aria-label="Log severity filter" id="diag-log-levels">
               <button type="button" class="seg-btn active" data-log-level="all" aria-pressed="true">All</button>
@@ -457,6 +457,7 @@
       </section>
     </div>
   </main>
+  <script src="format.js"></script>
   <script src="shortcut.js"></script>
   <script src="settings.js"></script>
 </body>

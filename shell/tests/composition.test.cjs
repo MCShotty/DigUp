@@ -188,6 +188,7 @@ function bootField(view) {
     console,
   });
 
+  vm.runInContext(readFileSync(join(__dirname, '../ui/format.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '../ui/results.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, `../ui/${view}.js`), 'utf8'), context);
 
@@ -287,7 +288,7 @@ for (const view of ['panel', 'window']) {
         else r.resolve({ hits: [{ path: '/a.txt', kind: 'doc' }], strong: 1, meaning: true });
       }
       await settle();
-      assert.equal(f.state().error, null);
+      assert.equal(f.state().searchError, null);
       if (view === 'panel') assert.equal(f.state().strong.length, 0);
       else assert.equal(f.state().ranked.length, 0);
     });

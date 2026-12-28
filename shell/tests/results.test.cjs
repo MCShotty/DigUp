@@ -37,6 +37,7 @@ function loadResults({ platform = 'Linux x86_64', homeDir = '/home/al', invokeIm
     CustomEvent: function CustomEvent(name) { this.type = name; },
     console,
   });
+  vm.runInContext(readFileSync(join(__dirname, '../ui/format.js'), 'utf8'), context);
   vm.runInContext(source, context);
   return { ctx: context, invokes, clipboardWrites };
 }
@@ -329,6 +330,6 @@ test('formatSearchTiming & formatPausedCountdown (F1/F7): tabular formatting', (
   assert.equal(timing.tooltip, '12 ms embed · 16 ms search');
 
   const now = Date.UTC(2026, 11, 26, 12, 0, 0);
-  assert.equal(ctx.formatPausedCountdown(now / 1000 + 24 * 60, now), 'Paused · resumes in 24m');
-  assert.match(ctx.formatPausedCountdown(now / 1000 + 120 * 60, now), /^Paused · resumes at \d\d:\d\d$/);
+  assert.equal(ctx.formatPausedCountdown(now / 1000 + 24 * 60, now), 'Paused · resumes in 24 min');
+  assert.match(ctx.formatPausedCountdown(now / 1000 + 120 * 60, now), /^Paused · resumes at \d{1,2}:\d{2}(\s?[AP]M)?$/i);
 });

@@ -67,8 +67,8 @@ other = "Ctrl+Shift+Space"
 
 # Measured on the developer's Mac (an M4 Pro) and the project's test files.
 [numbers]
-results = "about 0.12 s"
-results_cold = "about 0.35 s"
+results = "about 0.12 seconds"
+results_cold = "about 0.35 seconds"
 idle_mac = "12 to 30 MB"
 query_encoder = "about 250 MB"
 indexing_peak = "under about 2 GB"
@@ -123,7 +123,7 @@ href = "changelog/"
 [platforms.mac]
 name = "Mac"
 lives = "In the menu bar"
-gpu = "Runs the model on the GPU with Metal."
+gpu = "Runs the model on your Mac's graphics chip."
 notes = [
   "Screenshots and scanned pages are also searchable by their text, with Apple's text recognition.",
   "Videos open at the moment in QuickTime Player or IINA.",
@@ -132,7 +132,7 @@ notes = [
 [platforms.windows]
 name = "Windows"
 lives = "In the tray"
-gpu = "Runs the model on the graphics card with Vulkan when that's faster, otherwise on the processor."
+gpu = "Runs the model on your graphics card when that's faster, otherwise on the processor."
 notes = [
   "Installs for you only, with no admin rights.",
   "Not yet: text inside screenshots, old .doc files, RAW photos, SVG pictures.",
@@ -141,7 +141,7 @@ notes = [
 [platforms.linux]
 name = "Linux"
 lives = "In the tray"
-gpu = "Runs the model on the graphics card with Vulkan when that's faster, otherwise on the processor."
+gpu = "Runs the model on your graphics card when that's faster, otherwise on the processor."
 notes = [
   "A .deb for Ubuntu, Debian and Mint, and an AppImage for the rest.",
   "Not yet: text inside screenshots, old .doc files, RAW photos, SVG pictures.",

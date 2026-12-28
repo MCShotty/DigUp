@@ -66,16 +66,72 @@ pub fn local_clock_for_epoch(epoch_secs: u64) -> String {
     }
     #[cfg(windows)]
     {
-        let current_epoch = now_epoch_secs();
-        let current_min = now();
-        let minutes = if epoch_secs >= current_epoch {
-            let delta_mins = (epoch_secs - current_epoch).saturating_add(30) / 60;
-            (current_min + (delta_mins % 1440) as u32) % 1440
-        } else {
-            let delta_mins = (current_epoch - epoch_secs).saturating_add(30) / 60;
-            (current_min + 1440 - (delta_mins % 1440) as u32) % 1440
-        };
-        clock(minutes)
+        windows_local_minutes(epoch_secs).map(clock).unwrap_or_else(|| {
+            let current_epoch = now_epoch_secs();
+            let current_min = now();
+            let minutes = if epoch_secs >= current_epoch {
+                let delta_mins = (epoch_secs - current_epoch).saturating_add(30) / 60;
+                (current_min + (delta_mins % 1440) as u32) % 1440
+            } else {
+                let delta_mins = (current_epoch - epoch_secs).saturating_add(30) / 60;
+                (current_min + 1440 - (delta_mins % 1440) as u32) % 1440
+            };
+            clock(minutes)
+        })
+    }
+}
+
+/// Converts Unix epoch seconds to UTC `(year, month, day, hour, minute, second)` in `1601..=30827` (Windows `SYSTEMTIME` range).
+#[cfg(any(windows, test))]
+fn civil_utc_from_epoch(epoch_secs: u64) -> Option<(u16, u16, u16, u16, u16, u16)> {
+    const DAY: u64 = 24 * 60 * 60;
+    let days = epoch_secs / DAY;
+    let rest = epoch_secs % DAY;
+    let z = i64::try_from(days).ok()?.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    if !(1601..=30827).contains(&year) {
+        return None;
+    }
+    Some((
+        year as u16,
+        month as u16,
+        day as u16,
+        (rest / 3600) as u16,
+        (rest / 60 % 60) as u16,
+        (rest % 60) as u16,
+    ))
+}
+
+#[cfg(windows)]
+fn windows_local_minutes(epoch_secs: u64) -> Option<u32> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let (year, month, day, hour, minute, second) = civil_utc_from_epoch(epoch_secs)?;
+    let utc = SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDayOfWeek: 0,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        wMilliseconds: 0,
+    };
+    // SAFETY: `utc` is initialized and valid; passing NULL `lpTimeZoneInformation` evaluates DST rules for `utc` in
+    // the active local time zone.
+    unsafe {
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+        Some(local.wHour as u32 * 60 + local.wMinute as u32)
     }
 }
 
@@ -151,5 +207,16 @@ mod tests {
         let formatted = local_clock_for_epoch(now_epoch_secs() + 3600);
         assert_eq!(formatted.len(), 5);
         assert_eq!(formatted.as_bytes()[2], b':');
+    }
+
+    #[test]
+    fn civil_utc_from_epoch_matches_known_dates() {
+        assert_eq!(civil_utc_from_epoch(0), Some((1970, 1, 1, 0, 0, 0)));
+        // 2024-02-29 23:59:59 UTC (leap day).
+        assert_eq!(civil_utc_from_epoch(1_709_251_199), Some((2024, 2, 29, 23, 59, 59)));
+        // 2026-12-28 10:30:00 UTC.
+        assert_eq!(civil_utc_from_epoch(1_798_453_800), Some((2026, 12, 28, 10, 30, 0)));
+        // Far out-of-range epoch beyond Windows SYSTEMTIME year 30827 returns None.
+        assert_eq!(civil_utc_from_epoch(u64::MAX), None);
     }
 }
