@@ -1115,4 +1115,144 @@ final class CLIBugFixesTests {
         #expect(remaining.total == 1)
         #expect(remaining.items.map(\.id) == [fC])
     }
+
+    // MARK: - Search Ranking Overhaul: `-word` / `-"phrase"` negation & `digup eval` reporting/diff
+
+    @Test func searchSupportsNegatedWordsAndQuotedExcludedPhrases() throws {
+        let indexDir = folder.appendingPathComponent("idx-cli-excl")
+        let docsDir = folder.appendingPathComponent("docs-cli-excl")
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+
+        let keepFile = docsDir.appendingPathComponent("keep.txt")
+        let dropWordFile = docsDir.appendingPathComponent("drop_word.txt")
+        let dropPhraseFile = docsDir.appendingPathComponent("drop_phrase.txt")
+        let now = Date().timeIntervalSince1970
+
+        let store = try IndexStore(directory: indexDir)
+        let rows: [(URL, String, UInt64)] = [
+            (keepFile, "tokyo flight haneda terminal", 1),
+            (dropWordFile, "tokyo flight kamakura daytrip", 2),
+            (dropPhraseFile, "tokyo flight old version archived", 3),
+        ]
+        for (url, text, inode) in rows {
+            try Data(text.utf8).writeReplacing(url)
+            let id = try store.insert(Candidate(path: url.path, kind: .doc, size: Int64(text.utf8.count),
+                                                mtime: now, inode: inode, device: 1))
+            try store.addSegment(file: id, kind: .chunk, modality: .none, loc: 1, text: text)
+            try store.finish(id, state: "done")
+        }
+
+        let res = try runCLI([
+            "search", "--index", indexDir.path,
+            "tokyo", "flight", "-kamakura", "-\"old version\"", "--json",
+        ])
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        let hits = try #require(try JSONSerialization.jsonObject(with: Data(res.stdout.utf8)) as? [[String: Any]])
+        let paths = Set(hits.compactMap { $0["path"] as? String })
+        #expect(paths == [keepFile.path])
+    }
+
+    @Test func evalSupportsJSONSaveDiffAndFailOnRegression() throws {
+        let indexDir = folder.appendingPathComponent("idx-cli-eval")
+        let docsDir = folder.appendingPathComponent("docs-cli-eval")
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+
+        let alphaFile = docsDir.appendingPathComponent("alpha.txt")
+        let betaFile = docsDir.appendingPathComponent("beta.txt")
+        let gammaFile = docsDir.appendingPathComponent("gamma.txt")
+        let now = Date().timeIntervalSince1970
+
+        let store = try IndexStore(directory: indexDir)
+        let rows: [(URL, String, UInt64)] = [
+            (alphaFile, "quarterly budget report alpha", 1),
+            (betaFile, "annual roadmap milestone beta", 2),
+            (gammaFile, "sailing engine impeller gamma", 3),
+        ]
+        for (url, text, inode) in rows {
+            try Data(text.utf8).writeReplacing(url)
+            let id = try store.insert(Candidate(path: url.path, kind: .doc, size: Int64(text.utf8.count),
+                                                mtime: now, inode: inode, device: 1))
+            try store.addSegment(file: id, kind: .chunk, modality: .none, loc: 1, text: text)
+            try store.finish(id, state: "done")
+        }
+
+        func writeEval(_ filename: String, queries: [[String: Any]]) throws -> URL {
+            let url = folder.appendingPathComponent(filename)
+            let payload: [String: Any] = ["base": docsDir.path, "queries": queries]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+            try data.writeReplacing(url)
+            return url
+        }
+
+        let baselineEval = try writeEval("eval-baseline.json", queries: [
+            ["q": "quarterly budget", "expect": ["alpha.txt"], "tag": "core"],
+            ["q": "annual roadmap", "expect": ["beta.txt"], "tag": "core"],
+            ["q": "quantum entanglement", "expect": [], "tag": "negative"],
+        ])
+        let baselineReportURL = folder.appendingPathComponent("baseline-report.json")
+
+        let saveRes = try runCLI([
+            "eval", baselineEval.path,
+            "--index", indexDir.path,
+            "--json",
+            "--save", baselineReportURL.path,
+        ])
+        #expect(saveRes.exitCode == 0, "stderr: \(saveRes.stderr)\nstdout: \(saveRes.stdout)")
+        let report = try JSONDecoder().decode(EvalReport.self, from: Data(saveRes.stdout.utf8))
+        #expect(report.schemaVersion == 1)
+        #expect(report.positive.count == 2)
+        #expect(report.positive.rAt1 == 1.0)
+        #expect(report.negative?.count == 1)
+        #expect(report.negative?.fpr == 0.0)
+        #expect(report.negative?.zeroResultAcc == 1.0)
+        #expect(FileManager.default.fileExists(atPath: baselineReportURL.path))
+
+        // Self-diff with `--fail-on-regression` exits 0 and prints PASS.
+        let sameRes = try runCLI([
+            "eval", baselineEval.path,
+            "--index", indexDir.path,
+            "--json",
+            "--diff", baselineReportURL.path,
+            "--fail-on-regression",
+        ])
+        #expect(sameRes.exitCode == 0, "stderr: \(sameRes.stderr)\nstdout: \(sameRes.stdout)")
+        #expect(sameRes.stderr.contains("PASS"))
+
+        // Regressed eval (same query strings, mismatched expected file for first query -> rAt1 drops 1.0 -> 0.5).
+        let regressedEval = try writeEval("eval-regressed.json", queries: [
+            ["q": "quarterly budget", "expect": ["gamma.txt"], "tag": "core"],
+            ["q": "annual roadmap", "expect": ["beta.txt"], "tag": "core"],
+            ["q": "quantum entanglement", "expect": [], "tag": "negative"],
+        ])
+        let failRes = try runCLI([
+            "eval", regressedEval.path,
+            "--index", indexDir.path,
+            "--json",
+            "--diff", baselineReportURL.path,
+            "--fail-on-regression",
+        ])
+        #expect(failRes.exitCode == 1, "stderr: \(failRes.stderr)\nstdout: \(failRes.stdout)")
+        let failReport = try JSONDecoder().decode(EvalReport.self, from: Data(failRes.stdout.utf8))
+        #expect(failReport.positive.rAt1 == 0.5)
+        #expect(failRes.stderr.contains("FAIL"))
+
+        // Widening `--max-drop` tolerates the drop and exits 0.
+        let toleratedRes = try runCLI([
+            "eval", regressedEval.path,
+            "--index", indexDir.path,
+            "--json",
+            "--diff", baselineReportURL.path,
+            "--max-drop", "0.6",
+            "--fail-on-regression",
+        ])
+        #expect(toleratedRes.exitCode == 0, "stderr: \(toleratedRes.stderr)\nstdout: \(toleratedRes.stdout)")
+
+        // `--fail-on-regression` without `--diff` fails validation (exit 2).
+        let invalidRes = try runCLI([
+            "eval", baselineEval.path,
+            "--index", indexDir.path,
+            "--fail-on-regression",
+        ])
+        #expect(invalidRes.exitCode == 2)
+    }
 }

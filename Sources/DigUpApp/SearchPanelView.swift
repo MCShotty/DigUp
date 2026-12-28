@@ -104,8 +104,12 @@ struct SearchPanelView: View {
                 Group {
                     if let row = controller.selectedRow {
                         VStack(alignment: .leading, spacing: 10) {
-                            PreviewPane(row: row, imageSize: CGSize(width: 410, height: 214),
-                                        open: { controller.openSelected() })
+                            ScrollView {
+                                PreviewPane(row: row, imageSize: CGSize(width: 410, height: 214),
+                                            open: { controller.openSelected() },
+                                            openSibling: { controller.open(path: $0, isCode: row.kind == .code) })
+                            }
+                            .scrollIndicators(.automatic)
                             PreviewActions(row: row, open: { controller.openSelected() },
                                            reveal: { controller.revealSelected() }, controlSize: .small)
                         }
@@ -281,6 +285,9 @@ private struct PanelRow: View {
                     if let place = row.place {
                         PlaceBadge(text: place, icon: row.placeSymbol)
                     }
+                    if row.duplicateCount > 0 {
+                        SimilarCountBadge(count: row.duplicateCount)
+                    }
                 }
                 if let excerpt = row.excerpt, row.matchedWords, row.kind != .code {
                     Text(highlighted(excerpt, size: Typography.captionSize))
@@ -304,7 +311,7 @@ private struct PanelRow: View {
             .fill(selected ? Color.accentColor.opacity(0.24)
                   : hovering ? Color.primary.opacity(0.06) : Color.clear))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)")
+        .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)\(row.duplicateCount > 0 ? ", +\(row.duplicateCount) similar" : "")")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

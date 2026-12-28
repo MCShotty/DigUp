@@ -333,3 +333,135 @@ test('formatSearchTiming & formatPausedCountdown (F1/F7): tabular formatting', (
   assert.equal(ctx.formatPausedCountdown(now / 1000 + 24 * 60, now), 'Paused · resumes in 24 min');
   assert.match(ctx.formatPausedCountdown(now / 1000 + 120 * 60, now), /^Paused · resumes at \d{1,2}:\d{2}(\s?[AP]M)?$/i);
 });
+
+test('Swift↔JS parity: STOPWORDS, CODE_STOPWORDS, queryWords, highlighted exclusions, and kind:documents', () => {
+  const { ctx } = loadResults();
+  const roots = ['/home/al/Downloads', '/home/al/Archive', '/home/al/My Photos'];
+  const fixedNow = new Date('2026-12-26T12:00:00Z');
+
+  // audio & pdfs are dropped in main search stopwords, but preserved in code mode along with file/image/video/pdf/find/show.
+  assert.deepEqual(plain(ctx.queryWords('audio pdfs report')), ['report']);
+  assert.deepEqual(plain(ctx.queryWords('find show file image video pdf audio pdfs', false)), []);
+  assert.deepEqual(
+    plain(ctx.queryWords('find show file image video pdf audio pdfs', true)),
+    ['find', 'show', 'file', 'image', 'video', 'pdf', 'audio', 'pdfs'],
+  );
+  assert.equal(
+    ctx.highlighted('find image file', 'find image file', [], true),
+    '<mark>find</mark> <mark>image</mark> <mark>file</mark>',
+  );
+  assert.equal(
+    ctx.highlighted('find image file', 'find image file', [], false),
+    'find image file',
+  );
+
+  // Negated terms and excluded phrases are NEVER highlighted; positive quoted phrase words ARE highlighted.
+  assert.deepEqual(plain(ctx.queryWords('budget -draft -"old copy" "exact phrase"')), ['budget', 'exact', 'phrase']);
+  assert.equal(
+    ctx.highlighted('budget draft old copy exact phrase', 'budget -draft -"old copy" "exact phrase"'),
+    '<mark>budget</mark> draft old copy <mark>exact</mark> <mark>phrase</mark>',
+  );
+  assert.deepEqual(plain(ctx.queryWords('report -ext:pdf -in:Archive --flag')), ['report', 'flag']);
+  assert.deepEqual(plain(ctx.queryWords('مسودة -مسودة')), ['مسودة']);
+
+  // kind:documents / kind:document maps to ["doc"] (matching Searcher.swift), not ["pdf", "doc"].
+  const docOp = plain(ctx.parseQueryOperators('kind:documents report', roots, fixedNow));
+  assert.deepEqual(docOp.filter.kinds, ['doc']);
+  assert.equal(docOp.filterKey, null);
+  const docSing = plain(ctx.parseQueryOperators('kind:document report', roots, fixedNow));
+  assert.deepEqual(docSing.filter.kinds, ['doc']);
+
+  // Negated operators, size filters, phrases, and term exclusions.
+  const ex = plain(ctx.parseQueryOperators(
+    'budget "out of memory" -draft -"old version" -ext:pdf,tmp -in:"My Photos" -kind:screenshot larger:10mb smaller:100mb',
+    roots,
+    fixedNow,
+  ));
+  assert.equal(ex.cleanQuery, 'budget "out of memory" -draft -"old version"');
+  assert.equal(ex.hasOperators, true);
+  assert.equal(ex.hasNonKindFilter, true);
+  assert.deepEqual(ex.filter.excluded_ext, ['pdf', 'tmp']);
+  assert.deepEqual(ex.filter.excluded_folders, ['/home/al/My Photos']);
+  assert.deepEqual(ex.filter.excluded_kinds, ['screenshot']);
+  assert.equal(ex.filter.min_size, 10 * 1024 * 1024);
+  assert.equal(ex.filter.max_size, 100 * 1024 * 1024);
+  assert.deepEqual(ex.phrases, ['out of memory']);
+  assert.deepEqual(ex.excluded_terms, ['draft']);
+  assert.deepEqual(ex.excluded_phrases, ['old version']);
+
+  // size:>10mb and range 1mb..5mb
+  const szGt = plain(ctx.parseQueryOperators('size:>10mb', roots, fixedNow));
+  assert.equal(szGt.filter.min_size, 10 * 1024 * 1024 + 1);
+  assert.equal(szGt.hasNonKindFilter, true);
+  assert.equal(szGt.hasOperators, true);
+  const szRange = plain(ctx.parseQueryOperators('size:1mb..5mb', roots, fixedNow));
+  assert.equal(szRange.filter.min_size, 1024 * 1024);
+  assert.equal(szRange.filter.max_size, 5 * 1024 * 1024);
+  const szTrailDot = plain(ctx.parseQueryOperators('size:10.mb', roots, fixedNow));
+  assert.equal(szTrailDot.filter.min_size, 10 * 1024 * 1024);
+
+  // Bare -ext: / -in: / -kind: / larger: all set hasNonKindFilter = true.
+  for (const q of ['-ext:pdf', '-in:Archive', '-kind:video', 'larger:5mb', 'smaller:1mb']) {
+    const parsed = plain(ctx.parseQueryOperators(q, roots, fixedNow));
+    assert.equal(parsed.hasOperators, true, `hasOperators for ${q}`);
+    assert.equal(parsed.hasNonKindFilter, true, `hasNonKindFilter for ${q}`);
+  }
+
+  // Bare word exclusion / phrase keeps hasOperators/hasNonKindFilter false and leaves cleanQuery intact.
+  const exclOnly = plain(ctx.parseQueryOperators('budget -draft', roots, fixedNow));
+  assert.equal(exclOnly.hasOperators, false);
+  assert.equal(exclOnly.hasNonKindFilter, false);
+  assert.deepEqual(exclOnly.excluded_terms, ['draft']);
+
+  // Quoted "ext:pdf" and -"in:Archive" are literal phrases, NOT filter operators.
+  const quotedOp = plain(ctx.parseQueryOperators('"ext:pdf" -"in:Archive"', roots, fixedNow));
+  assert.equal(quotedOp.hasOperators, false);
+  assert.equal(quotedOp.filter.ext, null);
+  assert.equal(quotedOp.filter.excluded_folders, null);
+  assert.deepEqual(quotedOp.phrases, ['ext:pdf']);
+  assert.deepEqual(quotedOp.excluded_phrases, ['in:Archive']);
+
+  // operatorSuggestions supports optional leading - and larger:/smaller:/size:, rejects -after:/-larger:.
+  const negExt = plain(ctx.operatorSuggestions('-ext:p', 6, roots, true));
+  assert.equal(negExt.key, '-ext');
+  assert.ok(negExt.items.some((i) => i.insert === '-ext:pdf '));
+  const negKind = plain(ctx.operatorSuggestions('-kind:s', 7, roots, true));
+  assert.equal(negKind.key, '-kind');
+  assert.ok(negKind.items.some((i) => i.insert === '-kind:screenshot '));
+  const negIn = plain(ctx.operatorSuggestions('-in:ar', 6, roots, true));
+  assert.equal(negIn.key, '-in');
+  assert.ok(negIn.items.some((i) => i.insert === '-in:Archive '));
+  assert.equal(ctx.operatorSuggestions('-after:7', 8, roots, true), null);
+  assert.equal(ctx.operatorSuggestions('-larger:1', 9, roots, true), null);
+
+  const larger = plain(ctx.operatorSuggestions('larger:1', 8, roots, true));
+  assert.equal(larger.key, 'larger');
+  assert.ok(larger.items.some((i) => i.insert === 'larger:10mb '));
+  const smaller = plain(ctx.operatorSuggestions('smaller:', 8, roots, true));
+  assert.equal(smaller.key, 'smaller');
+  assert.ok(smaller.items.some((i) => i.insert === 'smaller:1mb '));
+  const size = plain(ctx.operatorSuggestions('size:>', 6, roots, true));
+  assert.equal(size.key, 'size');
+  assert.ok(size.items.some((i) => i.insert === 'size:>10mb '));
+});
+
+test('matchedMeaning & duplicate helpers match Results.swift:46 and zero-clutter contract', () => {
+  const { ctx } = loadResults();
+  assert.equal(ctx.matchedMeaning({ z: 2.1, keyword_rank: 1 }), true);
+  assert.equal(ctx.matchedMeaning({ z: 1.5, keyword_rank: null }), true);
+  assert.equal(ctx.matchedMeaning({ z: 1.5, keyword_rank: 2 }), false);
+  assert.equal(ctx.matchedMeaning({ z: null, keyword_rank: 1 }), false);
+  assert.equal(ctx.matchedMeaning({ z: null, keyword_rank: null }), false);
+
+  assert.equal(ctx.duplicateCountOf({}), 0);
+  assert.equal(ctx.duplicateCountOf({ duplicate_count: 0 }), 0);
+  assert.equal(ctx.duplicateCountOf({ duplicate_count: -2 }), 0);
+  assert.equal(ctx.duplicateCountOf({ duplicate_count: 3 }), 3);
+  assert.equal(ctx.duplicateBadgeText({ duplicate_count: 0 }), null);
+  assert.equal(ctx.duplicateBadgeText({ duplicate_count: 3 }), '+3 similar');
+  assert.deepEqual(plain(ctx.duplicatePathsOf({})), []);
+  assert.deepEqual(
+    plain(ctx.duplicatePathsOf({ duplicate_paths: ['/a.jpg', '', null, '/b.jpg'] })),
+    ['/a.jpg', '/b.jpg'],
+  );
+});

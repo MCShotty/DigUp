@@ -22,6 +22,9 @@ struct ResultRow: Identifiable, Equatable {
     let info: [String: String]
     /// The query's words (`Searcher.terms`): what the preview highlights on a page or in a passage.
     let terms: [String]
+    /// Folded near-duplicate / burst siblings represented by this hit.
+    let duplicateCount: Int
+    let duplicatePaths: [String]
 
     init(_ hit: SearchHit, terms: [String] = []) {
         id = hit.path
@@ -49,6 +52,8 @@ struct ResultRow: Identifiable, Equatable {
         size = hit.size
         info = hit.info
         self.terms = terms
+        duplicateCount = hit.duplicateCount
+        duplicatePaths = hit.duplicatePaths
     }
 
     /// The name to show: left to right as Finder shows it, also when it starts in Arabic ("ملاحظة.md", not "md.ملاحظة").
@@ -232,9 +237,9 @@ struct ResultSet: Equatable {
 
     init() {}
 
-    init(_ hits: [SearchHit], query: String = "", rowsPerGroup: Int = .max, isCode: Bool = false) {
-        let strong = Searcher.strongCount(hits)
-        let terms = Searcher.terms(query, isCode: isCode)
+    init(_ hits: [SearchHit], strongCount: Int? = nil, query: String = "", rowsPerGroup: Int = .max, isCode: Bool = false) {
+        let strong = max(0, min(hits.count, strongCount ?? Searcher.strongCount(hits)))
+        let terms = Self.highlightTerms(for: query, isCode: isCode)
         var order: [ResultGroupKind] = []
         var byGroup: [ResultGroupKind: [ResultRow]] = [:]
         ranked = hits.prefix(strong).map { ResultRow($0, terms: terms) }
@@ -247,6 +252,24 @@ struct ResultSet: Equatable {
             ResultGroup(kind: $0, rows: Array(byGroup[$0]!.prefix(rowsPerGroup)), total: byGroup[$0]!.count)
         }
         weaker = hits.dropFirst(strong).map { ResultRow($0, terms: terms) }
+    }
+
+    /// Extracts highlight words after stripping inline operators and excluded `-word` / `-"phrase"` clauses so
+    /// excluded terms are never highlighted while words inside positive quoted phrases are.
+    static func highlightTerms(for query: String, isCode: Bool) -> [String] {
+        let raw = CodeQuery.text(of: query) ?? query
+        let parsed = ParsedQuery.parse(raw)
+        var seen = Set<String>()
+        var result: [String] = []
+        for term in Searcher.terms(parsed.text, isCode: isCode) where seen.insert(term).inserted {
+            result.append(term)
+        }
+        for phrase in parsed.phrases {
+            for term in Searcher.terms(phrase, isCode: isCode) where seen.insert(term).inserted {
+                result.append(term)
+            }
+        }
+        return result
     }
 
     var strongRows: [ResultRow] { groups.flatMap(\.rows) }

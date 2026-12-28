@@ -84,6 +84,7 @@ extension Engine {
     /// Opens `row` in its app: a PDF with words from its page to search for, a recording at its moment when the app
     /// can be told it (see `Opener`).
     func open(_ row: ResultRow) {
+        if !Opener.dryRun { recordOpen(path: row.url.path) }
         if row.kind == .code { return CodeEditor.current.open(row.url, line: row.codeLine) }
         guard let page = row.page else { return Opener.open(row, searching: nil) }
         let (url, words) = (row.url, row.foundWords + row.terms)
@@ -95,6 +96,21 @@ extension Engine {
                 return Landmark.find(page: page, texts: texts, words: words)
             }.value
             Opener.open(row, searching: found)
+        }
+    }
+
+    /// Opens a folded near-duplicate sibling file and records it for local click-through ranking boosts.
+    func open(path: String, isCode: Bool = false) {
+        let url = URL(fileURLWithPath: path)
+        if !Opener.dryRun { recordOpen(path: path) }
+        if Opener.dryRun {
+            log("open (dry run): \(url.lastPathComponent)")
+            return
+        }
+        if isCode {
+            CodeEditor.current.open(url, line: 1)
+        } else {
+            NSWorkspace.shared.open(url)
         }
     }
 }

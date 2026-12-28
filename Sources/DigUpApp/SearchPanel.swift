@@ -224,10 +224,10 @@ final class SearchPanelController {
         // Words now. The last word is probably half-typed, so it matches as a prefix.
         wordTask = Task {
             let started = Date()
-            let hits = await engine.search(text, vector: nil, prefixLast: true, code: code)
+            let outcome = await engine.searchOutcome(text, vector: nil, prefixLast: true, code: code)
             guard !Task.isCancelled, current == generation, finalGeneration != current else { return }
-            show(hits, query: text, phase: .words)
-            log("search \"\(typed)\": words \(hits.count) hits in \(ms(since: started))")
+            show(outcome, query: text, phase: .words)
+            log("search \"\(typed)\": words \(outcome.hits.count) hits in \(ms(since: started))")
         }
         // Meaning results show once typing pauses, but they're computed now (embedding, then search), so they're
         // ready by then: the pause is the whole wait.
@@ -238,14 +238,15 @@ final class SearchPanelController {
             let vector = await engine.embedQuery(text, code: code, scope: "panel")
             guard !Task.isCancelled, current == generation else { return }
             let searchStarted = Date()
-            let hits = await engine.search(text, vector: vector, prefixLast: false, code: code)
+            let outcome = await engine.searchOutcome(text, vector: vector, prefixLast: false, code: code)
             let searched = Date()
             try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             finalGeneration = current
-            show(hits, query: text, phase: vector == nil ? .wordsOnly : .meaning)
+            let hasSemanticText = !ParsedQuery.parse(text).text.isEmpty
+            show(outcome, query: text, phase: vector == nil && hasSemanticText ? .wordsOnly : .meaning)
             let shown = Date(), keystroke = typedAt
-            log("search \"\(typed)\": \(vector == nil ? "words only" : "meaning") \(hits.count) hits "
+            log("search \"\(typed)\": \(vector == nil ? "words only" : "meaning") \(outcome.hits.count) hits "
                 + "(\(results.strongRows.count) strong) · embed \(ms(since: embedStarted, until: searchStarted)) · "
                 + "search \(ms(since: searchStarted, until: searched)) · shown \(ms(since: keystroke, until: shown)) after "
                 + "the last keystroke")
@@ -257,9 +258,10 @@ final class SearchPanelController {
         }
     }
 
-    private func show(_ hits: [SearchHit], query: String, phase: SearchPhase) {
+    private func show(_ outcome: Engine.SearchOutcome, query: String, phase: SearchPhase) {
         // Code is one group: it gets the room of all of them.
-        results = ResultSet(hits, query: query, rowsPerGroup: isCode ? Self.rowsPerGroup * 3 : Self.rowsPerGroup,
+        results = ResultSet(outcome.hits, strongCount: outcome.strongCount, query: query,
+                            rowsPerGroup: isCode ? Self.rowsPerGroup * 3 : Self.rowsPerGroup,
                             isCode: isCode)
         if !navigated { showWeaker = false }
         // Follow the top hit until you pick something with the arrow keys.
@@ -415,6 +417,12 @@ final class SearchPanelController {
     func openSelected() {
         guard let row = selectedRow else { return }
         engine.open(row)
+        hide()
+    }
+
+    /// Opens a folded near-duplicate sibling path, records it for usage boosting, and hides the panel.
+    func open(path: String, isCode: Bool = false) {
+        engine.open(path: path, isCode: isCode)
         hide()
     }
 

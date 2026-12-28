@@ -157,10 +157,15 @@ function buildSearchRequest(parsed, { meaning, prefixLast = false }) {
   };
   if (prefixLast) req.prefix_last = true;
   if (!parsed.isCode && parsed.filter.kinds) req.kinds = parsed.filter.kinds;
+  if (!parsed.isCode && parsed.filter.excluded_kinds) req.excluded_kinds = parsed.filter.excluded_kinds;
   if (parsed.filter.ext) req.ext = parsed.filter.ext;
+  if (parsed.filter.excluded_ext) req.excluded_ext = parsed.filter.excluded_ext;
   if (parsed.filter.folder) req.folder = parsed.filter.folder;
+  if (parsed.filter.excluded_folders) req.excluded_folders = parsed.filter.excluded_folders;
   if (parsed.filter.modified_after != null) req.modified_after = parsed.filter.modified_after;
   if (parsed.filter.modified_before != null) req.modified_before = parsed.filter.modified_before;
+  if (parsed.filter.min_size != null) req.min_size = parsed.filter.min_size;
+  if (parsed.filter.max_size != null) req.max_size = parsed.filter.max_size;
   if (parsed.sort) req.sort = parsed.sort;
   return req;
 }
@@ -186,7 +191,12 @@ function queryChanged(event) {
   const parsed = parseQueryOperators(typed, state.roots);
   const code = parsed.isCode;
   const text = parsed.cleanQuery;
-  const filterOnly = !text && (parsed.hasNonKindFilter || (!code && Boolean(parsed.filter.kinds)));
+  const filterOnly = !text && Boolean(
+    parsed.filter.ext || parsed.filter.excluded_ext || parsed.filter.folder || parsed.filter.excluded_folders
+    || parsed.filter.modified_after != null || parsed.filter.modified_before != null
+    || parsed.filter.min_size != null || parsed.filter.max_size != null
+    || (!code && (parsed.filter.kinds || parsed.filter.excluded_kinds)),
+  );
   state.isCode = code;
 
   if (!typed || (code && !text && !filterOnly)) {
@@ -878,6 +888,13 @@ function row(hit) {
   }
   const place = placeOf(hit);
   if (place) title.append(element("span", "badge", place));
+  const dupText = duplicateBadgeText(hit);
+  if (dupText) {
+    const dupCount = duplicateCountOf(hit);
+    const dup = element("span", "badge dup-badge", dupText);
+    dup.title = `${dupCount} similar ${dupCount === 1 ? "file" : "files"} folded`;
+    title.append(dup);
+  }
   const sub = element("div", "row-sub");
   // The words found, where keyword search found them; else where the file is.
   if (hit.excerpt && hit.excerpt.includes("«")) {
@@ -1184,9 +1201,10 @@ function picture(hit, { full = false, debounceHeavy = false } = {}) {
       const found = foundWords(hit.excerpt);
       const renderPassage = (raw) => {
         currentPreviewText = raw;
-        const shown = full || hit.kind === "code" ? raw : passageAround(raw, [...found, ...queryWords(state.text)]);
+        const codeMode = hit.kind === "code" || state.isCode;
+        const shown = full || hit.kind === "code" ? raw : passageAround(raw, [...found, ...queryWords(state.text, codeMode)]);
         passage.dir = hit.kind === "code" ? "ltr" : (isRightToLeft(shown) ? "rtl" : "ltr");
-        passage.innerHTML = highlighted(shown, state.text, found);
+        passage.innerHTML = highlighted(shown, state.text, found, codeMode);
       };
       renderPassage((hit.excerpt ?? "").replace(/[«»]/g, ""));
       if (hit.segment_id != null) {
@@ -1279,6 +1297,36 @@ function facts(hit) {
     buttons.append(pinBtn);
   }
   box.append(buttons);
+  const dupPaths = duplicatePathsOf(hit);
+  if (dupPaths.length) {
+    const dupDetails = element("details", "dup-details");
+    const dupCount = duplicateCountOf(hit) || dupPaths.length;
+    dupDetails.append(element("summary", "", `${dupCount} similar ${dupCount === 1 ? "file" : "files"} folded`));
+    const list = element("div", "dup-list");
+    for (const dupPath of dupPaths) {
+      const item = element("div", "dup-item");
+      const openBtn = element("button", "dup-open", nameOf(dupPath));
+      openBtn.type = "button";
+      openBtn.title = dupPath;
+      openBtn.onmousedown = (e) => e.preventDefault();
+      openBtn.onclick = () => {
+        const req = hit.kind === "code"
+          ? invoke("open_code", { path: dupPath, line: 1 })
+          : invoke("open_path", { path: dupPath });
+        req.catch(failed);
+      };
+      const revealBtn = element("button", "dup-reveal", "Show");
+      revealBtn.type = "button";
+      revealBtn.title = `Show ${nameOf(dupPath)} in ${FILE_MANAGER}`;
+      revealBtn.setAttribute("aria-label", `Show ${nameOf(dupPath)} in ${FILE_MANAGER}`);
+      revealBtn.onmousedown = (e) => e.preventDefault();
+      revealBtn.onclick = () => invoke("reveal", { path: dupPath }).catch(failed);
+      item.append(openBtn, revealBtn);
+      list.append(item);
+    }
+    dupDetails.append(list);
+    box.append(dupDetails);
+  }
   return box;
 }
 

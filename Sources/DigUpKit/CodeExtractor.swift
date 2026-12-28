@@ -1406,16 +1406,20 @@ public enum CodeLookup {
     }
 
     /// Where `name` is defined in `text` (a stretch whose first line is `first`): the line, and how surely. 2 after a
-    /// word that defines something (def, func, class, function, struct, #define, @implementation…) or as a C-style
-    /// definition (a type before it, its parameters after it, no "=" or call around it); 1 for a declaration (the
-    /// same, ending in ";"). Nil when the stretch only uses it.
+    /// word that defines something (def, func, class, function, struct, #define, @implementation…), a SQL `CREATE …`
+    /// statement, or as a C-style definition (a type before it, its parameters after it, no "=" or call around it);
+    /// 1 for a declaration (the same, ending in ";"). Nil when the stretch only uses it.
     static func definition(of name: String, in text: String, first: Int) -> (line: Int, strength: Int)? {
         var best: (line: Int, strength: Int)?
         for (offset, line) in lines(text).enumerated() {
             for range in occurrences(of: name, in: line) {
-                let before = line[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
-                let after = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
-                let strength = definitionStrength(before: before, after: after, line: String(line))
+                let rawBefore = line[..<range.lowerBound]
+                let rawAfter = line[range.upperBound...]
+                let before = rawBefore.trimmingCharacters(in: .whitespaces)
+                let after = rawAfter.trimmingCharacters(in: .whitespaces)
+                let strength = isSQLDefinition(before: rawBefore, after: rawAfter)
+                    ? 2
+                    : definitionStrength(before: before, after: after, line: String(line))
                 if strength > (best?.strength ?? 0) { best = (first + offset, strength) }
                 if strength == 2 { return best }
             }
@@ -1423,9 +1427,59 @@ public enum CodeLookup {
         return best
     }
 
+    /// Whether `path` points to a test, spec, mock, fixture, or testdata file.
+    /// `*Test`/`*Tests` suffix matching requires a delimiter or camelCase boundary so words like `latest.swift`,
+    /// `contest.py`, `attest.go`, and `protest.md` are not flagged as tests.
+    public static func isTestPath(_ path: String) -> Bool {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        let parts = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        let hasTrailingSlash = normalized.hasSuffix("/")
+        let dirComponents = hasTrailingSlash ? parts[...] : parts.dropLast()
+        if dirComponents.contains(where: { testDirectories.contains($0.lowercased()) }) {
+            return true
+        }
+        guard !hasTrailingSlash, let rawFile = parts.last else { return false }
+        let stem: Substring
+        if let dot = rawFile.lastIndex(of: "."), dot != rawFile.startIndex {
+            stem = rawFile[..<dot]
+        } else {
+            stem = rawFile
+        }
+        let lowerStem = stem.lowercased()
+        if lowerStem.hasPrefix("test_") || lowerStem.hasSuffix("_test")
+            || lowerStem.hasSuffix(".test") || lowerStem.hasSuffix(".spec") {
+            return true
+        }
+        for suffix in ["tests", "test"] where stem.count >= suffix.count {
+            let rawSuffix = stem.suffix(suffix.count)
+            guard rawSuffix.lowercased() == suffix else { continue }
+            let before = stem.dropLast(suffix.count)
+            guard let prev = before.last else { return true }
+            if !prev.isLetter && !prev.isNumber { return true }
+            if let first = rawSuffix.first, first.isUppercase,
+               prev.isLowercase || prev.isNumber || rawSuffix.dropFirst().contains(where: \.isLowercase) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether any search term explicitly asks for tests, specs, mocks, fixtures, stubs, or benchmarks.
+    public static func queryHasTestIntent(_ terms: [String]) -> Bool {
+        terms.contains { testIntentTerms.contains($0.lowercased()) }
+    }
+
     /// A word that starts a definition ("def", "func", "class", "@implementation"…).
     static func definesSomething(_ word: String) -> Bool { definers.contains(word) && word != "let" && word != "var"
         && word != "const" && word != "val" }
+
+    private static let testDirectories: Set<String> = [
+        "test", "tests", "__tests__", "spec", "specs", "fixtures", "mocks", "testdata",
+    ]
+    private static let testIntentTerms: Set<String> = [
+        "test", "tests", "testing", "spec", "specs", "mock", "mocks", "fixture", "fixtures", "stub", "stubs",
+        "bench", "benchmark", "benchmarks",
+    ]
 
     private static let definers: Set<String> = [
         "def", "func", "fn", "fun", "function", "class", "struct", "enum", "protocol", "interface", "trait", "type",
@@ -1437,6 +1491,111 @@ public enum CodeLookup {
         "return", "await", "yield", "throw", "new", "else", "case", "print", "echo", "assert", "not", "and", "or", "in",
         "is", "do", "go", "defer", "try", "catch", "if", "while", "for", "typeof", "delete", "raise", "import", "from",
     ]
+
+    private static func sqlClosingDelimiter(for open: Character) -> Character? {
+        switch open {
+        case "`": return "`"
+        case "\"": return "\""
+        case "[": return "]"
+        default: return nil
+        }
+    }
+
+    private static func isSQLDefinition(before rawBefore: Substring, after rawAfter: Substring) -> Bool {
+        // Fast reject: almost all lines in source files don't start with CREATE.
+        var cursor = rawBefore.drop(while: { $0.isWhitespace })
+        guard cursor.count >= 12, cursor.prefix(6).lowercased() == "create",
+              cursor.dropFirst(6).first?.isWhitespace == true else { return false }
+
+        // Require matching opening/closing identifier delimiters (`name`, "name", [name]).
+        let rest: Substring
+        if let open = cursor.last, let expectedClose = sqlClosingDelimiter(for: open) {
+            guard rawAfter.first == expectedClose else { return false }
+            cursor = cursor.dropLast()
+            rest = rawAfter.dropFirst()
+        } else {
+            guard let last = cursor.last, last.isWhitespace || last == "." else { return false }
+            rest = rawAfter
+        }
+
+        // Reject schema qualifiers ("schema.table") and names jammed against unrelated trailing tokens.
+        if let first = rest.first {
+            let validEnd = first.isWhitespace || first == "(" || first == ";"
+                || rest.hasPrefix("--") || rest.hasPrefix("/*")
+            guard validEnd else { return false }
+        }
+
+        func consumeWord(_ expected: String) -> Bool {
+            let trimmed = cursor.drop(while: { $0.isWhitespace })
+            guard trimmed.count != cursor.count,
+                  trimmed.count >= expected.count,
+                  trimmed.prefix(expected.count).lowercased() == expected else { return false }
+            let afterWord = trimmed.dropFirst(expected.count)
+            guard afterWord.first?.isWhitespace == true else { return false }
+            cursor = afterWord
+            return true
+        }
+
+        // Consume "CREATE"
+        cursor = cursor.dropFirst(6)
+
+        // Optional "OR REPLACE"
+        if consumeWord("or") {
+            guard consumeWord("replace") else { return false }
+        }
+
+        // Optional "TEMP" | "TEMPORARY"
+        let hasTemp = consumeWord("temp") || consumeWord("temporary")
+
+        // Required object kind: TABLE | VIEW | MATERIALIZED VIEW | VIRTUAL TABLE | FUNCTION | PROCEDURE | TRIGGER | [UNIQUE] INDEX
+        let hasObjectKind: Bool
+        if consumeWord("materialized") {
+            guard consumeWord("view") else { return false }
+            hasObjectKind = true
+        } else if !hasTemp && consumeWord("virtual") {
+            guard consumeWord("table") else { return false }
+            hasObjectKind = true
+        } else if consumeWord("unique") {
+            guard consumeWord("index") else { return false }
+            hasObjectKind = true
+        } else {
+            hasObjectKind = consumeWord("table") || consumeWord("view") || consumeWord("function")
+                || consumeWord("procedure") || consumeWord("trigger") || consumeWord("index")
+        }
+        guard hasObjectKind else { return false }
+
+        // Optional "IF NOT EXISTS" (reset if "if" was actually a schema qualifier like "CREATE TABLE if . users").
+        let beforeIf = cursor
+        if consumeWord("if") {
+            if consumeWord("not") {
+                guard consumeWord("exists") else { return false }
+            } else {
+                cursor = beforeIf
+            }
+        }
+
+        // Trailing whitespace plus up to two optional schema qualifiers ("db.schema.").
+        cursor = cursor.drop(while: { $0.isWhitespace })
+        var qualifiers = 0
+        while !cursor.isEmpty {
+            guard qualifiers < 2 else { return false }
+            if let open = cursor.first, let close = sqlClosingDelimiter(for: open) {
+                cursor = cursor.dropFirst()
+                let inner = cursor.prefix(while: { $0 != close })
+                guard !inner.isEmpty, inner.count < cursor.count else { return false }
+                cursor = cursor.dropFirst(inner.count + 1)
+            } else {
+                let ident = cursor.prefix(while: { isNameCharacter($0) })
+                guard let firstChar = ident.first, firstChar.isLetter || firstChar == "_" else { return false }
+                cursor = cursor.dropFirst(ident.count)
+            }
+            cursor = cursor.drop(while: { $0.isWhitespace })
+            guard cursor.first == "." else { return false }
+            cursor = cursor.dropFirst().drop(while: { $0.isWhitespace })
+            qualifiers += 1
+        }
+        return true
+    }
 
     private static func definitionStrength(before: String, after: String, line: String) -> Int {
         let previous = before.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""

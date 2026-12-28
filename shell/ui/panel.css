@@ -310,6 +310,11 @@ img.thumb[src=""],
   color: var(--muted);
 }
 
+.badge.dup-badge {
+  color: var(--ink);
+  background: var(--fill-strong);
+}
+
 .more {
   display: block;
   width: 100%;
@@ -581,6 +586,47 @@ img.thumb[src=""],
   flex: none;
 }
 .reason-text { margin: 4px 0 0 24px; font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dup-details {
+  margin-top: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  font-size: var(--text-xs);
+}
+.dup-details summary {
+  padding: 5px 8px;
+  color: var(--muted);
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-sm);
+}
+.dup-details summary::-webkit-details-marker { display: none; }
+.dup-details summary:hover { background: var(--hover); color: var(--ink); }
+.dup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px 6px;
+  border-top: 1px solid var(--line);
+  max-height: 92px;
+  overflow-y: auto;
+}
+.dup-item { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.dup-open, .dup-reveal {
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--ink);
+  background: none;
+  border: 0;
+  border-radius: var(--radius-xs);
+  padding: 2px 5px;
+  cursor: pointer;
+}
+.dup-open { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dup-reveal { flex: none; color: var(--muted); }
+.dup-open:hover, .dup-reveal:hover { background: var(--hover); color: var(--ink); }
 
 .buttons {
   display: flex;

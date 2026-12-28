@@ -16,7 +16,7 @@ let usage = """
                                               of long PDFs and documents
       digup search <words>... [--code] [--kind K,K] [--ext E,E] [--in DIR] [--after T] [--before T]
                               [--min-size S] [--max-size S] [--sort S] [-n 10] [--json]
-                                              hybrid search (supports inline ext:, in:, after:, kind:, sort:, code:)
+                                              hybrid search (supports "exact phrase", -exclude, ext:, -ext:, in:, after:, kind:, sort:, code:)
       digup similar <path> [--segment ID] [--code] [--kind K,K] [--ext E,E] [--in DIR] [--after T]
                            [--before T] [--min-size S] [--max-size S] [--sort S] [-n 20] [--json]
                                               find files semantically similar to an indexed file or segment
@@ -39,7 +39,9 @@ let usage = """
                                               this machine's speed next to the M4 Pro behind the estimates, and
                                               what indexing has measured here (costs.json in the index folder);
                                               --model times the model itself (Linux and Windows) and keeps it
-      digup eval <queries.json> [-n 10]       recall of known answers (see evals/; "code: …" queries search code)
+      digup eval <queries.json> [-n 10] [--json] [--save FILE] [--diff BASELINE]
+                                [--fail-on-regression] [--max-drop X] [--no-fold-duplicates]
+                                              recall and ranking metrics (see evals/; "code: …" queries search code)
       digup index-service <folder>... [--code-root DIR]... [--code-exclude DIR]... [--backfill] [--prune]
                           [--memory-limit MB] [--time-limit S]
                                               the app's indexing helper (JSON lines; see IndexService); it stops
@@ -103,6 +105,7 @@ struct Arguments {
         "--when-quiet", "--rival",
         "--after", "--before", "--min-size", "--max-size", "--sort",
         "--segment", "--page", "--under", "--offset",
+        "--save", "--diff", "--max-drop",
     ]
     static let repeated: Set<String> = [
         "--exclude", "--exclude-ext", "--code-root", "--code-exclude",
@@ -115,9 +118,11 @@ struct Arguments {
         "--npu", "--no-npu", "--npu-only",
         "--openvino", "--no-openvino", "--openvino-only",
         "--deep", "--no-vacuum", "--no-fts", "--include-self",
+        "--fail-on-regression", "--no-fold-duplicates",
     ]
 
-    init(_ raw: ArraySlice<String>) throws {
+    init(_ raw: ArraySlice<String>, command: String = "") throws {
+        let isSearchCommand = (command == "search")
         var index = raw.startIndex
         var afterSentinel = false
         while index < raw.endIndex {
@@ -167,6 +172,15 @@ struct Arguments {
                 // Inline search negation operators such as `-ext:pdf`, `-in:archive`, `-kind:video`, `-folder:tmp`.
                 positional.append(argument)
                 index += 1
+            } else if isSearchCommand,
+                      argument.hasPrefix("-"),
+                      !argument.hasPrefix("--"),
+                      argument.count >= 3,
+                      (argument.dropFirst().hasPrefix("\"") || argument.dropFirst().contains(where: \.isLetter)) {
+                // Inline negated search terms/phrases such as `-draft` or `-"old version"`.
+                // Single-letter unknown flags (e.g. `-z`) still fall through and fail validation (exit 2).
+                positional.append(argument)
+                index += 1
             } else if argument.hasPrefix("-"), argument.count >= 2,
                       let second = argument.dropFirst().first, second.isASCII && second.isLetter {
                 seenOptions.append(argument)
@@ -213,7 +227,10 @@ struct Arguments {
         case "speed":
             return base.union(["--model", "--if-needed", "--measure-only", "--when-quiet", "--tries", "--rival", "--json"])
         case "eval":
-            return base.union(["-n", "--limit", "--zgate", "--word-weight"])
+            return base.union([
+                "-n", "--limit", "--zgate", "--word-weight",
+                "--json", "--save", "--diff", "--fail-on-regression", "--max-drop", "--no-fold-duplicates",
+            ])
         case "index-service":
             return base.union(indexOpts).union([
                 "--code-root", "--code-exclude", "--backfill", "--prune",
@@ -325,6 +342,20 @@ struct Arguments {
             guard let v = Double(raw), v.isFinite, v >= 0 else {
                 throw UsageError("--word-weight must be a non-negative finite number (got '\(raw)')")
             }
+        }
+        if let raw = values["--max-drop"] {
+            guard let v = Double(raw), v.isFinite, v >= 0, v <= 1 else {
+                throw UsageError("--max-drop must be a finite number between 0 and 1 (got '\(raw)')")
+            }
+        }
+        if command == "eval", flags.contains("--fail-on-regression"), values["--diff"] == nil {
+            throw UsageError("--fail-on-regression requires --diff <baseline.json>")
+        }
+        if let save = values["--save"], save.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw UsageError("--save needs a non-empty file path")
+        }
+        if let diff = values["--diff"], diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw UsageError("--diff needs a non-empty file path")
         }
         if let raw = values["--sort"] {
             guard SearchSort(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) != nil else {
@@ -865,7 +896,8 @@ func queryVectors(_ queries: [String], store: IndexStore, searcher: Searcher,
 func printSearchHits(_ hits: [SearchHit]) {
     if hits.isEmpty { print("no good matches") }
     for (rank, hit) in hits.enumerated() {
-        let why = [hit.z.map { String(format: "z %.1f", $0) }, hit.keywordRank.map { "words #\($0)" }]
+        let dup = hit.duplicateCount > 0 ? "+\(hit.duplicateCount) similar" : nil
+        let why = [hit.z.map { String(format: "z %.1f", $0) }, hit.keywordRank.map { "words #\($0)" }, dup]
             .compactMap { $0 }.joined(separator: ", ")
         let place = location(hit)
         print("\(lpad("\(rank + 1)", 2)). \(pad(hit.kind.rawValue, 10)) \((hit.path as NSString).lastPathComponent)"
@@ -881,8 +913,12 @@ func search(_ args: Arguments) throws {
     let isCode = args.code || parsed.isCode
     let cliFilter = try args.searchFilter()
     let filter = parsed.filter.merged(with: cliFilter)
-    let sort = try args.sortOption() ?? parsed.sort ?? .relevance
-    guard !parsed.text.isEmpty || !filter.isEmpty else {
+    let explicitSort = try args.sortOption()
+    let cliSort = explicitSort ?? .relevance
+    let queryForSearch = (explicitSort == .relevance && parsed.sort != nil && parsed.sort != .relevance)
+        ? withoutInlineSort(rawQuery)
+        : rawQuery
+    guard !parsed.text.isEmpty || !parsed.phrases.isEmpty || parsed.hasExclusions || !filter.isEmpty else {
         throw CLIError(isCode ? "search the code for what?" : "search for what?")
     }
     let jsonMode = args.flags.contains("--json")
@@ -900,13 +936,14 @@ func search(_ args: Arguments) throws {
     let encoded = ProcessInfo.processInfo.systemUptime
     let limit = (args.values["-n"] ?? args.values["--limit"]).flatMap(Int.init) ?? 10
     let response = try searcher.searchDetailed(
-        parsed.text,
+        queryForSearch,
         queryVector: vector,
-        filter: filter,
-        sort: sort,
+        filter: cliFilter,
+        sort: cliSort,
         limit: limit,
         zGate: args.zGate,
-        wordWeight: args.wordWeight
+        wordWeight: args.wordWeight,
+        parseInline: true
     )
     let searched = ProcessInfo.processInfo.systemUptime
     if jsonMode {
@@ -2028,83 +2065,244 @@ struct EvalFile: Decodable {
     let queries: [Query]
 }
 
-func evaluate(_ args: Arguments) throws {
+func printEvalText(_ report: EvalReport) {
+    for outcome in report.queries {
+        let status: String
+        if outcome.isNegative {
+            status = outcome.hitCount == 0 ? "PASS" : "FP:\(outcome.hitCount)"
+        } else {
+            status = outcome.firstRank.map { "#\($0)" } ?? "miss"
+        }
+        let top: String
+        if let topPath = outcome.topPath {
+            let name = (topPath as NSString).lastPathComponent
+            top = outcome.topLoc.map { "\(name) [\($0)]" } ?? name
+        } else {
+            top = "-"
+        }
+        print("\(lpad(status, 5))  \(pad(outcome.tag, 11)) \(pad("“\(outcome.q)”", 42)) top: \(top)")
+    }
+    if report.positive.count > 0 {
+        print("")
+        print("\(pad("tag", 12)) \(lpad("n", 3))  \(lpad("R@1", 5))  \(lpad("R@5", 5))  \(lpad("R@10", 5))  \(lpad("MultiR@5", 8))  \(lpad("MRR", 5))  \(lpad("NDCG@5", 6))  \(lpad("NDCG@10", 7))")
+        var rows = report.byTag.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        rows.append(("ALL", report.positive))
+        for (tag, agg) in rows {
+            print("\(pad(tag, 12)) \(lpad("\(agg.count)", 3))  " + String(
+                format: "%5.2f  %5.2f  %5.2f  %8.2f  %5.2f  %6.2f  %7.2f",
+                agg.rAt1, agg.rAt5, agg.rAt10, agg.multiRAt5, agg.mrr, agg.ndcgAt5, agg.ndcgAt10
+            ))
+        }
+    }
+    if let neg = report.negative {
+        print("")
+        print(String(
+            format: "negative (n=%d): zero_result_acc=%.2f · FPR=%.2f · strong_FPR=%.2f · avg_fp_hits=%.2f",
+            neg.count, neg.zeroResultAcc, neg.fpr, neg.strongFpr, neg.avgFpHits
+        ))
+    }
+    if report.positive.count > 0 {
+        let pos = report.positive
+        print(String(
+            format: "fold: avg_shown=%.1f · avg_listed=%.1f · primary_fold_loss=%.2f · target_fold_loss=%.2f",
+            pos.avgShown, pos.avgListed, pos.primaryFoldLoss, pos.targetFoldLoss
+        ))
+    }
+    let lat = report.latency
+    print(String(
+        format: "latency: p50=%.1f ms · p95=%.1f ms · max=%.1f ms · embed=%.0f ms (%.1f ms/q)",
+        lat.p50Ms, lat.p95Ms, lat.maxMs, lat.embedTotalMs, lat.embedPerQueryMs
+    ))
+}
+
+func evaluate(_ args: Arguments) throws -> Int32 {
     guard let file = args.positional.first else { throw CLIError("which eval file?") }
-    let eval = try JSONDecoder().decode(EvalFile.self, from: Data(contentsOf: URL(fileURLWithPath: (file as NSString).expandingTildeInPath)))
+    let evalURL = URL(fileURLWithPath: (file as NSString).expandingTildeInPath)
+    let eval = try JSONDecoder().decode(EvalFile.self, from: Data(contentsOf: evalURL))
     var base = (eval.base as NSString).expandingTildeInPath
     // The testbed kept elsewhere (another drive on Windows, wherever CI puts it): DIGUP_TESTBED stands for
     // ~/DigUpTestbed in the eval's base.
     if let testbed = IntelNPUBootstrap.envValue("DIGUP_TESTBED"), eval.base.hasPrefix("~/DigUpTestbed") {
         base = testbed + eval.base.dropFirst("~/DigUpTestbed".count)
     }
+    let normBase = normalizedCLIPath(base)
+
     // "code: …" queries search the code index (with its prompt), the others the main one.
-    let isCode = eval.queries.map { CodeQuery.text(of: $0.q) != nil }
-    let texts = eval.queries.map { CodeQuery.text(of: $0.q) ?? $0.q }
+    let codeTexts = eval.queries.map { CodeQuery.text(of: $0.q) }
+    let rawTexts = eval.queries.indices.map { codeTexts[$0] ?? eval.queries[$0].q }
+    let parsedQueries = rawTexts.map { ParsedQuery.parse($0) }
+    let isCode = eval.queries.indices.map { codeTexts[$0] != nil || parsedQueries[$0].isCode }
+
     var searchers: [Bool: Searcher] = [:]
-    var vectors = [[Float]?](repeating: nil, count: texts.count)
+    var vectorSources: [String: String] = [:]
+    var vectors = [[Float]?](repeating: nil, count: rawTexts.count)
+    var embedTotalMs = 0.0
     for code in Set(isCode) {
         let store = try IndexStore(directory: args.indexFolder, file: code ? IndexStore.codeFile : IndexStore.mainFile)
         let searcher = try Searcher(store: store)
         searchers[code] = searcher
-        let indices = texts.indices.filter { isCode[$0] == code }
-        let embedded = try queryVectors(indices.map { texts[$0] }, store: store, searcher: searcher,
-                                        prompt: code ? Prompts.codeQuery : Prompts.query)
-        for (index, vector) in zip(indices, embedded ?? []) { vectors[index] = vector }
+        if let source = searcher.vectorSource, !source.isEmpty {
+            vectorSources[code ? "code" : "main"] = source
+        }
+        let embedIndices = parsedQueries.indices.filter { isCode[$0] == code && !parsedQueries[$0].text.isEmpty }
+        if !embedIndices.isEmpty {
+            let embedStart = ProcessInfo.processInfo.systemUptime
+            let embedded = try queryVectors(embedIndices.map { parsedQueries[$0].text }, store: store, searcher: searcher,
+                                            prompt: code ? Prompts.codeQuery : Prompts.query)
+            embedTotalMs += max(0, (ProcessInfo.processInfo.systemUptime - embedStart) * 1000)
+            if let embedded {
+                for (index, vector) in zip(embedIndices, embedded) { vectors[index] = vector }
+            }
+        }
     }
-    let depth = (args.values["-n"] ?? args.values["--limit"]).flatMap(Int.init) ?? 10
 
-    var byTag: [String: (n: Int, at1: Int, at5: Int, at10: Int, mrr: Double)] = [:]
-    var shown = 0, listed = 0, folded = 0   // the app's weaker-matches fold (Searcher.strongCount), over all queries
+    let depth = (args.values["-n"] ?? args.values["--limit"]).flatMap(Int.init) ?? 10
+    let foldDuplicates = !args.flags.contains("--no-fold-duplicates")
+    let jsonMode = args.flags.contains("--json")
+    let maxDrop = args.values["--max-drop"].flatMap(Double.init) ?? 0.0
+    let failOnRegression = args.flags.contains("--fail-on-regression")
+    let defaultWordWeight = (Set(isCode) == [true]) ? Searcher.codeWordWeight : Searcher.wordWeight
+    let reportWordWeight = args.wordWeight ?? defaultWordWeight
+
+    var outcomes: [EvalQueryOutcome] = []
+    outcomes.reserveCapacity(eval.queries.count)
     for (index, query) in eval.queries.enumerated() {
         let kinds = query.kind.flatMap { FileKind(rawValue: $0) }.map { Set([$0]) }
-        let hits = try searchers[isCode[index]]!.search(texts[index], queryVector: vectors[index], kinds: kinds,
-                                                       limit: depth, zGate: args.zGate, wordWeight: args.wordWeight)
-        let strong = Searcher.strongCount(hits)
-        shown += strong
-        listed += hits.count
+        let filter = SearchFilter(kinds: kinds)
+        let activeSearcher = searchers[isCode[index]]!
+        let rawText = rawTexts[index]
+        let parsed = parsedQueries[index]
+        let hasQuerySignal = !parsed.text.isEmpty || !parsed.phrases.isEmpty || parsed.hasExclusions || !parsed.filter.isEmpty
+
+        let searchStart = ProcessInfo.processInfo.systemUptime
+        let response: SearchResponse
+        if hasQuerySignal {
+            response = try activeSearcher.searchDetailed(
+                rawText,
+                queryVector: vectors[index],
+                filter: filter,
+                sort: .relevance,
+                limit: depth,
+                zGate: args.zGate,
+                wordWeight: args.wordWeight,
+                parseInline: true,
+                allowFilterBrowse: false,
+                foldDuplicates: foldDuplicates
+            )
+        } else {
+            response = SearchResponse(
+                hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
+                parsedQuery: parsed, usedMeaning: false
+            )
+        }
+        let latencyMs = max(0, (ProcessInfo.processInfo.systemUptime - searchStart) * 1000)
+        let hits = response.hits
+        let strong = response.strongCount
+
         let targets: [(path: String, range: ClosedRange<Double>?)] = query.expect.map { entry in
             let parts = entry.split(separator: "@", maxSplits: 1)
             let range = parts.count == 2 ? parts[1].split(separator: "-").compactMap { Double($0) } : []
-            return (base + "/" + parts[0], range.count == 2 ? range[0]...range[1] : nil)
+            let rawRel = String(parts[0])
+            let rel = rawRel.hasPrefix("/") ? String(rawRel.dropFirst()) : rawRel
+            let full = normalizedCLIPath(normBase == "/" ? "/\(rel)" : "\(normBase)/\(rel)")
+            return (full, range.count == 2 ? range[0]...range[1] : nil)
         }
         // A place to be at: a page or moment starts in the range; a stretch of code overlaps it (its lines or cells).
         func at(_ hit: SearchHit, _ range: ClosedRange<Double>) -> Bool {
             guard let loc = hit.loc else { return false }
-            if hit.segment == .lines || hit.segment == .cells { return loc <= range.upperBound && (hit.locEnd ?? loc) >= range.lowerBound }
+            if hit.segment == .lines || hit.segment == .cells {
+                return loc <= range.upperBound && (hit.locEnd ?? loc) >= range.lowerBound
+            }
             return range.contains(loc)
         }
-        let rank = hits.firstIndex { hit in
-            targets.contains { target in
-                hit.path == target.path && (target.range.map { at(hit, $0) } ?? true)
+
+        let isNegative = targets.isEmpty
+        var matchedRanks: [Int] = []
+        var foldedTargets = 0
+        if !isNegative {
+            var matchedTargets = Set<Int>()
+            for (hitIndex, hit) in hits.enumerated() {
+                let rank = hitIndex + 1
+                for (targetIndex, target) in targets.enumerated() where !matchedTargets.contains(targetIndex) {
+                    let directMatch = sameCLIPath(hit.path, target.path) && (target.range.map { at(hit, $0) } ?? true)
+                    let duplicateMatch = foldDuplicates && target.range == nil
+                        && hit.duplicatePaths.contains { sameCLIPath($0, target.path) }
+                    if directMatch || duplicateMatch {
+                        matchedTargets.insert(targetIndex)
+                        matchedRanks.append(rank)
+                        if rank > strong { foldedTargets += 1 }
+                    }
+                }
             }
-        }.map { $0 + 1 }
-        if let rank, rank > strong { folded += 1 }
-        let tag = query.tag ?? "all"
-        for key in Set([tag, "ALL"]) {
-            var row = byTag[key] ?? (0, 0, 0, 0, 0)
-            row.n += 1
-            if let rank {
-                if rank <= 1 { row.at1 += 1 }
-                if rank <= 5 { row.at5 += 1 }
-                if rank <= 10 { row.at10 += 1 }
-                row.mrr += 1 / Double(rank)
-            }
-            byTag[key] = row
+            matchedRanks.sort()
         }
-        let top = hits.first.map { "\(($0.path as NSString).lastPathComponent)" + (location($0).isEmpty ? "" : " [\(location($0))]") } ?? "-"
-        print("\(rank.map { lpad("#\($0)", 4) } ?? "miss")  \(pad(tag, 11)) \(pad("“\(query.q)”", 42)) top: \(top)")
+
+        let tag = query.tag ?? (isNegative ? "negative" : "all")
+        let topHit = hits.first
+        let topLoc: String? = topHit.flatMap {
+            let loc = location($0)
+            return loc.isEmpty ? nil : loc
+        }
+        outcomes.append(EvalQueryOutcome(
+            q: query.q,
+            tag: tag,
+            isNegative: isNegative,
+            expectedCount: targets.count,
+            ranks: matchedRanks,
+            firstRank: matchedRanks.first,
+            strongCount: strong,
+            hitCount: hits.count,
+            topPath: topHit?.path,
+            topLoc: topLoc,
+            ndcg5: isNegative ? 0.0 : EvalMetrics.ndcg(matchedRanks: matchedRanks, expectedCount: targets.count, k: 5),
+            ndcg10: isNegative ? 0.0 : EvalMetrics.ndcg(matchedRanks: matchedRanks, expectedCount: targets.count, k: 10),
+            multiR5: isNegative ? 0.0 : EvalMetrics.multiRecall(matchedRanks: matchedRanks, expectedCount: targets.count, k: 5),
+            multiR10: isNegative ? 0.0 : EvalMetrics.multiRecall(matchedRanks: matchedRanks, expectedCount: targets.count, k: 10),
+            foldedTargets: foldedTargets,
+            latencyMs: latencyMs
+        ))
     }
-    print("")
-    print("\(pad("tag", 12)) \(lpad("n", 3))  \(lpad("R@1", 5))  \(lpad("R@5", 5))  \(lpad("R@10", 5))  \(lpad("MRR", 5))")
-    for (tag, row) in byTag.sorted(by: { ($0.key == "ALL" ? "~" : $0.key) < ($1.key == "ALL" ? "~" : $1.key) }) {
-        let n = Double(row.n)
-        print("\(pad(tag, 12)) \(lpad("\(row.n)", 3))  " + String(format: "%5.2f  %5.2f  %5.2f  %5.2f",
-              Double(row.at1) / n, Double(row.at5) / n, Double(row.at10) / n, row.mrr / n))
+
+    let report = EvalMetrics.evaluateOutcomes(
+        outcomes,
+        evalFile: file,
+        depth: depth,
+        zGate: args.zGate,
+        wordWeight: reportWordWeight,
+        vectorSources: vectorSources,
+        embedTotalMs: embedTotalMs
+    )
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    let reportData = try encoder.encode(report)
+
+    if let savePath = args.values["--save"] {
+        let saveURL = URL(fileURLWithPath: (savePath as NSString).expandingTildeInPath).standardizedFileURL
+        try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try reportData.writeReplacing(saveURL)
     }
-    let count = Double(max(1, eval.queries.count))
-    print(String(format: "weaker-matches fold (below 0.5× the top score): %.1f of %.1f results shown per query; ",
-                 Double(shown) / count, Double(listed) / count)
-          + "\(folded) expected \(folded == 1 ? "answer" : "answers") folded")
+
+    if jsonMode {
+        ProtocolOutput.writeData(reportData + Data([0x0A]))
+    } else {
+        printEvalText(report)
+    }
+
+    if let diffPath = args.values["--diff"] {
+        let diffURL = URL(fileURLWithPath: (diffPath as NSString).expandingTildeInPath)
+        let baseline = try JSONDecoder().decode(EvalReport.self, from: Data(contentsOf: diffURL))
+        let diff = EvalMetrics.compare(baseline: baseline, current: report, maxDrop: maxDrop)
+        if jsonMode {
+            try? FileHandle.standardError.write(contentsOf: Data((diff.formatSummary() + "\n").utf8))
+        } else {
+            print("")
+            print(diff.formatSummary())
+        }
+        if failOnRegression && diff.hasRegression {
+            return 1
+        }
+    }
+    return 0
 }
 
 // MARK: Main
@@ -2128,7 +2326,7 @@ do {
     guard knownCommands.contains(command) else {
         throw UsageError("unknown command '\(command)' (use --help)")
     }
-    let args = try Arguments(raw.dropFirst())
+    let args = try Arguments(raw.dropFirst(), command: command)
     if args.wantsHelp {
         print(usage)
         exit(0)
@@ -2190,7 +2388,7 @@ do {
     case "preview": try previewFile(args)
     case "doctor": try doctor(args)
     case "speed": try speed(args)
-    case "eval": try evaluate(args)
+    case "eval": exit(try evaluate(args))
     case "index-service":
         let status = indexService(args)
         #if os(Linux) || os(Windows)
