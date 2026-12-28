@@ -485,7 +485,8 @@ import Testing
         // Thai combining marks stay attached to their base Character.
         let thaiBigrams = SearchText.unspacedBigrams("เที่ยว")
         #expect(thaiBigrams.count == 3)
-        #expect(thaiBigrams.allSatisfy { $0.count == 2 })
+        let allTwoCharBigrams = thaiBigrams.allSatisfy { $0.count == 2 }
+        #expect(allTwoCharBigrams)
 
         // Arabic bidirectional variants and protected stopwords.
         let bare = Set(SearchText.arabicQueryVariants("مكتبة"))

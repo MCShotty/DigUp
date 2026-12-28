@@ -503,7 +503,8 @@ import Musl
         // Zero-MAD fallback on degenerate corpus (25 identical scores + 1 outlier -> exact z = sqrt(25) = 5.0).
         let degenerate = [Float](repeating: 0.50, count: 25) + [0.90]
         let degZ = Searcher.meaning(degenerate, [Modality](repeating: .text, count: 26))
-        #expect(degZ.allSatisfy(\.isFinite))
+        let allDegFinite = degZ.allSatisfy(\.isFinite)
+        #expect(allDegFinite)
         #expect(abs(degZ[25] - 5.0) < 1e-3)
         #expect(degZ[0] < 0)
 
@@ -604,8 +605,10 @@ import Musl
 
         let capSearcher = try Searcher(store: capStore)
         let capHits = try capSearcher.search("unrelated query", queryVector: queryVec, limit: 20)
-        #expect(capHits.contains { $0.path == "/cap/target_photo.jpg" })
-        #expect(capHits.contains { $0.path == "/cap/target_clip.mp3" })
+        let hasTargetPhoto = capHits.contains { $0.path == "/cap/target_photo.jpg" }
+        let hasTargetClip = capHits.contains { $0.path == "/cap/target_clip.mp3" }
+        #expect(hasTargetPhoto)
+        #expect(hasTargetClip)
     }
 
     // MARK: - Suite 5: Negative / Unanswerable Queries via EvalMetrics
@@ -754,9 +757,12 @@ import Musl
 
         // Exclusion-only filter browse omits excluded files while keeping matching ones.
         let browseResp = try exclSearcher.searchDetailed("-kamakura -\"old version\"", queryVector: nil, limit: 100)
-        #expect(browseResp.hits.contains { $0.path == "/e/keep.txt" })
-        #expect(!browseResp.hits.contains { $0.path == "/e/excl_word.txt" })
-        #expect(!browseResp.hits.contains { $0.path == "/e/excl_phrase.txt" })
+        let browseHasKeep = browseResp.hits.contains { $0.path == "/e/keep.txt" }
+        let browseHasExclWord = browseResp.hits.contains { $0.path == "/e/excl_word.txt" }
+        let browseHasExclPhrase = browseResp.hits.contains { $0.path == "/e/excl_phrase.txt" }
+        #expect(browseHasKeep)
+        #expect(!browseHasExclWord)
+        #expect(!browseHasExclPhrase)
         #expect(browseResp.strongCount == browseResp.hits.count)
     }
 
@@ -940,7 +946,8 @@ import Musl
 
         let thaiBigrams = SearchText.unspacedBigrams("เที่ยว")
         #expect(thaiBigrams.count == 3)
-        #expect(thaiBigrams.allSatisfy { $0.count == 2 })
+        let allTwoCharBigrams = thaiBigrams.allSatisfy { $0.count == 2 }
+        #expect(allTwoCharBigrams)
 
         // Non-contiguous unspaced query must not match across unrelated characters.
         #expect(try searcher.search("東京食べ", queryVector: nil, limit: 10).isEmpty)
@@ -1169,7 +1176,8 @@ import Musl
         let afterNaN = try rerankSearcher.searchDetailed("unrelated", queryVector: queryVec, limit: 10,
                                                          reranker: NaNReranker())
         #expect(afterNaN.hits.map(\.path) == ["/s11r/first.txt", "/s11r/second.txt", "/s11r/borderline.pdf"])
-        #expect(afterNaN.hits.allSatisfy { $0.score.isFinite })
+        let allNaNScoresFinite = afterNaN.hits.allSatisfy { $0.score.isFinite }
+        #expect(allNaNScoresFinite)
         let afterUniform = try rerankSearcher.searchDetailed("unrelated", queryVector: queryVec, limit: 10,
                                                              reranker: UniformReranker())
         #expect(afterUniform.hits.map(\.path) == ["/s11r/first.txt", "/s11r/second.txt", "/s11r/borderline.pdf"])
