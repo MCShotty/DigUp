@@ -399,6 +399,11 @@ final class SearchModel {
         engine.open(row)
     }
 
+    /// Opens a folded near-duplicate sibling path and records it for local click-through ranking boosts.
+    func open(path: String, isCode: Bool = false) {
+        engine.open(path: path, isCode: isCode)
+    }
+
     func move(by step: Int) {
         let ids = rowIDs
         guard !ids.isEmpty else { return }
@@ -449,12 +454,12 @@ final class SearchModel {
             task = Task {
                 let vector = await engine.embedQuery(text, code: true, scope: "window")
                 guard !Task.isCancelled, current == generation else { return }
-                let hits = await engine.search(text, vector: vector, prefixLast: false, limit: 120, code: true)
+                let outcome = await engine.searchOutcome(text, vector: vector, prefixLast: false, limit: 120, code: true)
                 try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
                 guard !Task.isCancelled, current == generation else { return }
-                counts = [.code: Searcher.strongCount(hits)]
+                counts = [.code: outcome.strongCount]
                 resultsAreCode = true
-                results = ResultSet(hits, query: text, isCode: true)
+                results = ResultSet(outcome.hits, strongCount: outcome.strongCount, query: text, isCode: true)
                 showWeaker = false
                 if !rowIDs.contains(where: { $0 == selection }) { selection = rows.first?.id }
                 hasResults = true
@@ -465,17 +470,17 @@ final class SearchModel {
         task = Task {
             let vector = await engine.embedQuery(text, scope: "window")
             guard !Task.isCancelled, current == generation else { return }
-            let all = await engine.search(text, vector: vector, prefixLast: false, limit: 120)
+            let all = await engine.searchOutcome(text, vector: vector, prefixLast: false, limit: 120)
             guard !Task.isCancelled, current == generation else { return }
-            let shown = filter == nil ? all : await engine.search(text, vector: vector, prefixLast: false,
-                                                                    kinds: filter!.kinds, limit: 120)
+            let shown = filter == nil ? all : await engine.searchOutcome(text, vector: vector, prefixLast: false,
+                                                                           kinds: filter!.kinds, limit: 120)
             try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             var counts: [ResultGroupKind: Int] = [:]
-            for hit in all.prefix(Searcher.strongCount(all)) { counts[ResultGroupKind(hit.kind), default: 0] += 1 }
+            for hit in all.hits.prefix(all.strongCount) { counts[ResultGroupKind(hit.kind), default: 0] += 1 }
             self.counts = counts
             resultsAreCode = false
-            results = ResultSet(shown, query: text)
+            results = ResultSet(shown.hits, strongCount: shown.strongCount, query: text)
             showWeaker = false
             if !rowIDs.contains(where: { $0 == selection }) { selection = rows.first?.id }
             hasResults = true
@@ -534,7 +539,8 @@ struct SearchWindowView: View {
             VStack(spacing: 0) {
                 ScrollView {
                     PreviewPane(row: row, imageSize: CGSize(width: 292, height: 230),
-                                open: { search.open(row) })
+                                open: { search.open(row) },
+                                openSibling: { search.open(path: $0, isCode: row.kind == .code) })
                         .padding(16)
                 }
                 Divider()
@@ -939,6 +945,11 @@ private struct GridCell: View {
                         PlaceBadge(text: place, icon: row.placeSymbol, onImage: true).padding(6)
                     }
                 }
+                .overlay(alignment: .bottomLeading) {
+                    if row.duplicateCount > 0 {
+                        SimilarCountBadge(count: row.duplicateCount, onImage: true).padding(6)
+                    }
+                }
                 .overlay {
                     if selected {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -964,7 +975,7 @@ private struct GridCell: View {
             .padding(-4))
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)")
+        .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)\(row.duplicateCount > 0 ? ", +\(row.duplicateCount) similar" : "")")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -1034,6 +1045,7 @@ private struct CodeResultRow: View {
                 HStack(spacing: 6) {
                     Text(row.title).font(Typography.bodySemibold).lineLimit(1)
                     if let place = row.place { PlaceBadge(text: place, icon: row.placeSymbol) }
+                    if row.duplicateCount > 0 { SimilarCountBadge(count: row.duplicateCount) }
                     Text(row.folder)
                         .font(Typography.caption)
                         .foregroundStyle(.secondary)
@@ -1057,7 +1069,7 @@ private struct CodeResultRow: View {
                   : hovering ? Color.primary.opacity(0.06) : Color.clear))
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Code, \(row.name), \(row.reason)")
+        .accessibilityLabel("Code, \(row.name), \(row.reason)\(row.duplicateCount > 0 ? ", +\(row.duplicateCount) similar" : "")")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

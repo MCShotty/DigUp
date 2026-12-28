@@ -123,6 +123,23 @@ final class Previews {
     }
 }
 
+/// Subtle capsule badge for folded near-duplicates / burst siblings (shown only when `count > 0`).
+struct SimilarCountBadge: View {
+    let count: Int
+    var onImage = false
+
+    var body: some View {
+        Text("+\(count) similar")
+            .font(.caption2.weight(.medium).monospacedDigit())
+            .foregroundStyle(onImage ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(onImage ? Color.black.opacity(0.65) : Color.primary.opacity(0.07)))
+    }
+}
+
 /// The selected result, big: its picture (or the frame or page that matched), what it is, and why it's here.
 struct PreviewPane: View {
     let row: ResultRow
@@ -130,7 +147,10 @@ struct PreviewPane: View {
     let imageSize: CGSize
     /// A double-click on the picture or passage: the file in its app, like Open.
     var open: () -> Void = {}
+    /// Opens a folded near-duplicate sibling path.
+    var openSibling: (String) -> Void = { NSWorkspace.shared.open(URL(fileURLWithPath: $0)) }
     @State private var hoveringFolder = false
+    @State private var showSimilar = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -163,8 +183,77 @@ struct PreviewPane: View {
             .padding(.top, 12)
             WhyItMatched(row: row)
                 .padding(.top, 12)
+            if row.duplicateCount > 0, !row.duplicatePaths.isEmpty {
+                DisclosureGroup(isExpanded: $showSimilar) {
+                    if row.duplicatePaths.count > 4 {
+                        ScrollView {
+                            similarFileList
+                        }
+                        .frame(height: 96)
+                    } else {
+                        similarFileList
+                    }
+                } label: {
+                    Text("+\(row.duplicateCount) similar \(row.duplicateCount == 1 ? "file" : "files")")
+                        .font(Typography.captionMedium.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 8)
+            }
             Spacer(minLength: 0)
         }
+        .onChange(of: row.previewKey) { _, _ in showSimilar = false }
+    }
+
+    private var similarFileList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(row.duplicatePaths, id: \.self) { path in
+                SimilarFileRow(path: path, open: { openSibling(path) })
+            }
+        }
+        .padding(.top, 4)
+    }
+}
+
+private struct SimilarFileRow: View {
+    let path: String
+    let open: () -> Void
+    @State private var hovering = false
+
+    private var url: URL { URL(fileURLWithPath: path) }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: open) {
+                HStack(spacing: 6) {
+                    Image(nsImage: FileIcons.icon(forPath: path))
+                        .resizable()
+                        .frame(width: 14, height: 14)
+                    Text("\u{200E}" + url.lastPathComponent)
+                        .font(Typography.caption)
+                        .foregroundStyle(hovering ? .primary : .secondary)
+                        .underline(hovering)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help(tildePath(path))
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: Typography.captionSize))
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Show in Finder")
+            .accessibilityLabel("Show \(url.lastPathComponent) in Finder")
+        }
+        .padding(.vertical, 1)
     }
 }
 

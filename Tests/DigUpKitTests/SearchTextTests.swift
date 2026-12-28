@@ -406,4 +406,114 @@ import Testing
         let searcher = try Searcher(store: store, loadVectors: false)
         #expect(try searcher.search("猫", queryVector: nil).map(\.path) == ["/photos/猫.jpg"])
     }
+
+    @Test func schemaFiveMigratesToSixPreservingVectorsAndEnablingExtraSearch() throws {
+        let dir = folder.appendingPathComponent("v5-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try Database(path: dir.appendingPathComponent(IndexStore.mainFile).path)
+        var rawVec = [Float](repeating: 0, count: Vectors.dimension)
+        rawVec[0] = 0.8
+        rawVec[1] = 0.6
+        let origBlob = Vectors.half(rawVec)
+        let fingerprint = "google/embeddinggemma-2@bfcd298 llama.cpp-vectors1 text-q8_0+mmproj-q8_0 | photo140"
+
+        try db.execute("""
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                size INTEGER NOT NULL, mtime REAL NOT NULL, inode INTEGER NOT NULL, device INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', detail TEXT, info TEXT, indexed_at REAL);
+            CREATE TABLE segments(id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL, modality TEXT NOT NULL, loc REAL, loc_end REAL, excerpt TEXT, vec BLOB);
+            CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, tokenize = "porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'");
+            INSERT INTO meta VALUES('fingerprint', '\(fingerprint)');
+            INSERT INTO files VALUES(1, '/v5/billing.txt', 'doc', 100, 1, 1, 1, 'done', NULL, NULL, 1);
+            INSERT INTO files VALUES(2, '/v5/library.txt', 'doc', 100, 1, 2, 1, 'done', NULL, NULL, 1);
+            INSERT INTO files VALUES(3, '/v5/tokyo.txt', 'doc', 100, 1, 3, 1, 'done', NULL, NULL, 1);
+            """)
+        try db.run("INSERT INTO segments VALUES(1, 1, 'chunk', 'text', 1, NULL, NULL, ?)", [.blob(origBlob)])
+        try db.run("INSERT INTO fts(rowid, name, body, original) VALUES(1, '', 'PaymentDeclined for order Q3Report', NULL)")
+        try db.run("INSERT INTO segments VALUES(2, 2, 'chunk', 'text', 1, NULL, NULL, NULL)")
+        try db.run("INSERT INTO fts(rowid, name, body, original) VALUES(2, '', 'قال ان المكتبة تغلق', 'قَالَ إِنَّ الْمَكْتَبَةَ تُغْلَقُ')")
+        try db.run("INSERT INTO segments VALUES(3, 3, 'chunk', 'text', 1, NULL, NULL, NULL)")
+        try db.run("INSERT INTO fts(rowid, name, body, original) VALUES(3, '', '今日は東京タワーに行きました', NULL)")
+        try db.execute("PRAGMA user_version = 5;")
+
+        let store = try IndexStore(directory: dir)
+        var version: Int64 = 0
+        try store.db.query("PRAGMA user_version") { version = $0.int(0) }
+        #expect(version == IndexStore.schemaVersion)
+        #expect(try store.meta("fingerprint") == fingerprint)
+
+        var migratedBlob: Data?
+        try store.db.query("SELECT vec FROM segments WHERE id = 1") { migratedBlob = $0.blob(0) }
+        #expect(migratedBlob == origBlob)
+
+        let searcher = try Searcher(store: store, loadVectors: false)
+        #expect(try searcher.search("payment declined", queryVector: nil).map(\.path) == ["/v5/billing.txt"])
+        #expect(try searcher.search("q3 report", queryVector: nil).map(\.path) == ["/v5/billing.txt"])
+        let arHits = try searcher.search("مكتبه", queryVector: nil)
+        #expect(arHits.map(\.path) == ["/v5/library.txt"])
+        #expect(arHits.first?.excerpt?.contains("«الْمَكْتَبَةَ»") == true)
+        #expect(try searcher.search("東京タワー", queryVector: nil).map(\.path) == ["/v5/tokyo.txt"])
+    }
+
+    @Test func ftsExtraArabicVariantsAndUnspacedBigrams() {
+        let extra = SearchText.ftsExtra(for: "PaymentDeclined PDFViewer Q3Report Grok4", isCode: true)
+        let tokens = Set(extra.split(separator: " ").map(String.init))
+        #expect(tokens.contains("payment"))
+        #expect(tokens.contains("declined"))
+        #expect(tokens.contains("pdf"))
+        #expect(tokens.contains("viewer"))
+        #expect(tokens.contains("q3"))
+        #expect(tokens.contains("report"))
+        #expect(tokens.contains("grok"))
+        #expect(tokens.contains("4"))
+
+        // Hash/base64-like tokens with too many alternating humps are skipped.
+        #expect(SearchText.ftsExtra(for: "A1B2C3D4E5F6G7H8I9J0K1L2M3N4").isEmpty)
+
+        let nameExtra = SearchText.ftsNameExtra(name: "Q3Report.pdf", folder: "ClientBilling")
+        let nameTokens = Set(nameExtra.split(separator: " ").map(String.init))
+        #expect(nameTokens.contains("q3"))
+        #expect(nameTokens.contains("report"))
+        #expect(nameTokens.contains("client"))
+        #expect(nameTokens.contains("billing"))
+
+        // Punctuation `・` splits unspaced runs while prolonged sound mark `ー` stays inside.
+        #expect(SearchText.unspacedBigrams("ラーメン・餃子") == ["ラー", "ーメ", "メン", "餃子"])
+        #expect(SearchText.unspacedBigrams("東京タワー") == ["東京", "京タ", "タワ", "ワー"])
+        // Thai combining marks stay attached to their base Character.
+        let thaiBigrams = SearchText.unspacedBigrams("เที่ยว")
+        #expect(thaiBigrams.count == 3)
+        let allTwoCharBigrams = thaiBigrams.allSatisfy { $0.count == 2 }
+        #expect(allTwoCharBigrams)
+
+        // Arabic bidirectional variants and protected stopwords.
+        let bare = Set(SearchText.arabicQueryVariants("مكتبة"))
+        #expect(bare.contains("مكتبة"))
+        #expect(bare.contains("مكتبه"))
+        let withAl = Set(SearchText.arabicQueryVariants("المكتبة"))
+        #expect(withAl.contains("المكتبة"))
+        #expect(withAl.contains("المكتبه"))
+        #expect(withAl.contains("مكتبة"))
+        #expect(withAl.contains("مكتبه"))
+        #expect(SearchText.arabicQueryVariants("الذي") == ["الذي"])
+        #expect(SearchText.arabicQueryVariants("الله") == ["الله"])
+        #expect(Set(SearchText.arabicQueryVariants("مستشفى")).contains("مستشفي"))
+    }
+
+    @Test func snippetRelaxedFallbackHandlesSubwordsArabicAndUnspacedSafely() {
+        #expect(SearchText.snippet("Customer saw PaymentDeclined at checkout", terms: ["payment"], relaxedFallback: false) == nil)
+        #expect(SearchText.snippet("Customer saw PaymentDeclined at checkout", terms: ["payment"], relaxedFallback: true)?.contains("«Payment»Declined") == true)
+        #expect(SearchText.snippet("Customer saw PaymentDeclined at checkout", terms: ["payment"], prefixTerms: ["payment"], relaxedFallback: true)?.contains("«PaymentDeclined»") == true)
+        #expect(SearchText.snippet("Customer saw PaymentDeclined at checkout", terms: ["declined"], relaxedFallback: true)?.contains("Payment«Declined»") == true)
+        #expect(SearchText.snippet("Open PDFViewer now", terms: ["pdf"], relaxedFallback: true)?.contains("«PDF»Viewer") == true)
+        #expect(SearchText.snippet("Open Q3Report now", terms: ["q3"], relaxedFallback: true)?.contains("«Q3»Report") == true)
+        #expect(SearchText.snippet("Model Grok4 active", terms: ["grok"], relaxedFallback: true)?.contains("«Grok»4") == true)
+        #expect(SearchText.snippet("إِنَّ الْمَكْتَبَةَ تُغْلَقُ", terms: ["مكتبه"], relaxedFallback: true)?.contains("«الْمَكْتَبَةَ»") == true)
+        #expect(SearchText.snippet("今日は東京タワーです", terms: ["東京タワー"], relaxedFallback: true)?.contains("«東京タワー»") == true)
+        #expect(SearchText.snippet("วันนี้ไปเที่ยวกรุงเทพ", terms: ["เที่ยว"], relaxedFallback: true)?.contains("«เที่ยว»") == true)
+        // Never matches mid-lowercase word even when `relaxedFallback` is enabled.
+        #expect(SearchText.snippet("Sunday trip planned", terms: ["day"], relaxedFallback: true) == nil)
+    }
 }

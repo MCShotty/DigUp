@@ -8,13 +8,15 @@ import Foundation
 /// Protocol: one JSON request per line on stdin, one JSON response per line on stdout, carrying the request's `id`.
 ///   {"op":"search","q":…,"code":bool,"kinds":[…],"ext":[…],"folder":…,"modified_after":n,"modified_before":n,
 ///    "min_size":n,"max_size":n,"sort":"relevance|newest|oldest|largest|smallest|name","limit":n,"meaning":bool,
-///    "prefix_last":bool}
+///    "prefix_last":bool,"pinned_paths":[…],"fold_duplicates":bool}
 ///       → {"hits":[…], "strong":n, "total_matches":n, "counts_by_kind":{…}, "meaning":bool, "sort":…,
-///          "parsed":{"text":…,"code":bool}, "ms":{"embed":…,"search":…}}
+///          "parsed":{"text":…,"code":bool,"phrases"?:[…],"excluded"?:[…]}, "ms":{"embed":…,"search":…}}
+///          (hits may include "duplicate_count":n and "duplicate_paths":[…] when > 0 / non-empty)
 ///   {"op":"similar","path":…,"segment_id":id,"code":bool,"kinds":[…],"ext":[…],"folder":…,"modified_after":n,
 ///    "modified_before":n,"sort":…,"limit":n,"exclude_self":bool}
 ///       → {"hits":[…], "strong":n, "total_matches":n, "counts_by_kind":{…},
 ///          "source":{"path":…,"kind":…,"segment_id":id}, "meaning":true, "ms":{"embed":0,"search":…}}
+///   {"op":"record_open","path":…}              → {"ok":true}: records a user open for ranking boost
 ///   {"op":"file_info","path":…,"code":bool}
 ///       → {"path":…,"kind":…,"size":n,"modified":n,"indexed_at":n|null,"state":…,"detail":…|null,
 ///          "info":{…},"segments":n,"vectors":n,"locs":[{"segment_id":id,"kind":…,"loc":n,"loc_end":n}]}
@@ -55,6 +57,7 @@ final class SearchService: @unchecked Sendable {
     private static let encoderRetryBackoff: TimeInterval = 30
 
     private let directory: URL
+    private let usageStore: UsageStore
     // Owned strictly by `searchQueue`.
     private var store: IndexStore
     private var searcher: Searcher
@@ -107,6 +110,7 @@ final class SearchService: @unchecked Sendable {
     init(index: URL, roots: [String], skipped: [String], types: Set<String>, codeRoots: [String],
          codeSkipped: [String], idleSeconds: Double) throws {
         directory = index
+        usageStore = UsageStore(directory: index)
         store = try IndexStore(directory: index, file: IndexStore.mainFile)
         searcher = try Searcher(store: store, loadVectors: false)
         self.roots = roots
@@ -203,18 +207,27 @@ final class SearchService: @unchecked Sendable {
                 let effectiveCode = explicitCode || parsed.isCode
                 let cleanText = parsed.text
                 let requestFilter = Self.parseFilter(from: request)
-                let requestedSort = Self.parseSort(from: request)
-                let effectiveSort = requestedSort != .relevance ? requestedSort : (parsed.sort ?? .relevance)
+                let explicitSort = Self.optionalSort(from: request)
+                let requestedSort = explicitSort ?? .relevance
+                let effectiveSort = explicitSort ?? parsed.sort ?? .relevance
+                let queryText = (explicitSort == .relevance && parsed.sort != nil && parsed.sort != .relevance)
+                    ? withoutInlineSort(rawText)
+                    : rawText
                 let limit = min(max(0, Self.intField(request, "limit") ?? 40), Self.maxSearchLimit)
                 let wantMeaning = request["meaning"] as? Bool ?? true
                 let prefixLast = request["prefix_last"] as? Bool ?? false
+                let pinnedPaths: [String] = (request["pinned_paths"] as? [Any])?.compactMap { entry in
+                    guard let path = entry as? String, !path.isEmpty else { return nil }
+                    return path
+                } ?? []
+                let foldDuplicates = request["fold_duplicates"] as? Bool ?? true
                 let started = Self.now()
 
                 if effectiveCode && !stateLock.withLock({ hasCodeRoots }) {
                     write([
                         "id": id, "hits": [], "strong": 0, "total_matches": 0, "counts_by_kind": [String: Int](),
                         "meaning": false, "sort": effectiveSort.rawValue,
-                        "parsed": ["text": cleanText, "code": effectiveCode],
+                        "parsed": Self.parsedFields(parsed, code: effectiveCode),
                         "ms": ["embed": 0, "search": 0],
                     ])
                     continue
@@ -226,9 +239,11 @@ final class SearchService: @unchecked Sendable {
                         var reply: [String: Any]
                         do {
                             reply = try executeSearch(
-                                rawText: rawText, cleanText: cleanText, code: effectiveCode,
+                                rawText: queryText, parsed: parsed, code: effectiveCode,
                                 filter: requestFilter, sort: requestedSort, limit: limit,
-                                prefixLast: prefixLast, qvec: qvec, started: started, embedded: embedded
+                                prefixLast: prefixLast, pinnedPaths: pinnedPaths,
+                                foldDuplicates: foldDuplicates, qvec: qvec,
+                                started: started, embedded: embedded
                             )
                         } catch {
                             reply = ["ok": false, "error": String("\(error)".prefix(500))]
@@ -326,7 +341,7 @@ final class SearchService: @unchecked Sendable {
                     write(reply)
                 }
 
-            case "text", "summaries", "status", "similar", "file_info", "failed_files", "skipped_files", "breakdown":
+            case "text", "summaries", "status", "similar", "record_open", "file_info", "failed_files", "skipped_files", "breakdown":
                 let sendableRequest = UncheckedSendable(request)
                 searchQueue.async { [self] in
                     _ = token
@@ -470,9 +485,13 @@ final class SearchService: @unchecked Sendable {
         )
     }
 
+    private static func optionalSort(from request: [String: Any]) -> SearchSort? {
+        guard let raw = request["sort"] as? String else { return nil }
+        return SearchSort(rawValue: raw.lowercased())
+    }
+
     private static func parseSort(from request: [String: Any]) -> SearchSort {
-        guard let raw = request["sort"] as? String else { return .relevance }
-        return SearchSort(rawValue: raw.lowercased()) ?? .relevance
+        optionalSort(from: request) ?? .relevance
     }
 
     private static func countsByKindJSON(_ counts: [FileKind: Int]) -> [String: Int] {
@@ -487,6 +506,18 @@ final class SearchService: @unchecked Sendable {
     private static func pathExtension(_ path: String) -> String {
         let name = (path as NSString).lastPathComponent
         return (name as NSString).pathExtension.lowercased()
+    }
+
+    private static func parsedFields(_ parsed: ParsedQuery, code: Bool) -> [String: Any] {
+        var fields: [String: Any] = ["text": parsed.text, "code": code]
+        if !parsed.phrases.isEmpty {
+            fields["phrases"] = parsed.phrases
+        }
+        let excluded = parsed.excludedTerms + parsed.excludedPhrases
+        if !excluded.isEmpty {
+            fields["excluded"] = excluded
+        }
+        return fields
     }
 
     // MARK: Search lane (strictly on `searchQueue`)
@@ -509,12 +540,14 @@ final class SearchService: @unchecked Sendable {
 
     private func executeSearch(
         rawText: String,
-        cleanText: String,
+        parsed: ParsedQuery,
         code: Bool,
         filter: SearchFilter,
         sort: SearchSort,
         limit: Int,
         prefixLast: Bool,
+        pinnedPaths: [String],
+        foldDuplicates: Bool,
         qvec: QueryVec?,
         started: TimeInterval,
         embedded: TimeInterval
@@ -525,12 +558,13 @@ final class SearchService: @unchecked Sendable {
             return [
                 "hits": [], "strong": 0, "total_matches": 0, "counts_by_kind": [String: Int](),
                 "meaning": false, "sort": sort.rawValue,
-                "parsed": ["text": cleanText, "code": code],
+                "parsed": Self.parsedFields(parsed, code: code),
                 "ms": ["embed": embedMs, "search": max(0, Int((Self.now() - embedded) * 1000))],
             ]
         }
 
         let pathFilter = makePathFilter(code: code)
+        let boosts = usageStore.boosts(extraPinnedPaths: pinnedPaths)
         let response = try activeSearcher.searchDetailed(
             rawText,
             queryVector: qvec?.values,
@@ -539,7 +573,9 @@ final class SearchService: @unchecked Sendable {
             limit: limit,
             prefixLast: prefixLast,
             queryVectorSource: qvec?.source,
-            pathFilter: pathFilter
+            pathFilter: pathFilter,
+            usageBoosts: boosts,
+            foldDuplicates: foldDuplicates
         )
         updateVectorsResident()
 
@@ -563,7 +599,7 @@ final class SearchService: @unchecked Sendable {
             "counts_by_kind": Self.countsByKindJSON(response.countsByKind),
             "meaning": response.usedMeaning,
             "sort": effectiveSort.rawValue,
-            "parsed": ["text": response.parsedQuery.text, "code": code],
+            "parsed": Self.parsedFields(response.parsedQuery, code: code),
             "ms": ["embed": embedMs, "search": max(0, Int((Self.now() - embedded) * 1000))],
         ]
         if let warning { reply["warning"] = warning }
@@ -665,6 +701,14 @@ final class SearchService: @unchecked Sendable {
 
         case "similar":
             return try handleSimilar(request)
+
+        case "record_open":
+            guard let path = request["path"] as? String,
+                  !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw CLIError("which file?")
+            }
+            usageStore.recordOpen(path: path)
+            return ["ok": true]
 
         case "file_info":
             return try handleFileInfo(request)
@@ -1388,6 +1432,77 @@ private final class ErrorBox: @unchecked Sendable {
     var error: (any Error)?
 }
 
+/// Removes unquoted valid `sort:<mode>` inline operators (mirroring `ParsedQuery.splitTokens` and `unquote`) so an
+/// explicit `--sort relevance` or `"sort": "relevance"` overrides inline `sort:newest` without dropping phrases,
+/// exclusions, `code:`, or other inline operators.
+func withoutInlineSort(_ raw: String) -> String {
+    var tokens: [String] = []
+    var current = ""
+    var quoteChar: Character?
+    for ch in raw {
+        if let active = quoteChar {
+            current.append(ch)
+            if ch == active { quoteChar = nil }
+        } else if ch == "\"" || (ch == "'" && current.contains(":")) {
+            quoteChar = ch
+            current.append(ch)
+        } else if ch.isWhitespace {
+            if !current.isEmpty {
+                tokens.append(current)
+                current = ""
+            }
+        } else {
+            current.append(ch)
+        }
+    }
+    if !current.isEmpty { tokens.append(current) }
+
+    func isValidInlineSortToken(_ token: String) -> Bool {
+        guard !token.hasPrefix("\""), !token.hasPrefix("-\""),
+              token.lowercased().hasPrefix("sort:") else { return false }
+        var val = String(token.dropFirst("sort:".count))
+        if val.hasPrefix("\"") {
+            val.removeFirst()
+            if val.hasSuffix("\"") { val.removeLast() }
+        } else if val.hasPrefix("'") {
+            val.removeFirst()
+            if val.hasSuffix("'") { val.removeLast() }
+        }
+        guard !val.isEmpty else { return false }
+        switch val.lowercased() {
+        case "relevance", "best", "match", "newest", "recent", "date", "latest",
+             "oldest", "largest", "biggest", "size", "smallest", "name", "az", "alpha":
+            return true
+        default:
+            return SearchSort(rawValue: val.lowercased()) != nil
+        }
+    }
+
+    var kept: [String] = []
+    kept.reserveCapacity(tokens.count)
+    for token in tokens {
+        if isValidInlineSortToken(token) { continue }
+        var cursor = token
+        var sawCodePrefix = false
+        while cursor.lowercased().hasPrefix("code:") {
+            let rest = String(cursor.dropFirst("code:".count))
+            let lowRest = rest.lowercased()
+            if rest.isEmpty || lowRest == "true" || lowRest == "1" || lowRest == "yes"
+                || lowRest == "false" || lowRest == "0" || lowRest == "no" {
+                break
+            }
+            sawCodePrefix = true
+            cursor = rest
+        }
+        if sawCodePrefix && isValidInlineSortToken(cursor) {
+            kept.append("code:")
+        } else {
+            kept.append(token)
+        }
+    }
+    return kept.joined(separator: " ")
+}
+
 /// A hit as JSON: what `digup search --json` prints, plus what a shell's preview needs.
 func hitFields(_ hit: SearchHit) -> [String: Any] {
     var row: [String: Any] = ["path": hit.path, "kind": hit.kind.rawValue, "segment": hit.segment.rawValue,
@@ -1401,6 +1516,8 @@ func hitFields(_ hit: SearchHit) -> [String: Any] {
     if let end = hit.locEnd, end.isFinite { row["loc_end"] = end }
     if let focus = hit.focus, focus.isFinite { row["focus"] = focus }
     if let excerpt = hit.excerpt { row["excerpt"] = excerpt }
+    if hit.duplicateCount > 0 { row["duplicate_count"] = hit.duplicateCount }
+    if !hit.duplicatePaths.isEmpty { row["duplicate_paths"] = hit.duplicatePaths }
     return row
 }
 

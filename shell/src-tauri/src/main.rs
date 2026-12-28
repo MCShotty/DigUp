@@ -696,13 +696,94 @@ fn folder_arguments(settings: &Settings, code_folders: &[String]) -> Vec<String>
 
 // MARK: Commands
 
-/// Returns true when structured file filters or a non-relevance sort are active without explicitly asking for apps or
-/// settings, so local Windows App/Settings hits don't pollute filtered or sorted file results.
+/// Returns true when `query` contains any unquoted inline file-scoped operator (including `-ext:`, `-in:`, `-folder:`,
+/// `-kind:`, `-type:`, `after:`, `since:`, `before:`, `until:`, `larger:`, `smaller:`, `size:`).
+fn has_inline_file_operator(query: &str) -> bool {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote_char: Option<char> = None;
+    for ch in query.chars() {
+        if let Some(active) = quote_char {
+            current.push(ch);
+            if ch == active {
+                quote_char = None;
+            }
+        } else if ch == '"' || (ch == '\'' && current.contains(':')) {
+            quote_char = Some(ch);
+            current.push(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut queue = std::collections::VecDeque::from(tokens);
+    while let Some(token) = queue.pop_front() {
+        if token.starts_with('"') || token.starts_with("-\"") {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = token.split_once(':') else {
+            continue;
+        };
+        let unquoted_val = raw_val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw_val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(raw_val)
+            .trim();
+        if unquoted_val.is_empty() {
+            continue;
+        }
+        let (negated, key_str) = match raw_key.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, raw_key),
+        };
+        match key_str.to_ascii_lowercase().as_str() {
+            "code" if !negated => {
+                let low = unquoted_val.to_ascii_lowercase();
+                if !matches!(low.as_str(), "true" | "1" | "yes" | "false" | "0" | "no") {
+                    queue.push_front(raw_val.to_string());
+                }
+            }
+            "ext" | "in" | "folder" | "kind" | "type" => return true,
+            "after" | "since" | "before" | "until" | "larger" | "smaller" | "size" if !negated => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Attaches non-empty pinned file paths from `history` onto a `search` request when `pinned_paths` isn't already set.
+fn attach_pinned_paths(request: &mut Value, pinned: &[history::PinnedFile]) {
+    if request.get("pinned_paths").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    let paths: Vec<String> = pinned
+        .iter()
+        .filter(|item| !item.path.is_empty())
+        .map(|item| item.path.clone())
+        .collect();
+    if !paths.is_empty() {
+        request["pinned_paths"] = json!(paths);
+    }
+}
+
+/// Returns true when structured file filters, exclusions, inline file-scoped operators, or a non-relevance sort are
+/// active without explicitly asking for apps or settings, so local Windows App/Settings hits don't pollute file results.
 fn should_skip_local_search(request: &Value, query: &str, kinds: Option<&[String]>) -> bool {
     if query.trim().is_empty() {
         return true;
     }
-    let has_ext = request.get("ext").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let has_array = |key: &str| request.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let has_ext = has_array("ext");
+    let has_excluded = has_array("excluded_kinds") || has_array("excluded_ext") || has_array("excluded_folders");
     let has_folder = request.get("folder").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
     let has_date = request.get("modified_after").is_some_and(|v| !v.is_null())
         || request.get("modified_before").is_some_and(|v| !v.is_null());
@@ -712,7 +793,8 @@ fn should_skip_local_search(request: &Value, query: &str, kinds: Option<&[String
         .get("sort")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty() && s != "relevance");
-    if !(has_ext || has_folder || has_date || has_size || non_default_sort) {
+    let has_inline_op = has_inline_file_operator(query);
+    if !(has_ext || has_excluded || has_folder || has_date || has_size || non_default_sort || has_inline_op) {
         return false;
     }
     let explicit_local = kinds.is_some_and(|k| k.iter().any(|x| x == "app" || x == "setting"));
@@ -721,7 +803,7 @@ fn should_skip_local_search(request: &Value, query: &str, kinds: Option<&[String
 
 /// The panel's and the window's questions for `search-service` (merged with instant Windows Apps & Settings on Windows).
 #[tauri::command]
-async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
+async fn ask(shell: State<'_, Arc<Shell>>, mut request: Value) -> Result<Value, String> {
     let op = request.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
     if ![
         "search",
@@ -736,10 +818,15 @@ async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, Stri
         "failed_files",
         "skipped_files",
         "breakdown",
+        "record_open",
     ]
     .contains(&op.as_str())
     {
         return Err(format!("not a question the panel asks: {op}"));
+    }
+    if op == "search" {
+        let pinned = shell.history.lock().unwrap().pinned.clone();
+        attach_pinned_paths(&mut request, &pinned);
     }
     let started = Instant::now();
     if op == "search" && request.get("code").and_then(Value::as_bool) != Some(true) {
@@ -1320,19 +1407,44 @@ async fn finish_setup(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<()
     Ok(())
 }
 
+/// Sends a fire-and-forget `record_open` event to `search-service` if it is already running (never spawns or blocks).
+fn record_open_best_effort(shell: Arc<Shell>, path: String) {
+    if path.trim().is_empty() || path.starts_with("ms-settings:") {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let _ = shell
+            .search
+            .ask_if_running(json!({ "op": "record_open", "path": path }))
+            .await;
+    });
+}
+
 /// Opens a result in its default app: at `page` (a PDF's, from 1) or at `seconds` (a recording's or video's) when that
 /// app can be told where. Runs off the UI thread so ShellExecute/GIO never stutter the webview.
 #[tauri::command]
-async fn open_path(app: AppHandle, path: String, page: Option<u32>, seconds: Option<f64>) -> Result<(), String> {
+async fn open_path(
+    app: AppHandle,
+    shell: State<'_, Arc<Shell>>,
+    path: String,
+    page: Option<u32>,
+    seconds: Option<f64>,
+) -> Result<(), String> {
     hide_panel(app.clone());
-    tokio::task::spawn_blocking(move || {
+    let recorded_path = path.clone();
+    let shell_bg = shell.inner().clone();
+    let result = tokio::task::spawn_blocking(move || {
         if (page.is_some() || seconds.is_some()) && moments::open_at(&path, page, seconds) {
             return Ok(());
         }
         launch::open(&app, &path)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if result.is_ok() {
+        record_open_best_effort(shell_bg, recorded_path);
+    }
+    result
 }
 
 /// Opens a code result at its line in the editor chosen in Settings (or the first one installed), else in its default
@@ -1341,7 +1453,9 @@ async fn open_path(app: AppHandle, path: String, page: Option<u32>, seconds: Opt
 async fn open_code(app: AppHandle, shell: State<'_, Arc<Shell>>, path: String, line: u32) -> Result<(), String> {
     hide_panel(app.clone());
     let choice = shell.settings.lock().unwrap().code_editor.clone();
-    tokio::task::spawn_blocking(move || {
+    let recorded_path = path.clone();
+    let shell_bg = shell.inner().clone();
+    let result = tokio::task::spawn_blocking(move || {
         if let Some((editor, program)) = editors::chosen(&choice) {
             match editor.open(&program, &path, line.max(1)) {
                 Ok(()) => return Ok(()),
@@ -1351,7 +1465,11 @@ async fn open_code(app: AppHandle, shell: State<'_, Arc<Shell>>, path: String, l
         launch::open(&app, &path)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if result.is_ok() {
+        record_open_best_effort(shell_bg, recorded_path);
+    }
+    result
 }
 
 /// Ctrl+C on a result: the file on the clipboard, to paste in a file manager, a mail or a chat.
@@ -5647,6 +5765,88 @@ mod tests {
             "display",
             Some(&["setting".to_string()])
         ));
+
+        // Exclusion arrays and inline file-scoped operators skip Windows Apps/Settings hits.
+        assert!(super::should_skip_local_search(&json!({"op": "search", "excluded_kinds": ["screenshot"]}), "notes", None));
+        assert!(super::should_skip_local_search(&json!({"op": "search", "excluded_ext": ["pdf"]}), "notes", None));
+        assert!(super::should_skip_local_search(&json!({"op": "search", "excluded_folders": ["/archive"]}), "notes", None));
+        assert!(super::should_skip_local_search(&json!({"op": "search", "min_size": 1024}), "notes", None));
+        assert!(super::should_skip_local_search(&json!({"op": "search", "max_size": 4096}), "notes", None));
+        for inline in [
+            "report ext:pdf",
+            "report -ext:pdf",
+            "report in:Downloads",
+            "report -in:Archive",
+            "report folder:Work",
+            "report -folder:Temp",
+            "report kind:doc",
+            "report -kind:app",
+            "report type:pdf",
+            "report after:7d",
+            "report before:2026-01-01",
+            "report larger:10mb",
+            "report smaller:1mb",
+            "report size:>10mb",
+            "code:ext:pdf report",
+        ] {
+            assert!(
+                super::should_skip_local_search(&json!({"op": "search"}), inline, None),
+                "expected inline operator to skip local search: {inline}"
+            );
+        }
+
+        // Quoted phrases, URLs, Windows paths, and unknown colon tokens must NOT skip local search.
+        for normal in [
+            "\"ext:pdf\" notes",
+            "-\"in:Downloads\" notes",
+            "http://example.com",
+            "C:\\Users\\me\\shot.png",
+            "login:admin",
+            "9:41",
+            "budget -after:7d",
+            "report ext:",
+            "report in:\"\"",
+            "report in:\"   \"",
+        ] {
+            assert!(
+                !super::should_skip_local_search(&json!({"op": "search"}), normal, None),
+                "did not expect local search to be skipped: {normal}"
+            );
+        }
+        // Empty exclusion arrays do not skip local search.
+        assert!(!super::should_skip_local_search(
+            &json!({"op": "search", "excluded_ext": [], "excluded_kinds": [], "excluded_folders": []}),
+            "calculator",
+            None
+        ));
+    }
+
+    #[test]
+    fn attach_pinned_paths_respects_existing_and_empty_values() {
+        let pinned = vec![
+            super::history::PinnedFile { path: "/docs/a.pdf".into(), ..Default::default() },
+            super::history::PinnedFile { path: String::new(), ..Default::default() },
+            super::history::PinnedFile { path: "/docs/b.md".into(), ..Default::default() },
+        ];
+
+        let mut req = json!({"op": "search", "q": "budget"});
+        super::attach_pinned_paths(&mut req, &pinned);
+        assert_eq!(req["pinned_paths"], json!(["/docs/a.pdf", "/docs/b.md"]));
+
+        // Null value is treated as unset and filled in.
+        let mut req_null = json!({"op": "search", "q": "budget", "pinned_paths": null});
+        super::attach_pinned_paths(&mut req_null, &pinned);
+        assert_eq!(req_null["pinned_paths"], json!(["/docs/a.pdf", "/docs/b.md"]));
+
+        // Empty pinned history leaves pinned_paths omitted.
+        let mut req_empty = json!({"op": "search", "q": "budget"});
+        super::attach_pinned_paths(&mut req_empty, &[]);
+        assert!(req_empty.get("pinned_paths").is_none());
+
+        // Caller-supplied pinned_paths (even empty array) is preserved untouched.
+        let mut req_custom = json!({"op": "search", "q": "budget", "pinned_paths": []});
+        super::attach_pinned_paths(&mut req_custom, &pinned);
+        assert_eq!(req_custom["pinned_paths"], json!([]));
     }
 
     #[test]

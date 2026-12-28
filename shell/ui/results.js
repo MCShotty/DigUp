@@ -146,9 +146,28 @@ function span(hit) {
   return first === last ? `${what[0]} ${first}` : `${what[1]} ${first}-${last}`;
 }
 
-/// It matched by meaning (not only its words or name).
+/// It matched by meaning (not only its words or name), matching macOS `Results.swift:46`.
 function matchedMeaning(hit) {
-  return (hit.z ?? 0) >= 2;
+  return (hit.z ?? 0) >= 2 || (hit.keyword_rank == null && hit.z != null);
+}
+
+/// Number of folded near-duplicate / burst siblings on a hit (`0` when omitted or invalid).
+function duplicateCountOf(hit) {
+  const n = Math.trunc(Number(hit?.duplicate_count || 0));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/// Compact pill text (`"+N similar"`) for folded duplicates, or `null` when none.
+function duplicateBadgeText(hit) {
+  const n = duplicateCountOf(hit);
+  return n > 0 ? `+${n} similar` : null;
+}
+
+/// Validated non-empty sibling paths folded under a hit.
+function duplicatePathsOf(hit) {
+  return Array.isArray(hit?.duplicate_paths)
+    ? hit.duplicate_paths.filter((p) => typeof p === "string" && p.length > 0)
+    : [];
 }
 
 /// Why it's here, in a few words: "Matches the picture", "Matches the frame at 0:06".
@@ -287,9 +306,24 @@ function foundWords(excerpt) {
   return [...new Set([...(excerpt || "").matchAll(/«([^»]*)»/g)].map((found) => found[1]).filter(Boolean))];
 }
 
-/// Words search doesn't look for (the engine's Searcher.stopwords, the same list): without this, "in" or "at" got marked
-/// everywhere and the passage opened at the first "in" instead of the words that matched.
-const STOPWORDS = new Set(["a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or", "my", "me", "that", "this", "these", "those", "from", "about", "where", "what", "which", "who", "when", "is", "was", "are", "were", "be", "it", "its", "some", "any", "find", "show", "file", "files", "photo", "photos", "picture", "image", "images", "screenshot", "screenshots", "video", "videos", "pdf", "document", "documents", "recording", "এবং", "ও", "এই", "সেই", "একটি", "আমার", "থেকে", "জন্য", "সাথে", "মধ্যে", "কোথায়", "কোন", "কী", "কি", "যে", "ছবি", "স্ক্রিনশট", "ভিডিও", "ফাইল", "পিডিএফ", "في", "من", "على", "الى", "عن", "مع", "هذا", "هذه", "ذلك", "التي", "الذي", "اين", "ما", "صورة", "صور", "لقطة", "شاشة", "فيديو", "ملف", "مستند"]);
+/// Shared grammar stopwords for main and code search (matching Searcher.baseStopwords).
+const BASE_STOPWORDS = new Set([
+  "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or", "my", "me",
+  "that", "this", "these", "those", "from", "about", "where", "what", "which", "who", "when",
+  "is", "was", "are", "were", "be", "it", "its", "some", "any",
+  "এবং", "ও", "এই", "সেই", "একটি", "আমার", "থেকে", "জন্য", "সাথে", "মধ্যে", "কোথায়", "কোন", "কী", "কি", "যে",
+  "في", "من", "على", "الى", "عن", "مع", "هذا", "هذه", "ذلك", "التي", "الذي", "اين", "ما",
+]);
+/// Media/kind words dropped in main search only (matching Searcher.mediaStopwords); kept in code search.
+const MEDIA_STOPWORDS = new Set([
+  "find", "show", "file", "files", "photo", "photos", "picture", "image", "images",
+  "screenshot", "screenshots", "video", "videos", "pdf", "pdfs", "audio", "document", "documents", "recording",
+  "ছবি", "স্ক্রিনশট", "ভিডিও", "ফাইল", "পিডিএফ",
+  "صورة", "صور", "لقطة", "شاشة", "فيديو", "ملف", "مستند",
+]);
+/// Words search doesn't look for (the engine's Searcher.stopwords / Searcher.codeStopwords).
+const STOPWORDS = new Set([...BASE_STOPWORDS, ...MEDIA_STOPWORDS]);
+const CODE_STOPWORDS = BASE_STOPWORDS;
 
 const CJK_UNSPACED_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const SINGLE_CHAR_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -298,11 +332,63 @@ function isWordAllowed(word) {
   return word.length > 1 || SINGLE_CHAR_SCRIPT_RE.test(word);
 }
 
-/// The query's words, as the preview marks them. Single-ideograph CJK/Hangul words are kept.
-function queryWords(query) {
+/// Tokenizes a query respecting double quotes and `key:'...'` values (mirrors Swift `ParsedQuery.splitTokens`).
+function splitQueryTokens(raw) {
+  const tokens = [];
+  const text = String(raw ?? "");
+  let current = "";
+  let quoteChar = null;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quoteChar) {
+      current += ch;
+      if (ch === quoteChar) quoteChar = null;
+    } else if (ch === '"' || (ch === "'" && current.includes(":"))) {
+      if (!current) start = i;
+      quoteChar = ch;
+      current += ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push({ text: current, start, end: i });
+        current = "";
+      }
+    } else {
+      if (!current) start = i;
+      current += ch;
+    }
+  }
+  if (current) tokens.push({ text: current, start, end: text.length });
+  return tokens;
+}
+
+/// Strips `-word`, `-"excluded phrase"`, and negated filter operators so previews never highlight excluded terms.
+function positiveQueryText(query) {
+  const kept = [];
+  for (const tok of splitQueryTokens(query)) {
+    const t = tok.text;
+    if (t.startsWith('-"')) continue;
+    if (t.startsWith("-") && !t.startsWith("--") && t.length > 1) {
+      const body = t.slice(1);
+      const colon = body.indexOf(":");
+      if (colon < 0 && /\p{L}/u.test(body)) continue;
+      if (colon > 0) {
+        const key = body.slice(0, colon).toLowerCase();
+        if (key === "ext" || key === "in" || key === "folder" || key === "kind" || key === "type") continue;
+      }
+    }
+    kept.push(t);
+  }
+  return kept.join(" ");
+}
+
+/// The query's positive words, as the preview marks them. Single-ideograph CJK/Hangul words are kept.
+/// Pass `isCode = true` for code previews so `CODE_STOPWORDS` preserves `file`, `image`, `video`, `pdf`, `find`, `show`.
+function queryWords(query, isCode = false) {
+  const stops = isCode ? CODE_STOPWORDS : STOPWORDS;
   return [...new Set(
-    String(query || "").toLowerCase().split(/[^\p{L}\p{N}_]+/u)
-      .filter((word) => isWordAllowed(word) && !STOPWORDS.has(word)),
+    positiveQueryText(query).toLowerCase().split(/[^\p{L}\p{N}_]+/u)
+      .filter((word) => isWordAllowed(word) && !stops.has(word)),
   )];
 }
 
@@ -324,9 +410,9 @@ function buildHighlightRegex(words, flags = "giu") {
 /// A passage with these words marked where they start a word (or anywhere for unspaced CJK scripts). Matches against
 /// raw text first (longest words first) and escapes HTML per segment so query terms like "39" or "amp" never corrupt
 /// HTML entities.
-function highlighted(text, query, more = []) {
+function highlighted(text, query, more = [], isCode = false) {
   const raw = String(text ?? "");
-  const pattern = buildHighlightRegex([...queryWords(query), ...more], "giu");
+  const pattern = buildHighlightRegex([...queryWords(query, isCode), ...more], "giu");
   if (!pattern) return escaped(raw);
   let out = "", last = 0;
   for (const match of raw.matchAll(pattern)) {
@@ -449,25 +535,109 @@ function renderOf(hit) {
 // MARK: Query Operators (F1) & Shared Formatters
 
 const KIND_ALIASES = {
-  screenshot: ["screenshot"], screenshots: ["screenshot"], shot: ["screenshot"],
-  image: ["image"], images: ["image"], photo: ["image"], photos: ["image"], picture: ["image"], pictures: ["image"],
+  screenshot: ["screenshot"], screenshots: ["screenshot"], shot: ["screenshot"], shots: ["screenshot"],
+  image: ["image"], images: ["image"], photo: ["image"], photos: ["image"], pic: ["image"],
+  picture: ["image"], pictures: ["image"],
   pdf: ["pdf"], pdfs: ["pdf"],
-  doc: ["doc"], docs: ["doc"], document: ["pdf", "doc"], documents: ["pdf", "doc"],
-  video: ["video"], videos: ["video"],
-  audio: ["audio"], sound: ["audio"], recording: ["audio"], recordings: ["audio"], music: ["audio"],
+  doc: ["doc"], docs: ["doc"], document: ["doc"], documents: ["doc"], note: ["doc"], notes: ["doc"], text: ["doc"],
+  video: ["video"], videos: ["video"], movie: ["video"], clip: ["video"],
+  audio: ["audio"], sound: ["audio"], recording: ["audio"], recordings: ["audio"],
+  music: ["audio"], voice: ["audio"], podcast: ["audio"],
   app: ["app"], apps: ["app"],
   setting: ["setting"], settings: ["setting"],
-  code: ["code"],
+  code: ["code"], source: ["code"], src: ["code"],
 };
 
 const SORT_ALIASES = {
   relevance: "relevance", best: "relevance", match: "relevance",
-  newest: "newest", recent: "newest", latest: "newest",
+  newest: "newest", recent: "newest", latest: "newest", date: "newest",
   oldest: "oldest",
   largest: "largest", biggest: "largest", size: "largest",
   smallest: "smallest",
   name: "name", az: "name", alpha: "name",
 };
+
+function unquoteOperatorValue(value) {
+  let s = String(value ?? "");
+  if (s.startsWith('"')) {
+    s = s.slice(1);
+    if (s.endsWith('"')) s = s.slice(0, -1);
+  } else if (s.startsWith("'")) {
+    s = s.slice(1);
+    if (s.endsWith("'")) s = s.slice(0, -1);
+  }
+  return s.trim();
+}
+
+/// Parses a human file size (`10mb`, `500kb`, `1.5gb`, `1024`) to bytes, matching `ParsedQuery.parseSize`.
+function parseSizeValue(value) {
+  const low = String(value ?? "").trim().toLowerCase();
+  if (!low) return null;
+  const m = low.match(/^(\d+(?:\.\d*)?|\.\d+)([a-z]*)$/);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num < 0) return null;
+  const unit = m[2];
+  const mult = (unit === "" || unit === "b") ? 1
+    : (unit === "k" || unit === "kb" || unit === "kib") ? 1024
+    : (unit === "m" || unit === "mb" || unit === "mib") ? 1024 * 1024
+    : (unit === "g" || unit === "gb" || unit === "gib") ? 1024 * 1024 * 1024
+    : (unit === "t" || unit === "tb" || unit === "tib") ? 1024 * 1024 * 1024 * 1024
+    : null;
+  if (mult == null) return null;
+  const bytes = num * mult;
+  if (!Number.isFinite(bytes) || bytes > Number.MAX_SAFE_INTEGER / 2) return null;
+  return Math.round(bytes);
+}
+
+/// Applies `size:<spec>` (`>10mb`, `>=10mb`, `<1mb`, `<=1mb`, `1mb..10mb`, `10mb`) to `{ minSize, maxSize }`.
+function applySizeOperator(value, stateObj) {
+  const v = String(value ?? "").trim();
+  if (!v) return false;
+  const dots = v.indexOf("..");
+  if (dots >= 0) {
+    const loStr = v.slice(0, dots);
+    const hiStr = v.slice(dots + 2);
+    const lo = loStr ? parseSizeValue(loStr) : null;
+    const hi = hiStr ? parseSizeValue(hiStr) : null;
+    if (lo == null && hi == null) return false;
+    if (loStr && lo == null) return false;
+    if (hiStr && hi == null) return false;
+    if (lo != null) stateObj.minSize = stateObj.minSize != null ? Math.max(stateObj.minSize, lo) : lo;
+    if (hi != null) stateObj.maxSize = stateObj.maxSize != null ? Math.min(stateObj.maxSize, hi) : hi;
+    return true;
+  }
+  if (v.startsWith(">=")) {
+    const bytes = parseSizeValue(v.slice(2));
+    if (bytes == null) return false;
+    stateObj.minSize = stateObj.minSize != null ? Math.max(stateObj.minSize, bytes) : bytes;
+    return true;
+  }
+  if (v.startsWith(">")) {
+    const bytes = parseSizeValue(v.slice(1));
+    if (bytes == null) return false;
+    const bound = bytes < Number.MAX_SAFE_INTEGER ? bytes + 1 : bytes;
+    stateObj.minSize = stateObj.minSize != null ? Math.max(stateObj.minSize, bound) : bound;
+    return true;
+  }
+  if (v.startsWith("<=")) {
+    const bytes = parseSizeValue(v.slice(2));
+    if (bytes == null) return false;
+    stateObj.maxSize = stateObj.maxSize != null ? Math.min(stateObj.maxSize, bytes) : bytes;
+    return true;
+  }
+  if (v.startsWith("<")) {
+    const bytes = parseSizeValue(v.slice(1));
+    if (bytes == null) return false;
+    const bound = Math.max(0, bytes - 1);
+    stateObj.maxSize = stateObj.maxSize != null ? Math.min(stateObj.maxSize, bound) : bound;
+    return true;
+  }
+  const bytes = parseSizeValue(v);
+  if (bytes == null) return false;
+  stateObj.minSize = stateObj.minSize != null ? Math.max(stateObj.minSize, bytes) : bytes;
+  return true;
+}
 
 function parseDateOperatorValue(value, now = new Date(), endOfDay = false) {
   const raw = String(value || "").trim().toLowerCase();
@@ -538,107 +708,183 @@ function inferFilterKeyFromKinds(kinds) {
   return null;
 }
 
-/// Parses inline search operators (`ext:`, `in:`, `after:`, `before:`, `kind:`, `sort:`, `code:`) out of a query string
-/// for both Panel and Search Window. Unknown `foo:bar` tokens, URLs, and drive paths are left untouched in `cleanQuery`.
+/// Parses inline search operators (`ext:`, `-ext:`, `in:`, `-in:`, `folder:`, `-folder:`, `kind:`, `-kind:`, `type:`,
+/// `-type:`, `after:`, `before:`, `larger:`, `smaller:`, `size:`, `sort:`, `code:`) plus `"exact phrase"`, `-word`, and
+/// `-"excluded phrase"`. Quoted phrases & word exclusions remain in `cleanQuery` for `search-service`, while structured
+/// filter operators are extracted into `filter`. Unknown `foo:bar` tokens, URLs, and drive paths remain untouched.
 function parseQueryOperators(raw, roots = [], now = new Date()) {
   const input = String(raw ?? "");
-  let working = input.trim();
+  const queue = splitQueryTokens(input);
   let isCode = false;
-  if (/^code:/i.test(working)) {
-    isCode = true;
-    working = working.slice(5).trim();
-  }
   const exts = new Set();
+  const excludedExts = new Set();
   const kinds = new Set();
+  const excludedKinds = new Set();
   let folder = null;
+  const excludedFolders = [];
   let modifiedAfter = null;
   let modifiedBefore = null;
+  const sizeState = { minSize: null, maxSize: null };
   let sort = null;
   let hasOperators = false;
+  const phrases = [];
+  const excludedTerms = [];
+  const excludedPhrases = [];
   const tokens = [];
   const kept = [];
 
-  // Tokenize preserving quoted values like in:"My Photos" or bare quoted phrases.
-  const tokenRe = /(?:([a-zA-Z]+):(?:"([^"]*)"|'([^']*)'|(\S*))|("[^"]*"|'[^']*'|\S+))/g;
-  let match;
-  while ((match = tokenRe.exec(working)) !== null) {
-    const [full, rawKey, dqVal, sqVal, bareVal] = match;
-    if (!rawKey) {
+  for (let i = 0; i < queue.length; i += 1) {
+    const { text: full, start, end } = queue[i];
+
+    // Bare "code:" toggles code search mode.
+    if (full.toLowerCase() === "code:") {
+      isCode = true;
+      tokens.push({ key: "code", value: "", start, end });
+      continue;
+    }
+
+    // Positive quoted phrase: `"exact phrase"` (keep in `cleanQuery` for server-side FTS5 matching).
+    if (full.startsWith('"')) {
+      const inner = unquoteOperatorValue(full);
+      if (inner) phrases.push(inner);
       kept.push(full);
       continue;
     }
-    const key = rawKey.toLowerCase();
-    const val = (dqVal ?? sqVal ?? bareVal ?? "").trim();
-    const start = match.index;
-    const end = match.index + full.length;
 
-    if (key === "code") {
-      if (!val || val.toLowerCase() === "true" || val === "1") {
-        isCode = true;
-        tokens.push({ key, value: val, start, end });
-        continue;
-      }
-      // `code:retry` inline fallback
-      isCode = true;
-      kept.push(val);
-      tokens.push({ key, value: val, start, end });
+    // Negated quoted phrase: `-"excluded phrase"` (keep in `cleanQuery` for server-side exclusion).
+    if (full.startsWith('-"')) {
+      const inner = unquoteOperatorValue(full.slice(1));
+      if (inner) excludedPhrases.push(inner);
+      kept.push(full);
       continue;
     }
-    if (key === "ext" && val) {
-      const parts = val.split(",").map((s) => s.trim().replace(/^\.+/, "").toLowerCase()).filter((s) => /^[a-z0-9_+.-]+$/.test(s));
-      if (parts.length) {
-        parts.forEach((p) => exts.add(p));
+
+    const colon = full.indexOf(":");
+    if (colon < 0) {
+      // Bare `-word` exclusion (single `-`, not `--`, must contain a letter so `-5` / `->` stay untouched).
+      if (full.startsWith("-") && !full.startsWith("--") && full.length > 1) {
+        const body = full.slice(1);
+        if (/\p{L}/u.test(body)) excludedTerms.push(body);
+      }
+      kept.push(full);
+      continue;
+    }
+
+    const rawKey = full.slice(0, colon);
+    const negated = rawKey.startsWith("-");
+    const key = (negated ? rawKey.slice(1) : rawKey).toLowerCase();
+    const rawVal = full.slice(colon + 1);
+    const val = unquoteOperatorValue(rawVal);
+
+    if (!negated && key === "code") {
+      const lowVal = val.toLowerCase();
+      if (!val || lowVal === "true" || lowVal === "1" || lowVal === "yes") {
+        isCode = true;
+        tokens.push({ key: "code", value: val, start, end });
+        continue;
+      }
+      if (lowVal === "false" || lowVal === "0" || lowVal === "no") {
+        isCode = false;
+        tokens.push({ key: "code", value: val, start, end });
+        continue;
+      }
+      isCode = true;
+      tokens.push({ key: "code", value: val, start, end });
+      queue.splice(i + 1, 0, { text: rawVal, start: start + colon + 1, end });
+      continue;
+    }
+
+    if (!val) {
+      kept.push(full);
+      continue;
+    }
+
+    if (key === "ext") {
+      const parts = val.split(",").map((s) => s.trim().replace(/^\.+/, "").toLowerCase());
+      if (parts.length && parts.every((s) => /^[a-z0-9_+#-]+$/.test(s))) {
+        const target = negated ? excludedExts : exts;
+        parts.forEach((p) => target.add(p));
         hasOperators = true;
-        tokens.push({ key, value: val, start, end });
+        tokens.push({ key: negated ? "-ext" : "ext", value: val, start, end });
         continue;
       }
     }
-    if ((key === "kind" || key === "type") && val) {
+    if (key === "kind" || key === "type") {
       const parts = val.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-      let matchedAny = false;
-      for (const p of parts) {
-        if (Object.hasOwn(KIND_ALIASES, p)) {
-          matchedAny = true;
+      if (parts.length && parts.every((p) => Object.hasOwn(KIND_ALIASES, p))) {
+        for (const p of parts) {
           for (const k of KIND_ALIASES[p]) {
-            if (k === "code") isCode = true;
-            else kinds.add(k);
+            if (negated) {
+              if (k !== "code") excludedKinds.add(k);
+            } else if (k === "code") {
+              isCode = true;
+            } else {
+              kinds.add(k);
+            }
           }
         }
-      }
-      if (matchedAny) {
         hasOperators = true;
-        tokens.push({ key: "kind", value: val, start, end });
+        tokens.push({ key: negated ? "-kind" : "kind", value: val, start, end });
         continue;
       }
     }
-    if ((key === "in" || key === "folder") && val) {
+    if (key === "in" || key === "folder") {
       const resolved = resolveFolderOperator(val, roots);
       if (resolved) {
-        folder = resolved;
+        if (negated) {
+          if (!excludedFolders.includes(resolved)) excludedFolders.push(resolved);
+        } else {
+          folder = resolved;
+        }
         hasOperators = true;
-        tokens.push({ key: "in", value: val, start, end });
+        tokens.push({ key: negated ? "-in" : "in", value: val, start, end });
         continue;
       }
     }
-    if ((key === "after" || key === "since") && val) {
+    if (!negated && (key === "after" || key === "since")) {
       const ts = parseDateOperatorValue(val, now, false);
       if (ts != null) {
-        modifiedAfter = ts;
+        modifiedAfter = modifiedAfter != null ? Math.max(modifiedAfter, ts) : ts;
         hasOperators = true;
         tokens.push({ key: "after", value: val, start, end });
         continue;
       }
     }
-    if ((key === "before" || key === "until") && val) {
+    if (!negated && (key === "before" || key === "until")) {
       const ts = parseDateOperatorValue(val, now, true);
       if (ts != null) {
-        modifiedBefore = ts;
+        modifiedBefore = modifiedBefore != null ? Math.min(modifiedBefore, ts) : ts;
         hasOperators = true;
         tokens.push({ key: "before", value: val, start, end });
         continue;
       }
     }
-    if (key === "sort" && val && Object.hasOwn(SORT_ALIASES, val.toLowerCase())) {
+    if (!negated && key === "larger") {
+      const bytes = parseSizeValue(val);
+      if (bytes != null) {
+        sizeState.minSize = sizeState.minSize != null ? Math.max(sizeState.minSize, bytes) : bytes;
+        hasOperators = true;
+        tokens.push({ key: "larger", value: val, start, end });
+        continue;
+      }
+    }
+    if (!negated && key === "smaller") {
+      const bytes = parseSizeValue(val);
+      if (bytes != null) {
+        sizeState.maxSize = sizeState.maxSize != null ? Math.min(sizeState.maxSize, bytes) : bytes;
+        hasOperators = true;
+        tokens.push({ key: "smaller", value: val, start, end });
+        continue;
+      }
+    }
+    if (!negated && key === "size") {
+      if (applySizeOperator(val, sizeState)) {
+        hasOperators = true;
+        tokens.push({ key: "size", value: val, start, end });
+        continue;
+      }
+    }
+    if (!negated && key === "sort" && Object.hasOwn(SORT_ALIASES, val.toLowerCase())) {
       sort = SORT_ALIASES[val.toLowerCase()];
       hasOperators = true;
       tokens.push({ key, value: val, start, end });
@@ -648,13 +894,21 @@ function parseQueryOperators(raw, roots = [], now = new Date()) {
   }
 
   const kindsArr = kinds.size ? [...kinds] : null;
+  const excludedKindsArr = excludedKinds.size ? [...excludedKinds] : null;
   const extArr = exts.size ? [...exts] : null;
+  const excludedExtArr = excludedExts.size ? [...excludedExts] : null;
+  const excludedFoldersArr = excludedFolders.length ? excludedFolders : null;
   const filter = {
     kinds: kindsArr,
+    excluded_kinds: excludedKindsArr,
     ext: extArr,
+    excluded_ext: excludedExtArr,
     folder,
+    excluded_folders: excludedFoldersArr,
     modified_after: modifiedAfter,
     modified_before: modifiedBefore,
+    min_size: sizeState.minSize,
+    max_size: sizeState.maxSize,
   };
   return {
     raw: input,
@@ -663,8 +917,15 @@ function parseQueryOperators(raw, roots = [], now = new Date()) {
     filter,
     filterKey: isCode ? "code" : inferFilterKeyFromKinds(kindsArr),
     sort,
+    phrases,
+    excluded_terms: excludedTerms,
+    excluded_phrases: excludedPhrases,
     hasOperators,
-    hasNonKindFilter: Boolean(extArr || folder || modifiedAfter != null || modifiedBefore != null),
+    hasNonKindFilter: Boolean(
+      extArr || excludedExtArr || excludedKindsArr || folder || excludedFoldersArr
+      || modifiedAfter != null || modifiedBefore != null
+      || sizeState.minSize != null || sizeState.maxSize != null,
+    ),
     tokens,
   };
 }
@@ -677,9 +938,13 @@ function operatorSuggestions(value, cursorPos, roots = [], hasCode = false) {
   const start = before.search(/(?:^|\s)([^\s]*)$/);
   const tokenStart = start < 0 ? 0 : (/\s/.test(before[start]) ? start + 1 : start);
   const token = before.slice(tokenStart);
+  if (token.startsWith('"') || token.startsWith('-"')) return null;
   const colon = token.indexOf(":");
   if (colon <= 0) return null;
-  const key = token.slice(0, colon).toLowerCase();
+  const rawKey = token.slice(0, colon);
+  const isNegated = rawKey.startsWith("-");
+  const key = (isNegated ? rawKey.slice(1) : rawKey).toLowerCase();
+  const prefix = isNegated ? `-${key}` : key;
   const partial = token.slice(colon + 1).replace(/^["']/, "").toLowerCase();
   const end = pos;
 
@@ -690,7 +955,7 @@ function operatorSuggestions(value, cursorPos, roots = [], hasCode = false) {
       { value: "image", detail: "Images & photos" },
       { value: "pdf", detail: "PDF files" },
       { value: "doc", detail: "Text & office documents" },
-      { value: "documents", detail: "PDFs and documents" },
+      { value: "documents", detail: "Text & office documents" },
       { value: "video", detail: "Videos" },
       { value: "audio", detail: "Audio & recordings" },
       ...(hasCode ? [{ value: "code", detail: "Code repositories" }] : []),
@@ -720,7 +985,7 @@ function operatorSuggestions(value, cursorPos, roots = [], hasCode = false) {
       const quoted = /\s/.test(name) ? `"${name}"` : name;
       return { value: quoted, matchText: name.toLowerCase(), detail: folderOf({ path: root + "/x", kind: "doc" }) || root };
     });
-  } else if (key === "after" || key === "since" || key === "before" || key === "until") {
+  } else if (!isNegated && (key === "after" || key === "since" || key === "before" || key === "until")) {
     candidates = [
       { value: "today", detail: "Today" },
       { value: "yesterday", detail: "Since yesterday" },
@@ -728,7 +993,24 @@ function operatorSuggestions(value, cursorPos, roots = [], hasCode = false) {
       { value: "30d", detail: "Past 30 days" },
       { value: "1y", detail: "Past year" },
     ];
-  } else if (key === "sort") {
+  } else if (!isNegated && (key === "larger" || key === "smaller")) {
+    candidates = [
+      { value: "100kb", detail: "100 KB" },
+      { value: "1mb", detail: "1 MB" },
+      { value: "10mb", detail: "10 MB" },
+      { value: "50mb", detail: "50 MB" },
+      { value: "100mb", detail: "100 MB" },
+      { value: "1gb", detail: "1 GB" },
+    ];
+  } else if (!isNegated && key === "size") {
+    candidates = [
+      { value: ">10mb", detail: "Larger than 10 MB" },
+      { value: ">100mb", detail: "Larger than 100 MB" },
+      { value: "<1mb", detail: "Smaller than 1 MB" },
+      { value: "<100kb", detail: "Smaller than 100 KB" },
+      { value: "1mb..10mb", detail: "Between 1 MB and 10 MB" },
+    ];
+  } else if (!isNegated && key === "sort") {
     candidates = [
       { value: "relevance", detail: "Best match" },
       { value: "newest", detail: "Most recently modified" },
@@ -744,12 +1026,12 @@ function operatorSuggestions(value, cursorPos, roots = [], hasCode = false) {
     .filter((c) => !partial || (c.matchText || c.value.toLowerCase()).includes(partial))
     .slice(0, 7)
     .map((c) => ({
-      insert: `${key}:${c.value} `,
-      label: `${key}:${c.value}`,
+      insert: `${prefix}:${c.value} `,
+      label: `${prefix}:${c.value}`,
       detail: c.detail,
     }));
   if (!items.length) return null;
-  return { start: tokenStart, end, key, items };
+  return { start: tokenStart, end, key: prefix, items };
 }
 
 /// Extracts total & breakdown timing from a search-service reply (`ms: { embed, search }`).

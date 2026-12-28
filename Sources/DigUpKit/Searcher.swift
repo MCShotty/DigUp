@@ -21,10 +21,15 @@ public struct SearchHit: Sendable {
     /// Code: the line to open at, in the stretch (`loc`…`locEnd`): where the name looked up is defined, or the first
     /// line with the query's words. Nil: the stretch's first line.
     public var focus: Double? = nil
+    /// Number of near-duplicate or burst-photo hits folded behind this representative hit.
+    public let duplicateCount: Int
+    /// File paths of near-duplicate or burst-photo hits folded behind this representative hit.
+    public let duplicatePaths: [String]
 
     public init(path: String, kind: FileKind, score: Double, z: Double?, cosine: Double?, keywordRank: Int?,
                 segment: SegmentKind, segmentID: Int64, loc: Double?, locEnd: Double?, excerpt: String?,
-                modified: Double, size: Int64, info: [String: String], focus: Double? = nil) {
+                modified: Double, size: Int64, info: [String: String], focus: Double? = nil,
+                duplicateCount: Int = 0, duplicatePaths: [String] = []) {
         self.path = path
         self.kind = kind
         self.score = score
@@ -40,6 +45,8 @@ public struct SearchHit: Sendable {
         self.size = size
         self.info = info
         self.focus = focus
+        self.duplicateCount = duplicateCount
+        self.duplicatePaths = duplicatePaths
     }
 }
 
@@ -392,23 +399,46 @@ public struct ParsedQuery: Sendable, Equatable {
     public let text: String              // cleaned semantic/keyword text (operators stripped before embed)
     public let filter: SearchFilter
     public let sort: SearchSort?         // optional inline `sort:newest|oldest|largest|smallest|name`
+    public var phrases: [String] = []
+    public var excludedTerms: [String] = []
+    public var excludedPhrases: [String] = []
 
-    public init(raw: String, isCode: Bool, text: String, filter: SearchFilter, sort: SearchSort?) {
+    public var hasExclusions: Bool {
+        !excludedTerms.isEmpty || !excludedPhrases.isEmpty
+            || !filter.excludedKinds.isEmpty
+            || !filter.excludedExtensions.isEmpty
+            || !filter.excludedFolders.isEmpty
+    }
+
+    public init(raw: String, isCode: Bool, text: String, filter: SearchFilter, sort: SearchSort?,
+                phrases: [String] = [], excludedTerms: [String] = [], excludedPhrases: [String] = []) {
         self.raw = raw
         self.isCode = isCode
         self.text = text
         self.filter = filter
         self.sort = sort
+        self.phrases = phrases
+        self.excludedTerms = excludedTerms
+        self.excludedPhrases = excludedPhrases
+    }
+
+    static func phraseTokens(_ phrase: String) -> [String] {
+        SearchText.normalized(phrase).lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty && SearchText.hasBaseScalar($0) }
     }
 
     /// Parses `code:`, `kind:`/`type:`, `ext:`, `in:`/`folder:`, `after:`/`before:` (ISO + today/yesterday/7d/30d/1y),
-    /// `larger:`/`smaller:`/`size:>10mb`, `sort:`, plus `-ext:`/`-in:`/`-kind:` negations. Preserves Windows `C:\`
-    /// paths and times like `9:41`.
+    /// `larger:`/`smaller:`/`size:>10mb`, `sort:`, `"exact phrase"`, `-word`, `-"excluded phrase"`, plus
+    /// `-ext:`/`-in:`/`-kind:` negations. Preserves Windows `C:\` paths and times like `9:41`.
     public static func parse(_ raw: String, now: Date = Date()) -> ParsedQuery {
         var tokens = splitTokens(raw)
         var isCode = false
         var filter = SearchFilter()
         var sort: SearchSort?
+        var phrases: [String] = []
+        var excludedTerms: [String] = []
+        var excludedPhrases: [String] = []
         var remaining: [String] = []
 
         var index = 0
@@ -422,8 +452,59 @@ public struct ParsedQuery: Sendable, Equatable {
                 continue
             }
 
-            // A quoted phrase like `"foo:bar"` is literal search text, never an operator.
-            guard !token.hasPrefix("\""), let colon = token.firstIndex(of: ":") else {
+            // Positive quoted phrase `"exact phrase"`: preserve internal stopwords and embed clean unquoted prose.
+            if token.hasPrefix("\"") {
+                let inner = unquote(token)
+                if !inner.isEmpty {
+                    if !phraseTokens(inner).isEmpty && !phrases.contains(inner) {
+                        phrases.append(inner)
+                    }
+                    remaining.append(inner)
+                }
+                continue
+            }
+
+            // Negated quoted phrase `-"excluded phrase"`: exclude at file level and omit from embedding text.
+            if token.hasPrefix("-\"") {
+                let inner = unquote(String(token.dropFirst()))
+                if !inner.isEmpty {
+                    if !phraseTokens(inner).isEmpty {
+                        if !excludedPhrases.contains(inner) {
+                            excludedPhrases.append(inner)
+                        }
+                    } else {
+                        remaining.append(token)
+                    }
+                }
+                continue
+            }
+
+            // Bare negated word `-word` (single leading `-`, not `--`, no `:`, body has a letter so `-5`/`->`/`-` stay literal).
+            if !token.contains(":") {
+                if token.hasPrefix("-"), !token.hasPrefix("--") {
+                    let body = String(token.dropFirst())
+                    if body.contains(where: \.isLetter) {
+                        let normWords = phraseTokens(body)
+                        if normWords.count == 1 {
+                            if !excludedTerms.contains(normWords[0]) {
+                                excludedTerms.append(normWords[0])
+                            }
+                            continue
+                        } else if normWords.count > 1 {
+                            let phrase = normWords.joined(separator: " ")
+                            if !excludedPhrases.contains(phrase) {
+                                excludedPhrases.append(phrase)
+                            }
+                            continue
+                        }
+                    }
+                }
+                remaining.append(token)
+                continue
+            }
+
+            // A quoted phrase like `"foo:bar"` or `-"foo:bar"` is already handled above, never an operator.
+            guard !token.hasPrefix("\""), !token.hasPrefix("-\""), let colon = token.firstIndex(of: ":") else {
                 remaining.append(token)
                 continue
             }
@@ -540,7 +621,8 @@ public struct ParsedQuery: Sendable, Equatable {
         }
 
         let cleanText = remaining.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return ParsedQuery(raw: raw, isCode: isCode, text: cleanText, filter: filter, sort: sort)
+        return ParsedQuery(raw: raw, isCode: isCode, text: cleanText, filter: filter, sort: sort,
+                           phrases: phrases, excludedTerms: excludedTerms, excludedPhrases: excludedPhrases)
     }
 
     private static func splitTokens(_ raw: String) -> [String] {
@@ -805,12 +887,43 @@ public final class Searcher {
     private struct WordMatch {
         let file: Int64
         let segment: Int64
+        let bm25: Double
+        let segKind: SegmentKind
+        let matchedAllInOneSegment: Bool
     }
 
     private struct SemanticBest {
-        let z: Double
-        let cosine: Double
-        let row: Int
+        var z: Double
+        var z2: Double
+        var z3: Double
+        var cosine: Double
+        var row: Int
+        var segCount: Int
+    }
+
+    private struct ScaleStats {
+        let effectiveScaleCount: Int
+        let loc0: Double
+        let loc1: Double
+        let loc2: Double
+        let loc3: Double
+        let center: Double
+        let deviation: Double
+
+        @inline(__always)
+        func z(score raw: Float, modality: Modality) -> Double {
+            guard raw.isFinite else { return -.infinity }
+            let loc: Double = switch modality {
+            case .none: loc0
+            case .text: loc1
+            case .image: loc2
+            case .audio: loc3
+            }
+            let diff = Double(raw) - loc
+            guard diff.isFinite else { return -.infinity }
+            let val = (diff - center) / deviation
+            return val.isFinite ? val : -.infinity
+        }
     }
 
     let store: IndexStore
@@ -824,6 +937,7 @@ public final class Searcher {
     private var segmentToRow: [Int64: Int] = [:]
     private var fileMeta: [Int64: FileMeta] = [:]
     private var scoreBuffer: [Float] = []
+    private var scratchBuffer: [Float] = []
     private var loadedFilesVersion: DBVersion?
     private var loadedVectorsVersion: DBVersion?
     public private(set) var vectorSource: String?
@@ -909,11 +1023,13 @@ public final class Searcher {
             newSegmentToRow.reserveCapacity(rows)
             let rowBytes = Vectors.dimension * MemoryLayout<Float16>.stride
             let modalityLookup: [Modality] = [.none, .text, .image, .audio]
+            var frameScaleCount: [Int64: Int] = [:]
+            var audioScaleCount: [Int64: Int] = [:]
             try store.db.query("""
                 SELECT id, file,
                        CASE modality WHEN 'text' THEN 1 WHEN 'image' THEN 2 WHEN 'audio' THEN 3 ELSE 0 END,
                        vec,
-                       CASE WHEN kind = 'chunk' THEN 1 ELSE 0 END,
+                       CASE kind WHEN 'chunk' THEN 1 WHEN 'frame' THEN 2 WHEN 'audio' THEN 3 ELSE 0 END,
                        loc
                 FROM segments
                 WHERE modality != 'none' AND vec IS NOT NULL
@@ -933,15 +1049,35 @@ public final class Searcher {
                 newRowModality.append(modality)
                 newRowFileKind.append(meta.kind)
                 newSegmentToRow[segID] = rowIndex
-                // Past the first step of a long PDF (its pages) or document (its chunks).
-                let isChunk = row.int(4) == 1
+                // Past the first step of a long PDF (its pages), document (its chunks), video frames (20), or audio (15).
+                let kindCode = Int(row.int(4))
+                let isChunk = kindCode == 1
                 let rawLoc = row.isNull(5) ? 0.0 : row.double(5)
                 let place: Int = if rawLoc.isFinite {
                     Int(min(Double(Int.max / 2), max(Double(Int.min / 2), rawLoc)))
                 } else { 0 }
-                let later = meta.kind == .pdf
-                    ? !isChunk && bigPDFs.contains(fileID) && place > steps.pdfStep
-                    : isChunk && place > steps.docStep
+                let later: Bool
+                if kindCode == 2 {
+                    let seen = frameScaleCount[fileID, default: 0]
+                    if seen >= 20 {
+                        later = true
+                    } else {
+                        frameScaleCount[fileID] = seen + 1
+                        later = false
+                    }
+                } else if kindCode == 3 {
+                    let seen = audioScaleCount[fileID, default: 0]
+                    if seen >= 15 {
+                        later = true
+                    } else {
+                        audioScaleCount[fileID] = seen + 1
+                        later = false
+                    }
+                } else if meta.kind == .pdf {
+                    later = !isChunk && bigPDFs.contains(fileID) && place > steps.pdfStep
+                } else {
+                    later = isChunk && place > steps.docStep
+                }
                 newRowSetsScale.append(!later)
             }
             if !newRowFile.isEmpty {
@@ -973,6 +1109,7 @@ public final class Searcher {
         rowSetsScale = []
         segmentToRow = [:]
         scoreBuffer = []
+        scratchBuffer = []
         loadedVectorsVersion = nil
         vectorsLoaded = false
     }
@@ -1012,11 +1149,13 @@ public final class Searcher {
 
     public func search(_ text: String, queryVector: [Float]?, kinds: Set<FileKind>? = nil, limit: Int = 20,
                        zGate: Double = 2.0, wordWeight: Double? = nil, prefixLast: Bool = false,
-                       queryVectorSource: String? = nil) throws -> [SearchHit] {
+                       queryVectorSource: String? = nil, usageBoosts: [String: Double] = [:],
+                       foldDuplicates: Bool = true, reranker: (any SearchReranker)? = nil) throws -> [SearchHit] {
         try runSearch(text, queryVector: queryVector, filter: SearchFilter(kinds: kinds), sort: .relevance,
                       limit: limit, zGate: zGate, wordWeight: wordWeight, prefixLast: prefixLast,
                       queryVectorSource: queryVectorSource, pathFilter: nil, parseInline: false,
-                      allowFilterBrowse: false, computeAllKindCounts: false).hits
+                      allowFilterBrowse: false, computeAllKindCounts: false, usageBoosts: usageBoosts,
+                      foldDuplicates: foldDuplicates, reranker: reranker).hits
     }
 
     /// Structured hybrid search returning hits, strong count, total gated matches, per-kind facet counts
@@ -1031,12 +1170,18 @@ public final class Searcher {
         wordWeight: Double? = nil,
         prefixLast: Bool = false,
         queryVectorSource: String? = nil,
-        pathFilter: ((String) -> Bool)? = nil
+        pathFilter: ((String) -> Bool)? = nil,
+        parseInline: Bool = true,
+        allowFilterBrowse: Bool = true,
+        usageBoosts: [String: Double] = [:],
+        foldDuplicates: Bool = true,
+        reranker: (any SearchReranker)? = nil
     ) throws -> SearchResponse {
         try runSearch(text, queryVector: queryVector, filter: filter, sort: sort, limit: limit,
                       zGate: zGate, wordWeight: wordWeight, prefixLast: prefixLast,
-                      queryVectorSource: queryVectorSource, pathFilter: pathFilter, parseInline: true,
-                      allowFilterBrowse: true, computeAllKindCounts: true)
+                      queryVectorSource: queryVectorSource, pathFilter: pathFilter, parseInline: parseInline,
+                      allowFilterBrowse: allowFilterBrowse, computeAllKindCounts: true, usageBoosts: usageBoosts,
+                      foldDuplicates: foldDuplicates, reranker: reranker)
     }
 
     /// Dequantizes one segment's vector from resident `VectorStorage` (or SQLite fallback).
@@ -1186,15 +1331,39 @@ public final class Searcher {
                                    parsedQuery: parsed, usedMeaning: true), sourceInfo)
         }
 
-        // Score all resident vectors against each source vector, keeping element-wise max standardized `z` per file.
+        // Score all resident vectors against each source vector, keeping per-query best so z2/z3/segCount never mix.
         var best: [Int64: SemanticBest] = [:]
         var isSmallCorpus = false
         if !rowFile.isEmpty {
-            for qv in queryVectors {
-                let effectiveScale = scoreAndAccumulateBest(query: qv, into: &best,
-                                                            excludingFile: excludeSourceFile ? finalFileID : nil,
-                                                            kindsRestriction: nil)
-                if effectiveScale < Self.smallCorpusVectors { isSmallCorpus = true }
+            if queryVectors.count == 1 {
+                let stats = scoreAndAccumulateBest(query: queryVectors[0], into: &best,
+                                                   excludingFile: excludeSourceFile ? finalFileID : nil,
+                                                   kindsRestriction: nil)
+                if stats.effectiveScaleCount < Self.smallCorpusVectors { isSmallCorpus = true }
+            } else {
+                var perQueryResults: [[Int64: SemanticBest]] = []
+                perQueryResults.reserveCapacity(queryVectors.count)
+                for qv in queryVectors {
+                    var passBest: [Int64: SemanticBest] = [:]
+                    let stats = scoreAndAccumulateBest(query: qv, into: &passBest,
+                                                       excludingFile: excludeSourceFile ? finalFileID : nil,
+                                                       kindsRestriction: nil)
+                    if stats.effectiveScaleCount < Self.smallCorpusVectors { isSmallCorpus = true }
+                    perQueryResults.append(passBest)
+                }
+                for passBest in perQueryResults {
+                    for (file, candidate) in passBest {
+                        if let existing = best[file] {
+                            let candScore = Self.semanticContribution(candidate, isSmallCorpus: isSmallCorpus, zGate: zGate)
+                            let existScore = Self.semanticContribution(existing, isSmallCorpus: isSmallCorpus, zGate: zGate)
+                            if candScore > existScore || (candScore == existScore && candidate.z > existing.z) {
+                                best[file] = candidate
+                            }
+                        } else {
+                            best[file] = candidate
+                        }
+                    }
+                }
             }
         }
 
@@ -1204,7 +1373,7 @@ public final class Searcher {
 
         var scored: [Int64: Double] = [:]
         for (file, entry) in best where meaningAdmitted(entry) {
-            let score = Self.semanticContribution(entry, isSmallCorpus: isSmallCorpus)
+            let score = Self.semanticContribution(entry, isSmallCorpus: isSmallCorpus, zGate: zGate)
             guard score.isFinite else { continue }
             scored[file] = score
         }
@@ -1216,6 +1385,7 @@ public final class Searcher {
                 words: [],
                 patterns: [],
                 terms: [],
+                snippetTerms: [],
                 prefixTerms: [],
                 identifier: nil,
                 identifierPhrase: nil,
@@ -1228,6 +1398,13 @@ public final class Searcher {
                 usedMeaning: true,
                 isFilterBrowse: false,
                 computeAllKindCounts: true,
+                isSmallCorpus: isSmallCorpus,
+                scaleStats: nil,
+                lookup: false,
+                defCache: [:],
+                defCheckedFiles: [],
+                foldDuplicates: false,
+                reranker: nil,
                 pathFilter: pathFilter
             )
         }
@@ -1249,7 +1426,10 @@ public final class Searcher {
         pathFilter: ((String) -> Bool)?,
         parseInline: Bool,
         allowFilterBrowse: Bool,
-        computeAllKindCounts: Bool
+        computeAllKindCounts: Bool,
+        usageBoosts: [String: Double],
+        foldDuplicates: Bool,
+        reranker: (any SearchReranker)?
     ) throws -> SearchResponse {
         let parsed = parseInline
             ? ParsedQuery.parse(rawText)
@@ -1267,8 +1447,8 @@ public final class Searcher {
                                   parsedQuery: parsed, usedMeaning: false)
         }
 
-        // Filter-only browse: empty query text, no query vector provided, and at least one active filter.
-        if allowFilterBrowse && searchText.isEmpty && queryVector == nil && !effectiveFilter.isEmpty {
+        // Filter-only (or exclusion-only) browse: empty query text, no query vector, and active filter or exclusions.
+        if allowFilterBrowse && searchText.isEmpty && queryVector == nil && (!effectiveFilter.isEmpty || parsed.hasExclusions) {
             return try runFilterOnlyBrowse(filter: effectiveFilter, sort: resolvedSort, limit: limit,
                                            parsed: parsed, pathFilter: pathFilter)
         }
@@ -1304,11 +1484,13 @@ public final class Searcher {
         // When `computeAllKindCounts` is false (legacy `search`), skip disallowed kinds directly via flat `rowFileKind`.
         var best: [Int64: SemanticBest] = [:]
         var isSmallCorpus = false
+        var scaleStats: ScaleStats?
         if let query = validQuery, !rowFile.isEmpty {
             let kindsRestriction = computeAllKindCounts ? nil : effectiveFilter.kinds
-            let effectiveScale = scoreAndAccumulateBest(query: query, into: &best, excludingFile: nil,
-                                                        kindsRestriction: kindsRestriction)
-            isSmallCorpus = effectiveScale < Self.smallCorpusVectors
+            let stats = scoreAndAccumulateBest(query: query, into: &best, excludingFile: nil,
+                                               kindsRestriction: kindsRestriction)
+            scaleStats = stats
+            isSmallCorpus = stats.effectiveScaleCount < Self.smallCorpusVectors
         }
 
         let meaningAdmitted = { (entry: SemanticBest) -> Bool in
@@ -1317,11 +1499,41 @@ public final class Searcher {
 
         // Execute the entire SQLite read section (FTS5, coverage, metadata, hydration, codePlace) in ONE snapshot.
         return try store.db.readTransaction {
+            // File-level required quoted phrase intersection across ALL candidates (including semantic hits).
+            let phrasePatterns = parsed.phrases.compactMap(Self.phraseSQLPattern(for:))
+            var requiredPhraseFiles: Set<Int64>?
+            if !phrasePatterns.isEmpty {
+                var intersection: Set<Int64>?
+                for phrasePattern in phrasePatterns {
+                    var matching = Set<Int64>()
+                    try store.db.query("""
+                        SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid WHERE fts MATCH ?
+                        """, [.text(phrasePattern)]) { row in
+                        matching.insert(row.int(0))
+                    }
+                    if let current = intersection {
+                        intersection = current.intersection(matching)
+                    } else {
+                        intersection = matching
+                    }
+                    if intersection?.isEmpty == true { break }
+                }
+                requiredPhraseFiles = intersection ?? []
+                if requiredPhraseFiles?.isEmpty == true {
+                    return SearchResponse(hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
+                                          parsedQuery: parsed, usedMeaning: usedMeaning)
+                }
+            }
+
+            // File-level exclusions (`-word`, `-"excluded phrase"`): subtract from ALL candidates (including semantic).
+            let excludedFiles = try collectExcludedFiles(terms: parsed.excludedTerms, phrases: parsed.excludedPhrases)
+
             let terms = Self.terms(searchText, isCode: isCode)
             let identifier = isCode ? CodeLookup.identifier(searchText).flatMap { $0.isEmpty ? nil : $0 } : nil
             var words: [WordMatch] = []
+            var wordIndexByFile: [Int64: Int] = [:]
             var coverageCount: [Int64: Int] = [:]
-            var patterns: [String]
+            var sqlPatternItems: [(sql: String, isSimple: Bool)] = []
             var prefixTerms = Set<String>()
             var identifierPhrase: String?
 
@@ -1333,49 +1545,82 @@ public final class Searcher {
                     phrase += "*"
                 }
                 identifierPhrase = phrase
-                patterns = [phrase]
+                sqlPatternItems = [(phrase, false)]
                 if phrase.hasSuffix("*"), let last = identifier.last { prefixTerms.insert(last) }
             } else {
-                patterns = Self.patterns(terms, prefixLast: prefixLast)
-                // A word that's in no file as typed matches as the start of longer words, as the last word does while
-                // it's being typed: "grok" finds "Grok4" and "Grokipedia". Check un-prefixed 3+ char terms in one query.
-                let checkIndices = terms.indices.filter { terms[$0].count >= 3 && !patterns[$0].hasSuffix("*") }
+                let basePatterns = Self.patterns(terms, prefixLast: prefixLast)
+                var termPrefixes = basePatterns.map { $0.hasSuffix("*") }
+                // A word that's in no file's `name` or `body` as typed matches as the start of longer words, as the last
+                // word does while it's being typed: "grok" finds "Grok4" and "Grokipedia". Checking `{name body}` keeps
+                // auto-prefix active when a token only appeared in derived `extra`.
+                let checkIndices = terms.indices.filter { terms[$0].count >= 3 && !termPrefixes[$0] }
                 if !checkIndices.isEmpty {
-                    let indexedSet = try indexedPatternIndices(checkIndices.map { patterns[$0] })
+                    let indexedSet = try indexedPatternIndices(checkIndices.map { basePatterns[$0] })
                     for (offset, termIdx) in checkIndices.enumerated() where !indexedSet.contains(offset) {
-                        patterns[termIdx] += "*"
+                        termPrefixes[termIdx] = true
                     }
                 }
-                for idx in terms.indices where patterns[idx].hasSuffix("*") {
-                    prefixTerms.insert(terms[idx])
+                sqlPatternItems.reserveCapacity(terms.count + phrasePatterns.count)
+                var seenPatternSQL = Set<String>()
+                for idx in terms.indices {
+                    let item = Self.sqlPattern(for: terms[idx], prefix: termPrefixes[idx])
+                    if seenPatternSQL.insert(item.sql).inserted {
+                        sqlPatternItems.append(item)
+                    }
+                    if termPrefixes[idx] {
+                        prefixTerms.insert(terms[idx])
+                    }
+                }
+                for phrasePattern in phrasePatterns where seenPatternSQL.insert(phrasePattern).inserted {
+                    sqlPatternItems.append((phrasePattern, false))
                 }
             }
 
-            if !patterns.isEmpty {
+            let sqlPatterns = sqlPatternItems.map(\.sql)
+            if !sqlPatterns.isEmpty {
                 var seenFiles = Set<Int64>()
                 var orOnlyFiles: [Int64] = []
                 if !computeAllKindCounts || effectiveFilter.kinds == nil {
-                    _ = try collectFTSMatches(patterns: patterns, kinds: effectiveFilter.kinds, cap: 100,
-                                              words: &words, seenFiles: &seenFiles, coverageCount: &coverageCount,
+                    _ = try collectFTSMatches(patterns: sqlPatterns, kinds: effectiveFilter.kinds, cap: 100,
+                                              words: &words, wordIndexByFile: &wordIndexByFile,
+                                              seenFiles: &seenFiles, coverageCount: &coverageCount,
                                               orOnlyFiles: &orOnlyFiles)
                 } else {
-                    let unfilteredCount = try collectFTSMatches(patterns: patterns, kinds: nil, cap: 100,
-                                                                words: &words, seenFiles: &seenFiles,
+                    let unfilteredCount = try collectFTSMatches(patterns: sqlPatterns, kinds: nil, cap: 100,
+                                                                words: &words, wordIndexByFile: &wordIndexByFile,
+                                                                seenFiles: &seenFiles,
                                                                 coverageCount: &coverageCount,
                                                                 orOnlyFiles: &orOnlyFiles)
                     // Only run a second kind-filtered pass when the unfiltered top-100 saturated, so selected kinds
                     // can never be crowded out by common terms in other kinds.
                     if unfilteredCount >= 100 {
-                        _ = try collectFTSMatches(patterns: patterns, kinds: effectiveFilter.kinds, cap: 100,
-                                                  words: &words, seenFiles: &seenFiles, coverageCount: &coverageCount,
+                        _ = try collectFTSMatches(patterns: sqlPatterns, kinds: effectiveFilter.kinds, cap: 100,
+                                                  words: &words, wordIndexByFile: &wordIndexByFile,
+                                                  seenFiles: &seenFiles, coverageCount: &coverageCount,
                                                   orOnlyFiles: &orOnlyFiles)
                     }
                 }
 
-                if patterns.count > 1 && !orOnlyFiles.isEmpty {
-                    try populateCoverage(patterns: patterns, files: orOnlyFiles, into: &coverageCount)
+                if sqlPatterns.count > 1 && !orOnlyFiles.isEmpty {
+                    var seenOrOnly = Set<Int64>()
+                    let pendingCoverage = orOnlyFiles.filter { coverageCount[$0] == nil && seenOrOnly.insert($0).inserted }
+                    if !pendingCoverage.isEmpty {
+                        try populateCoverage(patterns: sqlPatterns, files: pendingCoverage, into: &coverageCount)
+                    }
                 }
             }
+
+            // Keep best keyword match ordering deterministic (all-in-one-segment first, then lowest/best BM25).
+            if words.count > 1 {
+                words.sort {
+                    if $0.matchedAllInOneSegment != $1.matchedAllInOneSegment {
+                        return $0.matchedAllInOneSegment
+                    }
+                    if $0.bm25 != $1.bm25 { return $0.bm25 < $1.bm25 }
+                    return $0.file < $1.file
+                }
+            }
+            let wordMatchByFile = Dictionary(words.map { ($0.file, $0) }, uniquingKeysWith: { first, _ in first })
 
             // A file qualifies by standing out in meaning, or by containing at least half of the query's words.
             // Score: meaning z + a bonus that grows with word coverage, + 1 for the kind the query asks for.
@@ -1395,8 +1640,70 @@ public final class Searcher {
             for (file, entry) in best where meaningAdmitted(entry) {
                 candidates.insert(file)
             }
-            for (file, matched) in coverageCount where matched * 2 >= patterns.count {
+            for (file, matched) in coverageCount where matched * 2 >= sqlPatterns.count {
                 candidates.insert(file)
+            }
+            if !excludedFiles.isEmpty {
+                candidates.subtract(excludedFiles)
+            }
+            if let requiredPhraseFiles {
+                candidates.formIntersection(requiredPhraseFiles)
+            }
+            guard !candidates.isEmpty else {
+                return SearchResponse(hits: [], strongCount: 0, totalMatches: 0, countsByKind: [:],
+                                      parsedQuery: parsed, usedMeaning: usedMeaning)
+            }
+
+            // Proximity bonus: for top <= 40 matchedAllInOneSegment multi-term non-identifier files, run one NEAR query.
+            var nearFiles = Set<Int64>()
+            if identifier == nil && sqlPatterns.count > 1 {
+                let simpleNearTerms = sqlPatternItems.filter(\.isSimple).map(\.sql)
+                if simpleNearTerms.count >= 2 {
+                    let nearCandidates = Array(words.lazy
+                        .filter { $0.matchedAllInOneSegment && candidates.contains($0.file) }
+                        .prefix(40)
+                        .map(\.file))
+                    if !nearCandidates.isEmpty {
+                        let nearQuery = "NEAR(" + simpleNearTerms.prefix(12).joined(separator: " ") + ", 8)"
+                        let fileList = nearCandidates.map(String.init).joined(separator: ",")
+                        try store.db.query("""
+                            SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid
+                            WHERE fts MATCH ? AND s.file IN (\(fileList))
+                            """, [.text(nearQuery)]) { row in
+                            nearFiles.insert(row.int(0))
+                        }
+                    }
+                }
+            }
+
+            // Code definition strength boost + cache (reused in `codeFindDefinition` so top 10 incur zero duplicate SQL).
+            var defCache: [Int64: (segment: Int64, line: Int, strength: Int)] = [:]
+            var defCheckedFiles = Set<Int64>()
+            let applyCodeDef = isCode && resolvedSort == .relevance && identifier != nil
+            if applyCodeDef, let identifier {
+                let defFiles = Array(words.lazy.filter { candidates.contains($0.file) }.prefix(40).map(\.file))
+                if !defFiles.isEmpty {
+                    defCheckedFiles = Set(defFiles)
+                    let matchPhrase = identifierPhrase ?? CodeLookup.phrase(identifier)
+                    let idList = defFiles.map(String.init).joined(separator: ",")
+                    let name = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "()", with: "")
+                    try store.db.query("""
+                        SELECT s.file, s.id, s.loc, coalesce(fts.original, fts.body)
+                        FROM fts JOIN segments s ON s.id = fts.rowid
+                        WHERE fts MATCH ? AND s.kind = 'lines' AND s.loc IS NOT NULL AND s.file IN (\(idList))
+                        ORDER BY s.file, s.loc
+                        """, [.text(matchPhrase)]) { row in
+                        let fileID = row.int(0)
+                        if let existing = defCache[fileID], existing.strength >= 2 { return }
+                        let rawLoc = row.double(2)
+                        guard rawLoc.isFinite, let text = row.text(3),
+                              let found = CodeLookup.definition(of: name, in: text, first: Int(rawLoc)) else { return }
+                        if found.strength > (defCache[fileID]?.strength ?? 0) {
+                            defCache[fileID] = (row.int(1), found.line, found.strength)
+                        }
+                    }
+                }
             }
 
             // Fetch metadata for any candidate added after `reloadFiles()` so newly indexed files are never missed.
@@ -1413,14 +1720,79 @@ public final class Searcher {
                 }
             }
 
+            let maxPos = words.reduce(0.0) { acc, wm in
+                candidates.contains(wm.file) ? max(acc, max(0.0, -wm.bm25)) : acc
+            }
+            let bm25Weight = isCode ? 0.30 : 0.40
+            let applyTestPenalty = isCode && resolvedSort == .relevance && !CodeLookup.queryHasTestIntent(terms)
+            let applyRecency = resolvedSort == .relevance && !isSmallCorpus && !isCode
+            let applyUsage = resolvedSort == .relevance && !usageBoosts.isEmpty
+            let nowTS = applyRecency ? Date().timeIntervalSince1970 : 0.0
+
+            var affinityTerms: [String] = []
+            if !terms.isEmpty {
+                affinityTerms = terms
+            } else if !parsed.phrases.isEmpty {
+                var seen = Set<String>()
+                for phrase in parsed.phrases {
+                    for token in ParsedQuery.phraseTokens(phrase) where seen.insert(token).inserted {
+                        affinityTerms.append(token)
+                    }
+                }
+            }
+
+            var snippetTerms: [String] = []
+            var seenSnippetTerm = Set<String>()
+            for term in parsed.phrases + terms where !term.isEmpty && seenSnippetTerm.insert(term.lowercased()).inserted {
+                snippetTerms.append(term)
+            }
+            let snippetOrQuery = sqlPatterns.isEmpty ? nil : sqlPatterns.joined(separator: " OR ")
+
             var scored: [Int64: Double] = [:]
             scored.reserveCapacity(candidates.count)
             for file in candidates {
-                let share = patterns.isEmpty ? 0.0 : Double(coverageCount[file] ?? 0) / Double(patterns.count)
-                let semPart = best[file].map { Self.semanticContribution($0, isSmallCorpus: isSmallCorpus) } ?? 0.0
+                let share = sqlPatterns.isEmpty ? 0.0 : Double(coverageCount[file] ?? 0) / Double(sqlPatterns.count)
+                let semPart = best[file].map { Self.semanticContribution($0, isSmallCorpus: isSmallCorpus, zGate: zGate) } ?? 0.0
                 var score = meaningWeight * semPart + wordsWeight * pow(share, 1.5)
-                let kind = fileMeta[file]?.kind ?? extraMeta[file]?.kind
-                if let kind, hinted.contains(kind) { score += 1.0 }
+                if let wm = wordMatchByFile[file] {
+                    let pos = max(0.0, -wm.bm25)
+                    let bm25Q = (pos / max(1.0, maxPos)) * (pos / (pos + 2.0))
+                    score += bm25Weight * bm25Q
+                    if sqlPatterns.count > 1 && wm.matchedAllInOneSegment {
+                        score += 0.35
+                    }
+                    if wm.segKind == .ocr && (wm.matchedAllInOneSegment || !parsed.phrases.isEmpty) {
+                        score += 0.25
+                    }
+                    if nearFiles.contains(file) {
+                        score += 0.25
+                    }
+                }
+                if let meta = fileMeta[file] ?? extraMeta[file] {
+                    if hinted.contains(meta.kind) { score += 1.0 }
+                    if share > 0 && !affinityTerms.isEmpty {
+                        let aff = Self.filenameFolderAffinity(path: meta.path, terms: affinityTerms,
+                                                              prefixTerms: prefixTerms)
+                        score += min(0.70, aff * share)
+                    }
+                    if applyCodeDef, let def = defCache[file] {
+                        if def.strength >= 2 { score += 1.20 }
+                        else if def.strength == 1 { score += 0.45 }
+                    }
+                    if applyTestPenalty && CodeLookup.isTestPath(meta.path) {
+                        score -= 0.25
+                    }
+                    if applyRecency && meta.modified > 0 && meta.modified.isFinite {
+                        let ageDays = max(0.0, (nowTS - meta.modified) / 86_400.0)
+                        score += 0.12 / (1.0 + ageDays / 180.0)
+                    }
+                    if applyUsage {
+                        let boost = usageBoosts[UsageStore.canonicalKey(meta.path)] ?? 0.0
+                        if boost.isFinite && boost > 0 {
+                            score += min(0.35, max(0.0, boost))
+                        }
+                    }
+                }
                 guard score.isFinite else { continue }
                 scored[file] = score
             }
@@ -1429,8 +1801,9 @@ public final class Searcher {
                 scored: scored,
                 best: best,
                 words: words,
-                patterns: patterns,
+                patterns: sqlPatterns,
                 terms: terms,
+                snippetTerms: snippetTerms,
                 prefixTerms: prefixTerms,
                 identifier: identifier,
                 identifierPhrase: identifierPhrase,
@@ -1443,14 +1816,22 @@ public final class Searcher {
                 usedMeaning: usedMeaning,
                 isFilterBrowse: false,
                 computeAllKindCounts: computeAllKindCounts,
+                isSmallCorpus: isSmallCorpus,
+                scaleStats: scaleStats,
+                lookup: lookup,
+                defCache: defCache,
+                defCheckedFiles: defCheckedFiles,
+                foldDuplicates: foldDuplicates,
+                reranker: reranker,
+                snippetOrQuery: snippetOrQuery,
                 extraMeta: extraMeta,
                 pathFilter: pathFilter
             )
         }
     }
 
-    /// Filter-only browse (`text.isEmpty && !filter.isEmpty`): returns matching files sorted by `sort`
-    /// (defaulting `.relevance` → `.newest`) with `strongCount = hits.count`.
+    /// Filter-only (or exclusion-only) browse (`text.isEmpty && (!filter.isEmpty || hasExclusions)`): returns matching
+    /// files sorted by `sort` (defaulting `.relevance` → `.newest`) with `strongCount = hits.count`.
     private func runFilterOnlyBrowse(
         filter: SearchFilter,
         sort: SearchSort,
@@ -1461,10 +1842,12 @@ public final class Searcher {
         try reloadFiles()
         let effectiveSort = sort == .relevance ? .newest : sort
         return try store.db.readTransaction {
+            let excludedFiles = try collectExcludedFiles(terms: parsed.excludedTerms, phrases: parsed.excludedPhrases)
             let prepared = SearchFilter.Prepared(filter)
             var scored: [Int64: Double] = [:]
             for (file, meta) in fileMeta {
                 guard meta.state != "failed" && meta.state != "skipped" else { continue }
+                if excludedFiles.contains(file) { continue }
                 if prepared.matches(path: meta.path, kind: meta.kind, ext: meta.ext,
                                     modified: meta.modified, size: meta.size, includeKinds: false) {
                     scored[file] = 1.0
@@ -1476,6 +1859,7 @@ public final class Searcher {
                 words: [],
                 patterns: [],
                 terms: [],
+                snippetTerms: [],
                 prefixTerms: [],
                 identifier: nil,
                 identifierPhrase: nil,
@@ -1488,6 +1872,14 @@ public final class Searcher {
                 usedMeaning: false,
                 isFilterBrowse: true,
                 computeAllKindCounts: true,
+                isSmallCorpus: false,
+                scaleStats: nil,
+                lookup: false,
+                defCache: [:],
+                defCheckedFiles: [],
+                foldDuplicates: false,
+                reranker: nil,
+                snippetOrQuery: nil,
                 pathFilter: pathFilter
             )
         }
@@ -1499,6 +1891,7 @@ public final class Searcher {
         words: [WordMatch],
         patterns: [String],
         terms: [String],
+        snippetTerms: [String],
         prefixTerms: Set<String>,
         identifier: [String]?,
         identifierPhrase: String?,
@@ -1511,6 +1904,14 @@ public final class Searcher {
         usedMeaning: Bool,
         isFilterBrowse: Bool,
         computeAllKindCounts: Bool,
+        isSmallCorpus: Bool,
+        scaleStats: ScaleStats?,
+        lookup: Bool,
+        defCache: [Int64: (segment: Int64, line: Int, strength: Int)],
+        defCheckedFiles: Set<Int64>,
+        foldDuplicates: Bool,
+        reranker: (any SearchReranker)?,
+        snippetOrQuery: String? = nil,
         extraMeta: [Int64: FileMeta] = [:],
         pathFilter: ((String) -> Bool)?
     ) throws -> SearchResponse {
@@ -1563,7 +1964,7 @@ public final class Searcher {
         if computeAllKindCounts && !allKindCandidates.isEmpty {
             if sort == .relevance && !isFilterBrowse {
                 let topScore = allKindCandidates.map(\.score).max() ?? 0
-                let floor = topScore > 0 ? topScore * 0.5 : -.infinity
+                let floor = Self.strongThreshold(top: topScore, isSmallCorpus: isSmallCorpus)
                 for c in allKindCandidates where c.score >= floor {
                     countsByKind[c.meta.kind, default: 0] += 1
                     strongCountedFiles.insert(c.file)
@@ -1626,14 +2027,138 @@ public final class Searcher {
 
         let wordRank = Dictionary(words.enumerated().map { ($0.element.file, ($0.offset + 1, $0.element)) },
                                   uniquingKeysWith: { first, _ in first })
-        let orQuery = patterns.isEmpty ? nil : patterns.joined(separator: " OR ")
 
-        var hits: [SearchHit] = []
-        hits.reserveCapacity(min(limit, filtered.count))
-        let batchSize = min(max(limit, 40), 500)
+        // Optional pluggable reranker over top <= min(maxCandidates, 30) relevance candidates.
+        if let reranker, !isFilterBrowse, sort == .relevance, !filtered.isEmpty {
+            let maxRerank = min(max(0, reranker.maxCandidates), 30, filtered.count)
+            if maxRerank > 0 {
+                let rerankSlice = filtered[0..<maxRerank]
+                var segByFile: [Int64: Int64] = [:]
+                for entry in rerankSlice {
+                    let semSegID = best[entry.file].flatMap { rowSegment[$0.row] }
+                    let kwSegID = wordRank[entry.file]?.1.segment
+                    if let sem = best[entry.file], meaningAdmitted(sem), let semSegID {
+                        segByFile[entry.file] = semSegID
+                    } else if let kwSegID {
+                        segByFile[entry.file] = kwSegID
+                    } else if let semSegID {
+                        segByFile[entry.file] = semSegID
+                    }
+                }
+                var segMeta: [Int64: (kind: SegmentKind, text: String)] = [:]
+                if !segByFile.isEmpty {
+                    let segIDList = Set(segByFile.values).map(String.init).joined(separator: ",")
+                    try store.db.query("""
+                        SELECT s.id, s.kind, s.excerpt, coalesce(fts.original, fts.body)
+                        FROM segments s
+                        JOIN files f ON f.id = s.file
+                        LEFT JOIN fts ON fts.rowid = s.id
+                        WHERE s.id IN (\(segIDList))
+                        """) { row in
+                        let kind = SegmentKind(rawValue: row.text(1) ?? "") ?? .name
+                        let body = row.text(3) ?? row.text(2) ?? ""
+                        let trimmed = body.count > 1500 ? String(body.prefix(1500)) : body
+                        segMeta[row.int(0)] = (kind, trimmed)
+                    }
+                }
+                var rerankInputs: [RerankCandidate] = []
+                rerankInputs.reserveCapacity(rerankSlice.count)
+                for entry in rerankSlice {
+                    guard let segID = segByFile[entry.file], let info = segMeta[segID] else { continue }
+                    let text = info.text.isEmpty ? SearchFilter.lastPathComponent(of: entry.meta.path) : info.text
+                    rerankInputs.append(RerankCandidate(
+                        fileID: entry.file,
+                        path: entry.meta.path,
+                        kind: entry.meta.kind,
+                        segmentKind: info.kind,
+                        text: text,
+                        baseScore: entry.score
+                    ))
+                }
+                if !rerankInputs.isEmpty,
+                   let returned = try? reranker.rerank(query: searchText, isCode: isCode, candidates: rerankInputs),
+                   !returned.isEmpty {
+                    let validIDs = Set(rerankInputs.map(\.fileID))
+                    var finiteScores: [Int64: Double] = [:]
+                    var lo = Double.infinity
+                    var hi = -Double.infinity
+                    for (fileID, raw) in returned where validIDs.contains(fileID) && raw.isFinite {
+                        finiteScores[fileID] = raw
+                        if raw < lo { lo = raw }
+                        if raw > hi { hi = raw }
+                    }
+                    let span = hi - lo
+                    if !finiteScores.isEmpty, span.isFinite, span > 1e-9 {
+                        var boostByFile: [Int64: Double] = [:]
+                        boostByFile.reserveCapacity(finiteScores.count)
+                        for i in 0..<maxRerank {
+                            if let raw = finiteScores[filtered[i].file] {
+                                let norm = (raw - lo) / span
+                                boostByFile[filtered[i].file] = norm
+                                filtered[i] = CandidateEntry(file: filtered[i].file,
+                                                             score: filtered[i].score + norm,
+                                                             meta: filtered[i].meta)
+                            }
+                        }
+                        filtered.sort { $0.score > $1.score || ($0.score == $1.score && $0.file < $1.file) }
+                        if computeAllKindCounts && !boostByFile.isEmpty {
+                            for i in allKindCandidates.indices {
+                                if let boost = boostByFile[allKindCandidates[i].file] {
+                                    allKindCandidates[i] = CandidateEntry(file: allKindCandidates[i].file,
+                                                                          score: allKindCandidates[i].score + boost,
+                                                                          meta: allKindCandidates[i].meta)
+                                }
+                            }
+                            countsByKind.removeAll(keepingCapacity: true)
+                            strongCountedFiles.removeAll(keepingCapacity: true)
+                            let topScore = allKindCandidates.map(\.score).max() ?? 0
+                            let floor = Self.strongThreshold(top: topScore, isSmallCorpus: isSmallCorpus)
+                            for c in allKindCandidates where c.score >= floor {
+                                countsByKind[c.meta.kind, default: 0] += 1
+                                strongCountedFiles.insert(c.file)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let shouldFold = foldDuplicates && usedMeaning && vectorsLoaded && matrix != nil
+            && sort == .relevance && !isFilterBrowse && !isCode && !isSmallCorpus
+        let poolTarget = shouldFold ? min(filtered.count, max(limit * 3, 60), 120) : 0
+        let fetchTarget = shouldFold ? max(limit, poolTarget) : limit
+
+        struct PendingHit {
+            let entry: CandidateEntry
+            let fileRow: FileRow
+            let semantic: SemanticBest?
+            let keyword: (Int, WordMatch)?
+            var segmentID: Int64
+            var segmentRow: SegmentRow
+            var focus: Double?
+            var needsCodeLineFocus: Bool
+            var forceOCRSnippetFrom: Int64?
+            var duplicateCount: Int = 0
+            var duplicatePaths: [String] = []
+            var isFoldedDuplicate: Bool = false
+        }
+
+        func dropRejected(_ item: CandidateEntry) {
+            totalMatches = max(0, totalMatches - 1)
+            if strongCountedFiles.remove(item.file) != nil {
+                let prev = countsByKind[item.meta.kind] ?? 0
+                if prev > 1 { countsByKind[item.meta.kind] = prev - 1 }
+                else { countsByKind.removeValue(forKey: item.meta.kind) }
+            }
+        }
+
+        var segmentsByID: [Int64: SegmentRow] = [:]
+        var pendingAll: [PendingHit] = []
+        pendingAll.reserveCapacity(min(fetchTarget, filtered.count))
+        let batchSize = min(max(fetchTarget, 40), 500)
         var offset = 0
 
-        while offset < filtered.count, hits.count < limit {
+        while offset < filtered.count, pendingAll.count < fetchTarget {
             let end = min(offset + batchSize, filtered.count)
             let slice = filtered[offset..<end]
             offset = end
@@ -1655,7 +2180,6 @@ public final class Searcher {
                 )
             }
 
-            var segmentsByID: [Int64: SegmentRow] = [:]
             var browsePrimarySegment: [Int64: Int64] = [:]
             if isFilterBrowse {
                 try store.db.query("""
@@ -1677,8 +2201,14 @@ public final class Searcher {
             } else {
                 var segmentIDs = Set<Int64>()
                 for item in slice {
-                    if let semantic = best[item.file] { segmentIDs.insert(rowSegment[semantic.row]) }
-                    if let keyword = wordRank[item.file] { segmentIDs.insert(keyword.1.segment) }
+                    if let semantic = best[item.file] {
+                        let id = rowSegment[semantic.row]
+                        if segmentsByID[id] == nil { segmentIDs.insert(id) }
+                    }
+                    if let keyword = wordRank[item.file] {
+                        let id = keyword.1.segment
+                        if segmentsByID[id] == nil { segmentIDs.insert(id) }
+                    }
                 }
                 if !segmentIDs.isEmpty {
                     let segIDList = segmentIDs.map(String.init).joined(separator: ",")
@@ -1693,31 +2223,9 @@ public final class Searcher {
                 }
             }
 
-            // First pass over `slice`: validate live rows + `pathFilter`, resolve `segmentID` & `codePlace`.
-            struct PendingHit {
-                let entry: CandidateEntry
-                let fileRow: FileRow
-                let semantic: SemanticBest?
-                let keyword: (Int, WordMatch)?
-                var segmentID: Int64
-                var segmentRow: SegmentRow
-                var focus: Double?
-                var needsCodeLineFocus: Bool
-            }
-            var pending: [PendingHit] = []
-            pending.reserveCapacity(min(limit - hits.count, slice.count))
-
-            func dropRejected(_ item: CandidateEntry) {
-                totalMatches = max(0, totalMatches - 1)
-                if strongCountedFiles.remove(item.file) != nil {
-                    let prev = countsByKind[item.meta.kind] ?? 0
-                    if prev > 1 { countsByKind[item.meta.kind] = prev - 1 }
-                    else { countsByKind.removeValue(forKey: item.meta.kind) }
-                }
-            }
-
+            // Validate live rows + `pathFilter`, resolve joint `segmentID` & `codePlace`.
             for item in slice {
-                guard hits.count + pending.count < limit else { break }
+                guard pendingAll.count < fetchTarget else { break }
                 guard let fileRow = filesByID[item.file] else {
                     dropRejected(item)
                     continue
@@ -1734,18 +2242,50 @@ public final class Searcher {
                 let semantic = best[item.file]
                 let keyword = wordRank[item.file]
                 var chosenID: Int64?
+                var forceOCRSnippetFrom: Int64?
                 if isFilterBrowse {
                     chosenID = browsePrimarySegment[item.file]
                 } else {
-                    // Point at the best meaning segment if it was admitted (zGate or small-corpus floor); else at the
-                    // segment the words matched.
-                    let useMeaning = semantic.map { meaningAdmitted($0) || keyword == nil } ?? false
-                    if useMeaning, let id = semantic.map({ rowSegment[$0.row] }), segmentsByID[id] != nil {
-                        chosenID = id
-                    } else if let id = keyword?.1.segment, segmentsByID[id] != nil {
-                        chosenID = id
-                    } else if let id = semantic.map({ rowSegment[$0.row] }), segmentsByID[id] != nil {
-                        chosenID = id
+                    let semID = semantic.flatMap { rowSegment[$0.row] }
+                    let semSeg = semID.flatMap { segmentsByID[$0] }
+                    let kwID = keyword?.1.segment
+                    let kwSeg = kwID.flatMap { segmentsByID[$0] }
+
+                    if let semID, let semSeg, let kwID, let kwSeg, let semantic, let kwMatch = keyword?.1 {
+                        if semID == kwID {
+                            chosenID = semID
+                        } else if !meaningAdmitted(semantic) {
+                            chosenID = kwID
+                        } else if kwMatch.segKind == .name {
+                            chosenID = semID
+                        } else if fileRow.kind == .screenshot && semSeg.kind == .image && kwMatch.segKind == .ocr {
+                            chosenID = semID
+                            forceOCRSnippetFrom = kwID
+                        } else {
+                            let kwZ: Double
+                            if let scaleStats,
+                               let kwRow = segmentToRow[kwID],
+                               kwRow >= 0, kwRow < scoreBuffer.count, kwRow < rowModality.count {
+                                kwZ = scaleStats.z(score: scoreBuffer[kwRow], modality: rowModality[kwRow])
+                            } else {
+                                kwZ = -.infinity
+                            }
+                            let sameLoc: Bool = {
+                                guard let sLoc = semSeg.loc, let kLoc = kwSeg.loc, sLoc.isFinite, kLoc.isFinite else {
+                                    return false
+                                }
+                                return sLoc == kLoc
+                            }()
+                            let strongLexical = kwMatch.matchedAllInOneSegment || !parsed.phrases.isEmpty
+                            let preferKeyword = lookup
+                                || sameLoc
+                                || (kwZ.isFinite && (semantic.z - kwZ) <= 0.75 && strongLexical)
+                            chosenID = preferKeyword ? kwID : semID
+                        }
+                    } else if let semID, semSeg != nil {
+                        chosenID = semID
+                    } else if let kwID, kwSeg != nil {
+                        chosenID = kwID
                     }
                 }
                 guard var segmentID = chosenID, var segmentRow = segmentsByID[segmentID] else {
@@ -1756,12 +2296,13 @@ public final class Searcher {
                 var focus: Double?
                 var needsCodeLineFocus = false
                 if isCode && !isFilterBrowse {
-                    let rank = hits.count + pending.count
+                    let rank = pendingAll.count
                     let placed = try codeFindDefinition(
                         file: item.file, segment: segmentID, segmentRow: segmentRow,
                         identifier: identifier, identifierPhrase: identifierPhrase,
                         findDefinition: rank < 10, query: searchText,
-                        wordsHere: keyword?.1.segment == segmentID || identifier != nil
+                        wordsHere: keyword?.1.segment == segmentID || identifier != nil,
+                        defCache: defCache, defCheckedFiles: defCheckedFiles
                     )
                     if placed.segment != segmentID {
                         segmentID = placed.segment
@@ -1790,39 +2331,124 @@ public final class Searcher {
                     needsCodeLineFocus = placed.needsLineFocus
                 }
 
-                pending.append(PendingHit(entry: item, fileRow: fileRow, semantic: semantic, keyword: keyword,
-                                          segmentID: segmentID, segmentRow: segmentRow, focus: focus,
-                                          needsCodeLineFocus: needsCodeLineFocus))
+                pendingAll.append(PendingHit(entry: item, fileRow: fileRow, semantic: semantic, keyword: keyword,
+                                             segmentID: segmentID, segmentRow: segmentRow, focus: focus,
+                                             needsCodeLineFocus: needsCodeLineFocus,
+                                             forceOCRSnippetFrom: forceOCRSnippetFrom))
             }
+        }
 
-            // Batch-fetch FTS texts for code line focus (eliminates N+1 `text(ofSegment:)` queries).
-            if isCode {
-                let codeFocusSegs = Set(pending.filter(\.needsCodeLineFocus).map(\.segmentID))
-                if !codeFocusSegs.isEmpty {
-                    let segList = codeFocusSegs.map(String.init).joined(separator: ",")
-                    var textsBySeg: [Int64: String] = [:]
-                    try store.db.query("SELECT rowid, coalesce(original, body) FROM fts WHERE rowid IN (\(segList))") { row in
-                        if let t = row.text(1) { textsBySeg[row.int(0)] = t }
-                    }
-                    let trimmedName = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .replacingOccurrences(of: "()", with: "")
-                    let focusWords = identifier == nil ? terms : [trimmedName.lowercased()]
-                    for idx in pending.indices where pending[idx].needsCodeLineFocus {
-                        if let loc = pending[idx].segmentRow.loc, loc.isFinite,
-                           let text = textsBySeg[pending[idx].segmentID] {
-                            pending[idx].focus = CodeLookup.firstLine(with: focusWords, in: text, first: Int(loc))
-                                .map(Double.init)
+        // MMR near-duplicate / burst-photo folding AFTER live `filesByID` & `pathFilter` validation.
+        if shouldFold, let activeMatrix = matrix, pendingAll.count > 1 {
+            let poolCount = min(pendingAll.count, poolTarget)
+            var reps: [(index: Int, normVec: [Float])] = []
+            var primary: [PendingHit] = []
+            var folded: [PendingHit] = []
+            primary.reserveCapacity(poolCount)
+
+            for i in 0..<poolCount {
+                let cand = pendingAll[i]
+                let candKind = cand.fileRow.kind
+                let eligible = candKind == .image || candKind == .screenshot || candKind == .doc || candKind == .pdf
+                var candNorm: [Float]?
+                if eligible, let sem = cand.semantic, meaningAdmitted(sem),
+                   sem.row >= 0, sem.row < rowFile.count {
+                    candNorm = Vectors.l2Normalized(
+                        Vectors.floatVector(fromHalf: activeMatrix.halves + sem.row * Vectors.dimension)
+                    )
+                }
+                var matchedRep = false
+                if let vec = candNorm {
+                    for rep in reps {
+                        let repHit = primary[rep.index]
+                        let repKind = repHit.fileRow.kind
+                        let isVisualPair = (repKind == candKind) && (candKind == .image || candKind == .screenshot)
+                        let isDocPair = (repKind == .doc || repKind == .pdf) && (candKind == .doc || candKind == .pdf)
+                        guard isVisualPair || isDocPair else { continue }
+                        var dot = 0.0
+                        for d in 0..<Vectors.dimension {
+                            dot += Double(rep.normVec[d]) * Double(vec[d])
+                        }
+                        let isDup: Bool
+                        if isVisualPair {
+                            if dot >= 0.94 {
+                                isDup = true
+                            } else if dot >= 0.90,
+                                      repHit.fileRow.modified > 0, cand.fileRow.modified > 0,
+                                      repHit.fileRow.modified.isFinite, cand.fileRow.modified.isFinite,
+                                      abs(repHit.fileRow.modified - cand.fileRow.modified) <= 300.0 {
+                                isDup = true
+                            } else {
+                                isDup = false
+                            }
+                        } else {
+                            isDup = dot >= 0.97
+                        }
+                        if isDup {
+                            primary[rep.index].duplicateCount += 1
+                            primary[rep.index].duplicatePaths.append(cand.fileRow.path)
+                            var dupCand = cand
+                            dupCand.isFoldedDuplicate = true
+                            folded.append(dupCand)
+                            matchedRep = true
+                            break
                         }
                     }
                 }
+                if !matchedRep {
+                    if let vec = candNorm {
+                        reps.append((primary.count, vec))
+                    }
+                    primary.append(cand)
+                }
             }
+            if !folded.isEmpty {
+                var reordered: [PendingHit] = []
+                reordered.reserveCapacity(pendingAll.count)
+                reordered.append(contentsOf: primary)
+                if poolCount < pendingAll.count {
+                    reordered.append(contentsOf: pendingAll[poolCount...])
+                }
+                reordered.append(contentsOf: folded)
+                pendingAll = reordered
+            }
+        }
 
-            // Deferred FTS5 snippet hydration: run `snippet(fts, ...)` ONLY for the final matched hits in this batch.
-            var deferredSnippets: [Int64: (ftsSnippet: String?, original: String?)] = [:]
-            if let orQuery {
-                var snippetSegIDs = Set<Int64>()
-                for item in pending {
-                    guard let match = item.keyword?.1 else { continue }
+        var finalPending = pendingAll.count > limit ? Array(pendingAll.prefix(limit)) : pendingAll
+
+        // Batch-fetch FTS texts for code line focus (eliminates N+1 `text(ofSegment:)` queries).
+        if isCode {
+            let codeFocusSegs = Set(finalPending.filter(\.needsCodeLineFocus).map(\.segmentID))
+            if !codeFocusSegs.isEmpty {
+                let segList = codeFocusSegs.map(String.init).joined(separator: ",")
+                var textsBySeg: [Int64: String] = [:]
+                try store.db.query("SELECT rowid, coalesce(original, body) FROM fts WHERE rowid IN (\(segList))") { row in
+                    if let t = row.text(1) { textsBySeg[row.int(0)] = t }
+                }
+                let trimmedName = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "()", with: "")
+                let focusWords = identifier == nil ? terms : [trimmedName.lowercased()]
+                for idx in finalPending.indices where finalPending[idx].needsCodeLineFocus {
+                    if let loc = finalPending[idx].segmentRow.loc, loc.isFinite,
+                       let text = textsBySeg[finalPending[idx].segmentID] {
+                        finalPending[idx].focus = CodeLookup.firstLine(with: focusWords, in: text, first: Int(loc))
+                            .map(Double.init)
+                    }
+                }
+            }
+        }
+
+        // Deferred FTS5 snippet hydration: run `snippet(fts, ...)` ONLY for the final returned hits, including
+        // textual chosen semantic segments and `extra`-only fallback hydration via `coalesce(original, body)`.
+        var deferredSnippets: [Int64: (ftsSnippet: String?, sourceText: String?)] = [:]
+        let activeOrQuery = snippetOrQuery ?? (patterns.isEmpty ? nil : patterns.joined(separator: " OR "))
+        if let activeOrQuery, !finalPending.isEmpty {
+            var snippetSegIDs = Set<Int64>()
+            for item in finalPending {
+                if let ocrID = item.forceOCRSnippetFrom {
+                    snippetSegIDs.insert(ocrID)
+                }
+                if let match = item.keyword?.1 {
                     if match.segment == item.segmentID {
                         snippetSegIDs.insert(match.segment)
                     } else if item.segmentRow.excerpt == nil, item.segmentRow.loc == nil,
@@ -1830,70 +2456,245 @@ public final class Searcher {
                         snippetSegIDs.insert(match.segment)
                     }
                 }
-                if !snippetSegIDs.isEmpty {
-                    let segList = snippetSegIDs.map(String.init).joined(separator: ",")
-                    try store.db.query("""
-                        SELECT rowid, snippet(fts, 1, '«', '»', '…', 12), original
+                if Self.isTextualSegment(item.segmentRow.kind) {
+                    snippetSegIDs.insert(item.segmentID)
+                }
+            }
+            if !snippetSegIDs.isEmpty {
+                let segList = snippetSegIDs.map(String.init).joined(separator: ",")
+                try store.db.query("""
+                    WITH sn AS (
+                        SELECT rowid, snippet(fts, 1, '«', '»', '…', 12) AS snip, original, body
                         FROM fts
                         WHERE fts MATCH ? AND rowid IN (\(segList))
-                        """, [.text(orQuery)]) { row in
-                        deferredSnippets[row.int(0)] = (row.text(1), row.text(2))
-                    }
+                    )
+                    SELECT rowid, snip,
+                           CASE WHEN original IS NOT NULL OR coalesce(instr(snip, '«'), 0) = 0
+                                THEN coalesce(original, body) END
+                    FROM sn
+                    """, [.text(activeOrQuery)]) { row in
+                    deferredSnippets[row.int(0)] = (row.text(1), row.text(2))
                 }
-            }
-
-            func resolveSnippet(for segID: Int64) -> String? {
-                guard let pair = deferredSnippets[segID] else { return nil }
-                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners),
-                // honoring prefix terms for live typing and auto-prefix fallback.
-                return pair.original.flatMap {
-                    SearchText.snippet($0, terms: terms, prefixTerms: prefixTerms)
-                } ?? pair.ftsSnippet
-            }
-
-            for item in pending {
-                var snippet: String?
-                if let match = item.keyword?.1, match.segment == item.segmentID,
-                   let text = resolveSnippet(for: match.segment), text.contains("«") {
-                    snippet = excerpt(text, limit: 400)
-                }
-                if snippet == nil, item.segmentRow.excerpt == nil, item.segmentRow.loc == nil,
-                   let match = item.keyword?.1, segmentsByID[match.segment]?.kind != .name,
-                   let text = resolveSnippet(for: match.segment), text.contains("«") {
-                    snippet = excerpt(text, limit: 400)
-                }
-                hits.append(SearchHit(
-                    path: item.fileRow.path,
-                    kind: item.fileRow.kind,
-                    score: item.entry.score,
-                    z: item.semantic?.z,
-                    cosine: item.semantic?.cosine,
-                    keywordRank: item.keyword?.0,
-                    segment: item.segmentRow.kind,
-                    segmentID: item.segmentID,
-                    loc: item.segmentRow.loc,
-                    locEnd: item.segmentRow.locEnd,
-                    excerpt: snippet ?? item.segmentRow.excerpt,
-                    modified: item.fileRow.modified,
-                    size: item.fileRow.size,
-                    info: item.fileRow.info,
-                    focus: item.focus
-                ))
             }
         }
 
-        let strong = (sort == .relevance && !isFilterBrowse) ? Self.strongCount(hits) : hits.count
+        let highlightTerms = snippetTerms.isEmpty ? terms : snippetTerms
+        func resolveSnippet(for segID: Int64) -> String? {
+            guard let pair = deferredSnippets[segID] else { return nil }
+            // Text that normalizing changed (or where `body` had no `«»` because the match hit `extra`) is quoted
+            // as it's written with relaxed subword/Arabic/unspaced fallback so synthetic `extra` tokens never leak.
+            return pair.sourceText.flatMap {
+                SearchText.snippet($0, terms: highlightTerms, prefixTerms: prefixTerms, relaxedFallback: true)
+            } ?? pair.ftsSnippet
+        }
+
+        var hits: [SearchHit] = []
+        hits.reserveCapacity(finalPending.count)
+        for item in finalPending {
+            var snippet: String?
+            if let ocrID = item.forceOCRSnippetFrom,
+               let text = resolveSnippet(for: ocrID), text.contains("«") {
+                snippet = excerpt(text, limit: 400)
+            }
+            if snippet == nil, let text = resolveSnippet(for: item.segmentID), text.contains("«") {
+                snippet = excerpt(text, limit: 400)
+            }
+            if snippet == nil, item.segmentRow.excerpt == nil, item.segmentRow.loc == nil,
+               let match = item.keyword?.1, segmentsByID[match.segment]?.kind != .name,
+               let text = resolveSnippet(for: match.segment), text.contains("«") {
+                snippet = excerpt(text, limit: 400)
+            }
+            hits.append(SearchHit(
+                path: item.fileRow.path,
+                kind: item.fileRow.kind,
+                score: item.entry.score,
+                z: item.semantic?.z,
+                cosine: item.semantic?.cosine,
+                keywordRank: item.keyword?.0,
+                segment: item.segmentRow.kind,
+                segmentID: item.segmentID,
+                loc: item.segmentRow.loc,
+                locEnd: item.segmentRow.locEnd,
+                excerpt: snippet ?? item.segmentRow.excerpt,
+                modified: item.fileRow.modified,
+                size: item.fileRow.size,
+                info: item.fileRow.info,
+                focus: item.focus,
+                duplicateCount: item.duplicateCount,
+                duplicatePaths: item.duplicatePaths
+            ))
+        }
+
+        let strong: Int
+        if sort == .relevance && !isFilterBrowse {
+            if let top = hits.first?.score {
+                let threshold = Self.strongThreshold(top: top, isSmallCorpus: isSmallCorpus)
+                strong = max(1, finalPending.prefix { !$0.isFoldedDuplicate && $0.entry.score >= threshold }.count)
+            } else {
+                strong = 0
+            }
+        } else {
+            strong = hits.count
+        }
         return SearchResponse(hits: hits, strongCount: strong, totalMatches: totalMatches,
                               countsByKind: countsByKind, parsedQuery: parsed, usedMeaning: usedMeaning)
     }
 
     // MARK: FTS5 Helpers
 
-    /// Checks which patterns in `candidates` exist anywhere in `fts` using a single `UNION ALL` query.
-    private func indexedPatternIndices(_ candidates: [String]) throws -> Set<Int> {
+    private static func isTextualSegment(_ kind: SegmentKind) -> Bool {
+        switch kind {
+        case .page, .chunk, .ocr, .lines, .cells: true
+        case .name, .image, .pageImage, .audio, .frame: false
+        }
+    }
+
+    private static func escapeFTSToken(_ token: String) -> String {
+        token.replacingOccurrences(of: "\"", with: "\"\"")
+    }
+
+    /// Builds an FTS5 pattern for a single normalized term, expanding unspaced CJK/Japanese/Thai terms of >= 3
+    /// `Character`s into adjacent bigram phrases and Arabic terms with multiple variants into OR groups.
+    /// Returns `isSimple: true` only for bare `"token"`/`"token"*` patterns safe inside `NEAR(...)`.
+    private static func sqlPattern(for term: String, prefix: Bool) -> (sql: String, isSimple: Bool) {
+        let escaped = escapeFTSToken(term)
+        let suffix = prefix ? "*" : ""
+        let exact = "\"\(escaped)\"\(suffix)"
+
+        if term.count >= 3, term.unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) {
+            let bigrams = SearchText.unspacedBigrams(term)
+            if bigrams.count >= 2 {
+                let phrase = bigrams.map(escapeFTSToken).joined(separator: " ")
+                return ("(\(exact) OR \"\(phrase)\"\(suffix))", false)
+            }
+        }
+
+        if term.unicodeScalars.contains(where: { Script.arabic.contains($0.value) }) {
+            let variants = SearchText.arabicQueryVariants(term)
+            if variants.count > 1 {
+                let expr = variants.map { "\"\(escapeFTSToken($0))\"\(suffix)" }.joined(separator: " OR ")
+                return ("(\(expr))", false)
+            }
+        }
+
+        return (exact, true)
+    }
+
+    /// Builds an FTS5 query expression for a quoted phrase preserving internal stopwords.
+    /// Single unspaced CJK/Japanese/Thai runs of >= 3 `Character`s match either exact `body` or adjacent `extra` bigrams.
+    private static func phraseSQLPattern(for phrase: String) -> String? {
+        let tokens = ParsedQuery.phraseTokens(phrase)
+        guard !tokens.isEmpty else { return nil }
+        let exactBody = tokens.map(escapeFTSToken).joined(separator: " ")
+        if tokens.count == 1, tokens[0].count >= 3,
+           tokens[0].unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) {
+            let bigrams = SearchText.unspacedBigrams(tokens[0])
+            if bigrams.count >= 2 {
+                let bigramBody = bigrams.map(escapeFTSToken).joined(separator: " ")
+                return "(\"\(exactBody)\" OR \"\(bigramBody)\")"
+            }
+        }
+        return "\"\(exactBody)\""
+    }
+
+    private func collectExcludedFiles(terms: [String], phrases: [String]) throws -> Set<Int64> {
+        var clauses: [String] = []
+        clauses.reserveCapacity(terms.count + phrases.count)
+        for term in terms {
+            clauses.append(Self.sqlPattern(for: term, prefix: SearchText.inflects(term)).sql)
+        }
+        for phrase in phrases {
+            if let pat = Self.phraseSQLPattern(for: phrase) {
+                clauses.append(pat)
+            }
+        }
+        guard !clauses.isEmpty else { return [] }
+        var excluded = Set<Int64>()
+        let chunkSize = 25
+        var offset = 0
+        while offset < clauses.count {
+            let end = min(offset + chunkSize, clauses.count)
+            let matchExpr = clauses[offset..<end].joined(separator: " OR ")
+            try store.db.query("""
+                SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid WHERE fts MATCH ?
+                """, [.text(matchExpr)]) { row in
+                excluded.insert(row.int(0))
+            }
+            offset = end
+        }
+        return excluded
+    }
+
+    private static func pathTokens(for text: String, includeSubwords: Bool) -> Set<String> {
+        let norm = SearchText.normalized(text).lowercased()
+        var tokens = Set<String>()
+        for part in norm.components(separatedBy: CharacterSet.alphanumerics.inverted) where !part.isEmpty {
+            tokens.insert(part)
+        }
+        if includeSubwords {
+            let extra = SearchText.ftsExtra(for: text, isCode: true)
+            if !extra.isEmpty {
+                for part in extra.split(separator: " ") {
+                    tokens.insert(String(part))
+                }
+            }
+        }
+        return tokens
+    }
+
+    private static func matchesPathToken(_ term: String, tokens: Set<String>, rawLower: String,
+                                         allowPrefix: Bool) -> Bool {
+        if term.unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) {
+            return rawLower.contains(term)
+        }
+        let variants = term.unicodeScalars.contains(where: { Script.arabic.contains($0.value) })
+            ? SearchText.arabicQueryVariants(term)
+            : [term]
+        for variant in variants {
+            if tokens.contains(variant) { return true }
+            if allowPrefix, tokens.contains(where: { $0.hasPrefix(variant) }) { return true }
+        }
+        return false
+    }
+
+    private static func filenameFolderAffinity(path: String, terms: [String], prefixTerms: Set<String>) -> Double {
+        guard !terms.isEmpty else { return 0.0 }
+        let normPath = SearchFilter.normalizedSlashPath(path)
+        let dirPart: String
+        let filePart: String
+        if let slash = normPath.lastIndex(of: "/") {
+            dirPart = String(normPath[..<slash])
+            let after = normPath.index(after: slash)
+            filePart = after < normPath.endIndex ? String(normPath[after...]) : ""
+        } else {
+            dirPart = ""
+            filePart = normPath
+        }
+        let nameTokens = pathTokens(for: filePart, includeSubwords: true)
+        let dirTokens = dirPart.isEmpty ? Set<String>() : pathTokens(for: dirPart, includeSubwords: true)
+        let nameLower = SearchText.normalized(filePart).lowercased()
+        let dirLower = dirPart.isEmpty ? "" : SearchText.normalized(dirPart).lowercased()
+        var nameHits = 0
+        var dirHits = 0
+        for term in terms {
+            let allowPrefix = prefixTerms.contains(term) || SearchText.inflects(term)
+            if matchesPathToken(term, tokens: nameTokens, rawLower: nameLower, allowPrefix: allowPrefix) {
+                nameHits += 1
+            }
+            if !dirPart.isEmpty && matchesPathToken(term, tokens: dirTokens, rawLower: dirLower, allowPrefix: allowPrefix) {
+                dirHits += 1
+            }
+        }
+        let total = Double(terms.count)
+        return 0.55 * (Double(nameHits) / total) + 0.25 * (Double(dirHits) / total)
+    }
+
+    /// Checks which patterns in `candidates` exist in `{name body}` (or all columns when `inNameOrBodyOnly` is false)
+    /// using a single `UNION ALL` query.
+    private func indexedPatternIndices(_ candidates: [String], inNameOrBodyOnly: Bool = true) throws -> Set<Int> {
         guard !candidates.isEmpty else { return [] }
         if candidates.count == 1 {
-            return try isIndexed(candidates[0]) ? [0] : []
+            return try isIndexed(candidates[0], inNameOrBodyOnly: inNameOrBodyOnly) ? [0] : []
         }
         var found = Set<Int>()
         // Keep SQL compact for very long queries.
@@ -1901,7 +2702,7 @@ public final class Searcher {
         var offset = 0
         while offset < candidates.count {
             let end = min(offset + chunkSize, candidates.count)
-            let chunk = Array(candidates[offset..<end])
+            let chunk = Array(candidates[offset..<end]).map { inNameOrBodyOnly ? "{name body} : \($0)" : $0 }
             let sql = chunk.indices.map { i in
                 "SELECT \(offset + i) WHERE EXISTS(SELECT 1 FROM fts WHERE fts MATCH ?)"
             }.joined(separator: " UNION ALL ")
@@ -1920,6 +2721,7 @@ public final class Searcher {
         kinds: Set<FileKind>?,
         cap: Int,
         words: inout [WordMatch],
+        wordIndexByFile: inout [Int64: Int],
         seenFiles: inout Set<Int64>,
         coverageCount: inout [Int64: Int],
         orOnlyFiles: inout [Int64]
@@ -1930,57 +2732,79 @@ public final class Searcher {
         } ?? ""
         let sql = """
             WITH m AS MATERIALIZED (
-                SELECT s.file AS file, s.id AS id, bm25(fts, 3.0, 1.0) AS r
+                SELECT s.file AS file, s.id AS id, s.kind AS kind, bm25(fts, 3.0, 1.0, 0.5, 0.0) AS r
                 FROM fts
                 JOIN segments s ON s.id = fts.rowid
                 JOIN files f ON f.id = s.file
                 WHERE fts MATCH ?\(kindSQL)
             )
-            SELECT file, id, MIN(r) AS best
+            SELECT file, id, kind, MIN(r) AS best
             FROM m
             GROUP BY file
             ORDER BY best
             LIMIT ?
             """
 
-        func run(match: String, limit: Int) throws -> [(file: Int64, segment: Int64)] {
+        func run(match: String, limit: Int) throws -> [(file: Int64, segment: Int64, segKind: SegmentKind, bm25: Double)] {
             var values: [SQLValue] = [.text(match)]
             if let sortedKinds { values.append(contentsOf: sortedKinds.map { .text($0) }) }
             values.append(.int(Int64(limit)))
-            var rows: [(Int64, Int64)] = []
+            var rows: [(Int64, Int64, SegmentKind, Double)] = []
             try store.db.query(sql, values) { row in
-                rows.append((row.int(0), row.int(1)))
+                let rawBM25 = row.double(3)
+                rows.append((
+                    row.int(0),
+                    row.int(1),
+                    SegmentKind(rawValue: row.text(2) ?? "") ?? .name,
+                    rawBM25.isFinite ? rawBM25 : 0.0
+                ))
             }
             return rows
+        }
+
+        func upsertWord(file: Int64, segment: Int64, segKind: SegmentKind, bm25: Double, matchedAll: Bool) {
+            if let idx = wordIndexByFile[file] {
+                let prev = words[idx]
+                let upgrade = (matchedAll && !prev.matchedAllInOneSegment)
+                    || (matchedAll == prev.matchedAllInOneSegment && bm25 < prev.bm25)
+                if upgrade {
+                    words[idx] = WordMatch(file: file, segment: segment, bm25: bm25, segKind: segKind,
+                                           matchedAllInOneSegment: matchedAll)
+                }
+            } else {
+                wordIndexByFile[file] = words.count
+                words.append(WordMatch(file: file, segment: segment, bm25: bm25, segKind: segKind,
+                                       matchedAllInOneSegment: matchedAll))
+            }
         }
 
         var passSeen = Set<Int64>()
         if patterns.count > 1 {
             let andRows = try run(match: patterns.joined(separator: " AND "), limit: cap)
-            for (file, segment) in andRows {
+            for (file, segment, segKind, bm25) in andRows {
                 passSeen.insert(file)
-                if seenFiles.insert(file).inserted {
-                    words.append(WordMatch(file: file, segment: segment))
-                    coverageCount[file] = patterns.count
-                } else {
-                    coverageCount[file] = max(coverageCount[file] ?? 0, patterns.count)
-                }
+                seenFiles.insert(file)
+                upsertWord(file: file, segment: segment, segKind: segKind, bm25: bm25, matchedAll: true)
+                coverageCount[file] = max(coverageCount[file] ?? 0, patterns.count)
             }
         }
 
         if passSeen.count < cap {
             let orLimit = min(200, cap + passSeen.count)
             let orRows = try run(match: patterns.joined(separator: " OR "), limit: orLimit)
-            for (file, segment) in orRows {
+            let singleTerm = patterns.count == 1
+            for (file, segment, segKind, bm25) in orRows {
                 guard passSeen.count < cap else { break }
                 passSeen.insert(file)
                 if seenFiles.insert(file).inserted {
-                    words.append(WordMatch(file: file, segment: segment))
-                    if patterns.count == 1 {
+                    upsertWord(file: file, segment: segment, segKind: segKind, bm25: bm25, matchedAll: singleTerm)
+                    if singleTerm {
                         coverageCount[file] = 1
                     } else {
                         orOnlyFiles.append(file)
                     }
+                } else {
+                    upsertWord(file: file, segment: segment, segKind: segKind, bm25: bm25, matchedAll: singleTerm)
                 }
             }
         }
@@ -2010,7 +2834,7 @@ public final class Searcher {
     }
 
     /// Code: finds the stretch that defines `identifier` (stopping as soon as a strength-2 definition is found),
-    /// or signals whether batch line-focus lookup is needed on `.lines` segments.
+    /// reusing `defCache`/`defCheckedFiles` when populated, or signals whether batch line-focus lookup is needed.
     private func codeFindDefinition(
         file: Int64,
         segment: Int64,
@@ -2019,24 +2843,31 @@ public final class Searcher {
         identifierPhrase: String?,
         findDefinition: Bool,
         query: String,
-        wordsHere: Bool
+        wordsHere: Bool,
+        defCache: [Int64: (segment: Int64, line: Int, strength: Int)],
+        defCheckedFiles: Set<Int64>
     ) throws -> (segment: Int64, focus: Double?, needsLineFocus: Bool) {
         let name = query.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "()", with: "")
         if findDefinition, let identifier {
-            let matchPhrase = identifierPhrase ?? CodeLookup.phrase(identifier)
-            var best: (segment: Int64, line: Int, strength: Int)?
-            try store.db.queryStopping("""
-                SELECT s.id, s.loc, coalesce(fts.original, fts.body) FROM fts JOIN segments s ON s.id = fts.rowid
-                WHERE fts MATCH ? AND s.file = ? AND s.kind = 'lines' AND s.loc IS NOT NULL
-                ORDER BY s.loc LIMIT 300
-                """, [.text(matchPhrase), .int(file)]) { row in
-                let rawLoc = row.double(1)
-                guard rawLoc.isFinite, let text = row.text(2),
-                      let found = CodeLookup.definition(of: name, in: text, first: Int(rawLoc)) else { return true }
-                if found.strength > (best?.strength ?? 0) { best = (row.int(0), found.line, found.strength) }
-                return (best?.strength ?? 0) < 2
+            if let cached = defCache[file] {
+                return (cached.segment, Double(cached.line), false)
             }
-            if let best { return (best.segment, Double(best.line), false) }
+            if !defCheckedFiles.contains(file) {
+                let matchPhrase = identifierPhrase ?? CodeLookup.phrase(identifier)
+                var best: (segment: Int64, line: Int, strength: Int)?
+                try store.db.queryStopping("""
+                    SELECT s.id, s.loc, coalesce(fts.original, fts.body) FROM fts JOIN segments s ON s.id = fts.rowid
+                    WHERE fts MATCH ? AND s.file = ? AND s.kind = 'lines' AND s.loc IS NOT NULL
+                    ORDER BY s.loc LIMIT 300
+                    """, [.text(matchPhrase), .int(file)]) { row in
+                    let rawLoc = row.double(1)
+                    guard rawLoc.isFinite, let text = row.text(2),
+                          let found = CodeLookup.definition(of: name, in: text, first: Int(rawLoc)) else { return true }
+                    if found.strength > (best?.strength ?? 0) { best = (row.int(0), found.line, found.strength) }
+                    return (best?.strength ?? 0) < 2
+                }
+                if let best { return (best.segment, Double(best.line), false) }
+            }
         }
         guard wordsHere || identifier != nil else { return (segment, nil, false) }
         // Only `.lines` segments store 1-based line numbers in `loc`; `.cells` notebooks store cell numbers and
@@ -2119,14 +2950,93 @@ public final class Searcher {
         return hits.prefix { $0.score >= top * ratio }.count
     }
 
-    /// Semantic score contribution: `z` normally, with a positive cosine tie-break when admitted via `smallCorpusFloor`
-    /// with `z <= 0` so multiple small-corpus hits stay ordered by cosine and `strongCount` remains meaningful.
+    /// Bounded relevance cutoff used consistently by `countsByKind` and `finalizeCandidates`, capping `top * ratio`
+    /// at `4.0` so outlier scores (e.g. `z = 12`) do not fold strong matches while keeping at least the top hit.
+    public static func strongThreshold(top: Double, ratio: Double = 0.5, isSmallCorpus: Bool = false) -> Double {
+        _ = isSmallCorpus
+        guard top > 0, top.isFinite else { return -.infinity }
+        return min(top, min(top * ratio, 4.0))
+    }
+
+    /// Semantic score contribution: raw top-1 `z` plus top-3 segment corroboration minus EV penalty (multi-segment
+    /// max-order inflation), or cosine tie-break when admitted via `smallCorpusFloor`.
     @inline(__always)
-    private static func semanticContribution(_ entry: SemanticBest, isSmallCorpus: Bool) -> Double {
-        if isSmallCorpus && entry.cosine >= Self.smallCorpusFloor {
-            return max(entry.z, entry.cosine - Self.smallCorpusFloor + 0.01)
+    private static func semanticContribution(_ entry: SemanticBest, isSmallCorpus: Bool, zGate: Double = 2.0) -> Double {
+        if isSmallCorpus {
+            if entry.cosine >= Self.smallCorpusFloor {
+                return max(entry.z, entry.cosine - Self.smallCorpusFloor + 0.01)
+            }
+            return max(entry.z, 0.0)
         }
-        return max(entry.z, 0.0)
+        let corrobFloor = max(0.5, zGate * 0.5)
+        let bonus2 = entry.z2.isFinite ? max(0.0, entry.z2 - corrobFloor) : 0.0
+        let bonus3 = entry.z3.isFinite ? max(0.0, entry.z3 - corrobFloor) : 0.0
+        let corrob = min(0.60, 0.15 * bonus2 + 0.08 * bonus3)
+        let evPenalty = entry.segCount <= 8 ? 0.0 : min(0.65, 0.18 * log(Double(entry.segCount) / 8.0))
+        return max(entry.z + corrob - evPenalty, 0.0)
+    }
+
+    /// In-place O(N) average quickselect with median-of-three pivot and 3-way Dutch National Flag partitioning
+    /// (O(N) even on duplicate-heavy score arrays such as orthogonal unit vectors).
+    private static func quickselect(_ array: inout [Float], count: Int, k: Int) {
+        guard count > 1, k >= 0, k < count else { return }
+        var lo = 0
+        var hi = count - 1
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let a = array[lo], b = array[mid], c = array[hi]
+            let pivot: Float
+            if (a <= b && b <= c) || (c <= b && b <= a) {
+                pivot = b
+            } else if (b <= a && a <= c) || (c <= a && a <= b) {
+                pivot = a
+            } else {
+                pivot = c
+            }
+            var lt = lo
+            var i = lo
+            var gt = hi
+            while i <= gt {
+                let v = array[i]
+                if v < pivot {
+                    array.swapAt(lt, i)
+                    lt += 1
+                    i += 1
+                } else if v > pivot {
+                    array.swapAt(i, gt)
+                    gt -= 1
+                } else {
+                    i += 1
+                }
+            }
+            if k < lt {
+                hi = lt - 1
+            } else if k > gt {
+                lo = gt + 1
+            } else {
+                return
+            }
+        }
+    }
+
+    /// Exact median of `array[0..<count]` (mutating `array[0..<count]` in place).
+    private static func medianInPlace(_ array: inout [Float], count: Int) -> Double {
+        guard count > 0 else { return 0.0 }
+        let mid = count >> 1
+        quickselect(&array, count: count, k: mid)
+        let upper = Double(array[mid])
+        if count & 1 == 1 { return upper }
+        var lower = -Float.infinity
+        for i in 0..<mid where array[i] > lower { lower = array[i] }
+        return 0.5 * (Double(lower) + upper)
+    }
+
+    @inline(__always)
+    private static func shrinkLocation(count n: Int, modalityLoc: Double, allLoc: Double) -> Double {
+        if n <= 0 { return allLoc }
+        if n >= 20 { return modalityLoc }
+        let alpha = Double(n) / 20.0
+        return alpha * modalityLoc + (1.0 - alpha) * allLoc
     }
 
     /// Cosine similarity of `query` with every stored vector into reusable `scoreBuffer` (zero per-query heap alloc).
@@ -2149,19 +3059,22 @@ public final class Searcher {
         }
     }
 
-    /// Scores `query` against resident vectors and fuses z-score standardization directly into per-file `best`
-    /// reduction (3 passes instead of 6, zero `[Double]` allocation). Returns `effectiveScaleCount`.
+    /// Scores `query` against resident vectors and fuses robust median/MAD standardization (falling back cleanly to
+    /// exact mean/population-SD when `1.4826 * MAD <= 0.005`) with smooth `< 20` EB shrinkage and top-3 per-file
+    /// corroboration tracking.
     private func scoreAndAccumulateBest(
         query: [Float],
         into best: inout [Int64: SemanticBest],
         excludingFile: Int64?,
         kindsRestriction: Set<FileKind>?
-    ) -> Int {
+    ) -> ScaleStats {
         let count = rowFile.count
-        guard count > 0 else { return 0 }
+        guard count > 0 else {
+            return ScaleStats(effectiveScaleCount: 0, loc0: 0, loc1: 0, loc2: 0, loc3: 0, center: 0, deviation: 0.02)
+        }
         scoreIntoBuffer(query)
 
-        // Pass 1: accumulate scale-setting and all-finite sums/counts per modality in one pass.
+        // Pass 1: accumulate scale-setting and all-finite sums/counts per modality.
         var scaleSums = (0.0, 0.0, 0.0, 0.0)
         var scaleCounts = (0, 0, 0, 0)
         var scaleTotalSum = 0.0
@@ -2199,62 +3112,144 @@ public final class Searcher {
 
         let useAllForScale = scaleTotalCount < 2
         let effectiveScaleCount = useAllForScale ? allTotalCount : scaleTotalCount
+        guard effectiveScaleCount > 0 else {
+            return ScaleStats(effectiveScaleCount: 0, loc0: 0, loc1: 0, loc2: 0, loc3: 0, center: 0, deviation: 0.02)
+        }
         let chosenSums = useAllForScale ? allSums : scaleSums
         let chosenCounts = useAllForScale ? allCounts : scaleCounts
         let chosenTotalSum = useAllForScale ? allTotalSum : scaleTotalSum
 
-        let allMean = effectiveScaleCount > 0 ? chosenTotalSum / Double(effectiveScaleCount) : 0.0
-        let m0 = chosenCounts.0 >= 20 ? chosenSums.0 / Double(chosenCounts.0) : allMean
-        let m1 = chosenCounts.1 >= 20 ? chosenSums.1 / Double(chosenCounts.1) : allMean
-        let m2 = chosenCounts.2 >= 20 ? chosenSums.2 / Double(chosenCounts.2) : allMean
-        let m3 = chosenCounts.3 >= 20 ? chosenSums.3 / Double(chosenCounts.3) : allMean
+        if scratchBuffer.count < effectiveScaleCount {
+            scratchBuffer = [Float](repeating: 0, count: effectiveScaleCount)
+        }
 
-        @inline(__always)
-        func meanFor(_ mod: Modality) -> Double {
-            switch mod {
-            case .none: m0
-            case .text: m1
-            case .image: m2
-            case .audio: m3
+        // Compute global and per-modality medians with smooth `< 20` EB shrinkage, then MAD.
+        var nWritten = 0
+        for row in 0..<count where useAllForScale || rowSetsScale[row] {
+            let raw = scoreBuffer[row]
+            guard raw.isFinite else { continue }
+            scratchBuffer[nWritten] = raw
+            nWritten += 1
+        }
+        let allMed = Self.medianInPlace(&scratchBuffer, count: nWritten)
+        var medLocs = (allMed, allMed, allMed, allMed)
+        let modCountArr = [chosenCounts.0, chosenCounts.1, chosenCounts.2, chosenCounts.3]
+        let modList: [Modality] = [.none, .text, .image, .audio]
+        for idx in 0..<4 where modCountArr[idx] > 0 {
+            var mWritten = 0
+            let target = modList[idx]
+            for row in 0..<count where (useAllForScale || rowSetsScale[row]) && rowModality[row] == target {
+                let raw = scoreBuffer[row]
+                guard raw.isFinite else { continue }
+                scratchBuffer[mWritten] = raw
+                mWritten += 1
+            }
+            let modMed = Self.medianInPlace(&scratchBuffer, count: mWritten)
+            let shrunk = Self.shrinkLocation(count: mWritten, modalityLoc: modMed, allLoc: allMed)
+            switch idx {
+            case 0: medLocs.0 = shrunk
+            case 1: medLocs.1 = shrunk
+            case 2: medLocs.2 = shrunk
+            default: medLocs.3 = shrunk
             }
         }
 
-        let sumCentered = (chosenSums.0 - Double(chosenCounts.0) * m0)
-            + (chosenSums.1 - Double(chosenCounts.1) * m1)
-            + (chosenSums.2 - Double(chosenCounts.2) * m2)
-            + (chosenSums.3 - Double(chosenCounts.3) * m3)
-        let mean = effectiveScaleCount > 0 ? sumCentered / Double(effectiveScaleCount) : 0.0
+        @inline(__always)
+        func locFor(_ mod: Modality, from locs: (Double, Double, Double, Double)) -> Double {
+            switch mod {
+            case .none: locs.0
+            case .text: locs.1
+            case .image: locs.2
+            case .audio: locs.3
+            }
+        }
 
-        // Pass 2: population standard deviation over scale rows.
-        var squares = 0.0
-        for row in 0..<count where (useAllForScale || rowSetsScale[row]) {
+        var dWritten = 0
+        for row in 0..<count where useAllForScale || rowSetsScale[row] {
             let raw = scoreBuffer[row]
             guard raw.isFinite else { continue }
-            let centered = Double(raw) - meanFor(rowModality[row])
-            guard centered.isFinite else { continue }
-            let diff = centered - mean
-            squares += diff * diff
+            let diff = abs(Double(raw) - locFor(rowModality[row], from: medLocs))
+            scratchBuffer[dWritten] = diff.isFinite
+                ? Float(min(diff, Double(Float.greatestFiniteMagnitude)))
+                : Float.greatestFiniteMagnitude
+            dWritten += 1
         }
-        let rawDeviation = effectiveScaleCount > 0 ? (squares / Double(effectiveScaleCount)).squareRoot() : 0.02
-        let deviation = rawDeviation.isFinite ? Double.maximum(rawDeviation, 0.02) : 0.02
+        let mad = Self.medianInPlace(&scratchBuffer, count: dWritten)
+        let madSD = 1.4826 * mad
 
-        // Pass 3: standardize and reduce to per-file best segment without allocating a `[Double]` array.
+        let stats: ScaleStats
+        if madSD.isFinite && madSD > 0.005 {
+            stats = ScaleStats(effectiveScaleCount: effectiveScaleCount,
+                               loc0: medLocs.0, loc1: medLocs.1, loc2: medLocs.2, loc3: medLocs.3,
+                               center: 0.0, deviation: Double.maximum(madSD, 0.02))
+        } else {
+            // Exact mean + population SD fallback when MAD is tiny/zero (orthogonal/discrete test corpora).
+            let allMean = chosenTotalSum / Double(effectiveScaleCount)
+            let m0 = Self.shrinkLocation(count: chosenCounts.0,
+                                         modalityLoc: chosenCounts.0 > 0 ? chosenSums.0 / Double(chosenCounts.0) : allMean,
+                                         allLoc: allMean)
+            let m1 = Self.shrinkLocation(count: chosenCounts.1,
+                                         modalityLoc: chosenCounts.1 > 0 ? chosenSums.1 / Double(chosenCounts.1) : allMean,
+                                         allLoc: allMean)
+            let m2 = Self.shrinkLocation(count: chosenCounts.2,
+                                         modalityLoc: chosenCounts.2 > 0 ? chosenSums.2 / Double(chosenCounts.2) : allMean,
+                                         allLoc: allMean)
+            let m3 = Self.shrinkLocation(count: chosenCounts.3,
+                                         modalityLoc: chosenCounts.3 > 0 ? chosenSums.3 / Double(chosenCounts.3) : allMean,
+                                         allLoc: allMean)
+            let sumCentered = (chosenSums.0 - Double(chosenCounts.0) * m0)
+                + (chosenSums.1 - Double(chosenCounts.1) * m1)
+                + (chosenSums.2 - Double(chosenCounts.2) * m2)
+                + (chosenSums.3 - Double(chosenCounts.3) * m3)
+            let mean = sumCentered / Double(effectiveScaleCount)
+            let meanLocs = (m0, m1, m2, m3)
+            var squares = 0.0
+            for row in 0..<count where useAllForScale || rowSetsScale[row] {
+                let raw = scoreBuffer[row]
+                guard raw.isFinite else { continue }
+                let centered = Double(raw) - locFor(rowModality[row], from: meanLocs)
+                guard centered.isFinite else { continue }
+                let diff = centered - mean
+                squares += diff * diff
+            }
+            let rawDeviation = (squares / Double(effectiveScaleCount)).squareRoot()
+            let deviation = rawDeviation.isFinite ? Double.maximum(rawDeviation, 0.02) : 0.02
+            stats = ScaleStats(effectiveScaleCount: effectiveScaleCount,
+                               loc0: m0, loc1: m1, loc2: m2, loc3: m3,
+                               center: mean, deviation: deviation)
+        }
+
+        // Pass 3: standardize and reduce to per-file top-3 scores + segment count with single-lookup updates.
+        best.reserveCapacity(min(count, max(fileMeta.count, 16)))
         for row in 0..<count {
             let file = rowFile[row]
             if let excludingFile, file == excludingFile { continue }
             if let kindsRestriction, !kindsRestriction.contains(rowFileKind[row]) { continue }
             let raw = scoreBuffer[row]
             guard raw.isFinite else { continue }
-            let cosine = Double(raw)
-            let centered = cosine - meanFor(rowModality[row])
-            guard centered.isFinite else { continue }
-            let z = (centered - mean) / deviation
+            let z = stats.z(score: raw, modality: rowModality[row])
             guard z.isFinite else { continue }
-            if z > (best[file]?.z ?? -.infinity) {
-                best[file] = SemanticBest(z: z, cosine: cosine, row: row)
+            let cosine = Double(raw)
+            if var entry = best[file] {
+                entry.segCount += 1
+                if z > entry.z {
+                    entry.z3 = entry.z2
+                    entry.z2 = entry.z
+                    entry.z = z
+                    entry.cosine = cosine
+                    entry.row = row
+                } else if z > entry.z2 {
+                    entry.z3 = entry.z2
+                    entry.z2 = z
+                } else if z > entry.z3 {
+                    entry.z3 = z
+                }
+                best[file] = entry
+            } else {
+                best[file] = SemanticBest(z: z, z2: -.infinity, z3: -.infinity, cosine: cosine, row: row, segCount: 1)
             }
         }
-        return effectiveScaleCount
+        return stats
     }
 
     @inline(__always)
@@ -2267,8 +3262,9 @@ public final class Searcher {
         }
     }
 
-    /// Computes per-modality mean scores into a 4-element array indexed by `modalityIndex`, excluding non-finite rows
-    /// and falling back to all finite rows when fewer than 2 rows are marked `setsScale == true`.
+    /// Computes per-modality mean scores into a 4-element array indexed by `modalityIndex`, excluding non-finite rows,
+    /// applying smooth `< 20` EB shrinkage toward the global mean, and falling back to all finite rows when fewer than
+    /// 2 rows are marked `setsScale == true`.
     private static func modalityMeanArray(_ scores: [Float], _ modality: [Modality],
                                           setsScale: [Bool]? = nil) -> (means: [Double], useAllForScale: Bool) {
         var finiteScaleCount = 0
@@ -2294,8 +3290,9 @@ public final class Searcher {
         }
         let all = totalCount > 0 ? totalSum / Double(totalCount) : 0.0
         var means = [all, all, all, all]
-        for idx in 0..<4 where counts[idx] >= 20 {
-            means[idx] = sums[idx] / Double(counts[idx])
+        for idx in 0..<4 where counts[idx] > 0 {
+            let modMean = sums[idx] / Double(counts[idx])
+            means[idx] = shrinkLocation(count: counts[idx], modalityLoc: modMean, allLoc: all)
         }
         return (means, useAllForScale)
     }
@@ -2309,21 +3306,71 @@ public final class Searcher {
     static let smallCorpusVectors = 8
     static let smallCorpusFloor = 0.600
 
-    /// This query's meaning scores: each vector's cosine similarity minus the average of its modality (text, image and
-    /// audio vectors can sit at slightly different levels for the same query), in standard deviations of all of them
-    /// together. Within a modality that's the model's own order. Scaling each modality by its own deviation instead
-    /// inflated the narrow ones and buried PDF pages under pictures (2026-10-08, on the three evals: 91 → 94 of 105
-    /// queries with the right answer first).
+    /// This query's meaning scores: each vector's cosine similarity minus the robust location of its modality (text,
+    /// image and audio vectors can sit at slightly different levels for the same query), in shared units across all of
+    /// them (`1.4826 * MAD` when `> 0.005`, else exact mean and population SD fallback). Small groups (`0 < n < 20`)
+    /// smoothly shrink toward the global location.
     ///
-    /// The scale (the averages and the deviation) comes from the vectors in `setsScale` (all by default): `search` leaves
-    /// out the later pages of long files, which are scored on it but don't move it. A book's hundreds of pages pulled the
-    /// text average down for every query, and documents rose over screenshots everywhere (2026-10-09, the testbed's long
-    /// files finished: real eval 24 → 22 of 26 first; 24 with the scale kept).
+    /// The scale comes from the vectors in `setsScale` (all by default): `search` leaves out the later pages/chunks of
+    /// long files and excess video/audio windows, which are scored on it without moving it.
     static func meaning(_ scores: [Float], _ modality: [Modality], setsScale: [Bool]? = nil) -> [Double] {
         let count = scores.count
         guard count > 0 else { return [] }
-        let (means, useAllForScale) = modalityMeanArray(scores, modality, setsScale: setsScale)
+        var finiteScaleCount = 0
+        if let setsScale {
+            for row in 0..<count where setsScale[row] && scores[row].isFinite {
+                finiteScaleCount += 1
+                if finiteScaleCount >= 2 { break }
+            }
+        }
+        let useAllForScale = setsScale == nil || finiteScaleCount < 2
+
+        var scratch = [Float]()
+        scratch.reserveCapacity(count)
+        for row in 0..<count where (useAllForScale || setsScale![row]) && scores[row].isFinite {
+            scratch.append(scores[row])
+        }
+        let effScaleCount = scratch.count
         var out = [Double](repeating: -.infinity, count: count)
+        guard effScaleCount > 0 else { return out }
+
+        let allMed = medianInPlace(&scratch, count: effScaleCount)
+        var medLocs = [allMed, allMed, allMed, allMed]
+        for idx in 0..<4 {
+            var mCount = 0
+            for row in 0..<count where (useAllForScale || setsScale![row]) && scores[row].isFinite && modalityIndex(modality[row]) == idx {
+                scratch[mCount] = scores[row]
+                mCount += 1
+            }
+            if mCount > 0 {
+                let modMed = medianInPlace(&scratch, count: mCount)
+                medLocs[idx] = shrinkLocation(count: mCount, modalityLoc: modMed, allLoc: allMed)
+            }
+        }
+        var dCount = 0
+        for row in 0..<count where (useAllForScale || setsScale![row]) && scores[row].isFinite {
+            let diff = abs(Double(scores[row]) - medLocs[modalityIndex(modality[row])])
+            scratch[dCount] = diff.isFinite
+                ? Float(min(diff, Double(Float.greatestFiniteMagnitude)))
+                : Float.greatestFiniteMagnitude
+            dCount += 1
+        }
+        let madSD = 1.4826 * medianInPlace(&scratch, count: dCount)
+
+        if madSD.isFinite && madSD > 0.005 {
+            let deviation = Double.maximum(madSD, 0.02)
+            for row in 0..<count {
+                let raw = scores[row]
+                guard raw.isFinite else { continue }
+                let centered = Double(raw) - medLocs[modalityIndex(modality[row])]
+                guard centered.isFinite else { continue }
+                let z = centered / deviation
+                out[row] = z.isFinite ? z : -.infinity
+            }
+            return out
+        }
+
+        let (means, _) = modalityMeanArray(scores, modality, setsScale: setsScale)
         var scaleCount = 0
         var sum = 0.0
         for row in 0..<count {
@@ -2352,7 +3399,7 @@ public final class Searcher {
         return out
     }
 
-    /// The average score of each modality for this query. Small groups (< 20 vectors) take the average of all.
+    /// The average score of each modality for this query, smoothly shrunk toward the global average for `0 < n < 20`.
     static func modalityMeans(_ scores: [Float], _ modality: [Modality], setsScale: [Bool]? = nil) -> [Modality: Double] {
         let (means, _) = modalityMeanArray(scores, modality, setsScale: setsScale)
         var out: [Modality: Double] = [:]
@@ -2418,10 +3465,11 @@ public final class Searcher {
         }
     }
 
-    /// Whether keyword search finds `pattern` in any file.
-    private func isIndexed(_ pattern: String) throws -> Bool {
+    /// Whether keyword search finds `pattern` in `{name body}` (or any indexed column when `inNameOrBodyOnly` is false).
+    private func isIndexed(_ pattern: String, inNameOrBodyOnly: Bool = true) throws -> Bool {
+        let query = inNameOrBodyOnly ? "{name body} : \(pattern)" : pattern
         var found = false
-        try store.db.query("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", [.text(pattern)]) { _ in found = true }
+        try store.db.query("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", [.text(query)]) { _ in found = true }
         return found
     }
 
@@ -2435,9 +3483,11 @@ public final class Searcher {
     static let kindWords: [String: FileKind] = [
         "screenshot": .screenshot, "screenshots": .screenshot, "photo": .image, "photos": .image, "picture": .image,
         "pictures": .image, "image": .image, "images": .image, "pdf": .pdf, "pdfs": .pdf, "paper": .pdf,
-        "papers": .pdf, "document": .doc, "documents": .doc, "note": .doc, "notes": .doc, "video": .video,
-        "videos": .video, "clip": .video, "movie": .video, "audio": .audio, "song": .audio, "podcast": .audio,
-        "voice": .audio, "sound": .audio,
+        "papers": .pdf, "document": .doc, "documents": .doc, "note": .doc, "notes": .doc,
+        "spreadsheet": .doc, "spreadsheets": .doc, "csv": .doc, "slides": .doc, "deck": .doc, "presentation": .doc,
+        "video": .video, "videos": .video, "clip": .video, "clips": .video, "movie": .video, "film": .video,
+        "audio": .audio, "song": .audio, "podcast": .audio, "voice": .audio, "sound": .audio,
+        "recording": .audio, "recordings": .audio, "track": .audio, "memo": .audio,
         "স্ক্রিনশট": .screenshot, "ছবি": .image, "পিডিএফ": .pdf, "নোট": .doc, "ভিডিও": .video, "অডিও": .audio,
         "গান": .audio, "রেকর্ডিং": .audio,
         "لقطة": .screenshot, "صورة": .image, "صور": .image, "مستند": .doc, "ملاحظات": .doc, "فيديو": .video,

@@ -22,14 +22,15 @@ public struct FileRecord: Sendable {
 public final class IndexStore {
     public let directory: URL
     public let db: Database
-    static let schemaVersion: Int64 = 5
+    static let schemaVersion: Int64 = 6
 
     /// Keyword search's tokenizer. Marks (M*) count as letters, so Bengali vowel signs and Arabic harakat stay inside
     /// their words: by default SQLite splits on them ("কলকাতায়" became "কলক", "ত", "য").
     static let tokenizer = "porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'"
-    /// Keyword search's table: words are matched in `body`, normalized (`SearchText`); `original` keeps the text as it's
-    /// written when normalizing changed it (Arabic with hamza or harakat, Bengali with joiners), for showing it.
-    static let ftsColumns = "name, body, original UNINDEXED, tokenize = \"\(tokenizer)\""
+    /// Keyword search's table: exact normalized words live in `name` and `body`; derived subwords, Arabic variants,
+    /// and unspaced-script bigrams live in `extra` (never seen by `snippet(fts, 1, ...)`); `original` keeps the text
+    /// as it's written when normalizing changed it (Arabic with hamza or harakat, Bengali with joiners), for showing it.
+    static let ftsColumns = "name, body, extra, original UNINDEXED, tokenize = \"\(tokenizer)\""
 
     /// When set, `pending`, `pendingCount` and `counts` see only files under these folders: the app's helper sets the
     /// folders that are connected right now, so files on an unplugged drive neither fail nor count as waiting.
@@ -193,6 +194,11 @@ public final class IndexStore {
                 if (1...2).contains(version) { try migrateScreenshotText() }
                 if (1...3).contains(version) { try migrateVectorNames() }
                 if (1...4).contains(version) { try migrateLongFiles() }
+                if (2...5).contains(version) {
+                    try migrateFTSv2()
+                } else if version == 1 {
+                    try db.execute("PRAGMA user_version = \(Self.schemaVersion);")
+                }
             }
         }
     }
@@ -294,10 +300,24 @@ public final class IndexStore {
     private func migrateKeywordSearch() throws {
         try db.execute("CREATE VIRTUAL TABLE fts_new USING fts5(\(Self.ftsColumns))")
         // Row by row: an index can hold tens of megabytes of text, and the app may be the one migrating.
-        try db.query("SELECT rowid, name, body FROM fts") { row in
-            let body = row.text(2) ?? ""
-            try db.run("INSERT INTO fts_new(rowid, name, body, original) VALUES(?, ?, ?, ?)",
-                       [.int(row.int(0)), .text(SearchText.normalized(row.text(1) ?? ""))] + Self.keywordText(body))
+        try db.query("""
+            SELECT fts.rowid, fts.name, fts.body, s.kind, f.path
+            FROM fts
+            LEFT JOIN segments s ON s.id = fts.rowid
+            LEFT JOIN files f ON f.id = s.file
+            """) { row in
+            let rowID = row.int(0)
+            let segKind = row.text(3)
+            if segKind == "name", let path = row.text(4) {
+                try db.run("INSERT INTO fts_new(rowid, name, body, extra, original) VALUES(?, ?, ?, ?, NULL)",
+                           [.int(rowID)] + Self.nameKeywordValues(path))
+            } else {
+                let body = row.text(2) ?? ""
+                let isCode = (segKind == "lines" || segKind == "cells")
+                try db.run("INSERT INTO fts_new(rowid, name, body, extra, original) VALUES(?, ?, ?, ?, ?)",
+                           [.int(rowID), .text(SearchText.normalized(row.text(1) ?? ""))]
+                           + Self.keywordText(body, isCode: isCode))
+            }
         }
         var garbled = Set<Int64>()
         try db.query("""
@@ -353,6 +373,33 @@ public final class IndexStore {
             WHERE kind = 'doc' AND state = 'done' AND json_extract(info, '$.chunks') = '40';
             PRAGMA user_version = 5;
             """)
+    }
+
+    /// Schema 5 → 6: adds the `extra` FTS5 column for CamelCase/alpha-digit subwords, Arabic orthographic and
+    /// definite-prefix variants, and unspaced CJK/Japanese/Thai bigrams while leaving `segments.vec`,
+    /// `segments.modality`, `files.state`, and `meta.fingerprint` completely untouched (zero vector loss).
+    private func migrateFTSv2() throws {
+        try db.execute("CREATE VIRTUAL TABLE fts_new USING fts5(\(Self.ftsColumns))")
+        try db.query("""
+            SELECT fts.rowid, fts.name, fts.body, fts.original, s.kind, f.path
+            FROM fts
+            LEFT JOIN segments s ON s.id = fts.rowid
+            LEFT JOIN files f ON f.id = s.file
+            """) { row in
+            let rowID = row.int(0)
+            let segKind = row.text(4)
+            if segKind == "name", let path = row.text(5) {
+                try db.run("INSERT INTO fts_new(rowid, name, body, extra, original) VALUES(?, ?, ?, ?, NULL)",
+                           [.int(rowID)] + Self.nameKeywordValues(path))
+            } else {
+                let source = row.text(3) ?? row.text(2) ?? ""
+                let isCode = (segKind == "lines" || segKind == "cells")
+                try db.run("INSERT INTO fts_new(rowid, name, body, extra, original) VALUES(?, ?, ?, ?, ?)",
+                           [.int(rowID), .text(SearchText.normalized(row.text(1) ?? ""))]
+                           + Self.keywordText(source, isCode: isCode))
+            }
+        }
+        try db.execute("DROP TABLE fts; ALTER TABLE fts_new RENAME TO fts; PRAGMA user_version = 6;")
     }
     // MARK: Meta
 
@@ -459,9 +506,8 @@ public final class IndexStore {
         try db.ensureTransaction {   // the path and its name entry together
             try db.run("UPDATE files SET path = ? WHERE id = ?", [.text(path), .int(id)])
             try db.run("""
-                UPDATE fts SET name = ?, body = ? WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind = 'name')
-                """, [.text(SearchText.normalized(Self.nameText(path))), .text(SearchText.normalized(Self.folderText(path))),
-                      .int(id)])
+                UPDATE fts SET name = ?, body = ?, extra = ? WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind = 'name')
+                """, Self.nameKeywordValues(path) + [.int(id)])
         }
     }
 
@@ -685,9 +731,12 @@ public final class IndexStore {
     // MARK: Segments
 
     /// Adds a segment; `text` goes into keyword search (normalized, see `SearchText`), `vector` into meaning search.
+    /// `isCode` overrides code-token handling for `extra` (defaults to `true` for `.lines` and `.cells`).
     public func addSegment(file: Int64, kind: SegmentKind, modality: Modality, loc: Double? = nil, locEnd: Double? = nil,
-                           excerpt: String? = nil, text: String? = nil, vector: [Float]? = nil) throws {
+                           excerpt: String? = nil, text: String? = nil, vector: [Float]? = nil,
+                           isCode: Bool? = nil) throws {
         let validVector = vector.flatMap { Vectors.isValid($0) ? $0 : nil }
+        let codeText = isCode ?? (kind == .lines || kind == .cells)
         try db.ensureTransaction {   // the segment and its keyword text together
             try db.run("INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, ?)",
                        [.int(file), .text(kind.rawValue),
@@ -695,23 +744,35 @@ public final class IndexStore {
                         .optional(loc), .optional(locEnd), .optional(excerpt),
                         validVector.map { .blob(Vectors.half($0)) } ?? .null])
             if let text, !text.isEmpty {
-                try db.run("INSERT INTO fts(rowid, name, body, original) VALUES(?, '', ?, ?)",
-                           [.int(db.lastInsertID)] + Self.keywordText(text))
+                try db.run("INSERT INTO fts(rowid, name, body, extra, original) VALUES(?, '', ?, ?, ?)",
+                           [.int(db.lastInsertID)] + Self.keywordText(text, isCode: codeText))
             }
         }
     }
 
-    /// `body` and `original` for keyword search: the normalized text, and the text as written if that differs.
-    static func keywordText(_ text: String) -> [SQLValue] {
+    /// `body`, `extra` and `original` for keyword search: the normalized text, derived FTS tokens, and the text as
+    /// written if normalizing changed it.
+    static func keywordText(_ text: String, isCode: Bool = false) -> [SQLValue] {
         let normalized = SearchText.normalized(text)
-        return [.text(normalized), normalized == text ? .null : .text(text)]
+        let extra = SearchText.ftsExtra(for: text, isCode: isCode)
+        return [.text(normalized), .text(extra), normalized == text ? .null : .text(text)]
+    }
+
+    /// `name`, `body` (folder) and `extra` for a file's name FTS row.
+    static func nameKeywordValues(_ path: String) -> [SQLValue] {
+        let rawName = nameText(path)
+        let rawFolder = folderText(path)
+        return [
+            .text(SearchText.normalized(rawName)),
+            .text(SearchText.normalized(rawFolder)),
+            .text(SearchText.ftsNameExtra(name: rawName, folder: rawFolder)),
+        ]
     }
 
     private func addNameRow(file: Int64, path: String) throws {
         try db.run("INSERT INTO segments(file, kind, modality) VALUES(?, 'name', 'none')", [.int(file)])
-        try db.run("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)",
-                   [.int(db.lastInsertID), .text(SearchText.normalized(Self.nameText(path))),
-                    .text(SearchText.normalized(Self.folderText(path)))])
+        try db.run("INSERT INTO fts(rowid, name, body, extra) VALUES(?, ?, ?, ?)",
+                   [.int(db.lastInsertID)] + Self.nameKeywordValues(path))
     }
 
     private func deleteSegments(of file: Int64, keepingName: Bool) throws {

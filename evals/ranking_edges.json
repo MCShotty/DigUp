@@ -1,0 +1,190 @@
+{
+ "base": "~/DigUpTestbed",
+ "queries": [
+  {
+   "q": "quantum entanglement laboratory report",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "orthodontic braces dental insurance claim",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "blockchain smart contract solidity audit",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "annual tax return form 1040",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "kubernetes helm chart ingress configuration",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "volcano eruption evacuation notice iceland",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "mortgage refinancing interest rate agreement",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "bicycle repair manual derailleur adjustment",
+   "expect": [],
+   "tag": "negative"
+  },
+  {
+   "q": "\"design review moved to Thursday\"",
+   "expect": [
+    "synthetic/docs/Meeting notes.rtf"
+   ],
+   "tag": "phrase"
+  },
+  {
+   "q": "\"Yoshida trail at the fifth station\"",
+   "expect": [
+    "synthetic/docs/Annual notes 2026.pdf@2-2"
+   ],
+   "tag": "phrase"
+  },
+  {
+   "q": "\"BLUE BOTTLE COFFEE\"",
+   "expect": [
+    "synthetic/docs/Scan 2026-09-14.pdf"
+   ],
+   "tag": "phrase"
+  },
+  {
+   "q": "\"raw-water impeller\"",
+   "expect": [
+    "synthetic/long/Sailing log 2025.pdf@41-41"
+   ],
+   "tag": "phrase"
+  },
+  {
+   "q": "\"ModuleNotFoundError: No module named\"",
+   "expect": [
+    "synthetic/screenshots/shot_python_traceback.png"
+   ],
+   "tag": "phrase"
+  },
+  {
+   "q": "\"dish soap\"",
+   "expect": [
+    "synthetic/docs/Groceries.txt"
+   ],
+   "tag": "phrase"
+  },
+  {
+   "q": "milk eggs bread -soap",
+   "expect": [
+    "synthetic/audio/speech_groceries.wav"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "revenue europe -engineers",
+   "expect": [
+    "synthetic/audio/speech_revenue.wav"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "tokyo flight Haneda -kamakura",
+   "expect": [
+    "synthetic/screenshots/shot_flight_booking.png"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "tokyo flight Haneda -K7Q2LM",
+   "expect": [
+    "synthetic/docs/Tokyo itinerary.md"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "cosine similarity swift -heap",
+   "expect": [
+    "synthetic/screenshots/shot_swift_code.png"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "cosine similarity swift -SearchIndex",
+   "expect": [
+    "synthetic/docs/Vector search notes.docx"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "penguin -zebra -parrot -zoo",
+   "expect": [
+    "synthetic/img/Animals-Penguin.jpg",
+    "traps/duplicates/penguin.jpg",
+    "traps/duplicates/penguin copy.jpg"
+   ],
+   "tag": "exclude"
+  },
+  {
+   "q": "penguin copy",
+   "expect": [
+    "traps/duplicates/penguin copy.jpg",
+    "traps/duplicates/penguin.jpg",
+    "synthetic/img/Animals-Penguin.jpg"
+   ],
+   "tag": "duplicate"
+  },
+  {
+   "q": "a penguin photo",
+   "expect": [
+    "synthetic/img/Animals-Penguin.jpg",
+    "traps/duplicates/penguin.jpg",
+    "traps/duplicates/penguin copy.jpg",
+    "synthetic/video/penguin_zebra_parrot_18s.mp4@0-6",
+    "traps/real-mpeg-ts/zoo clip.ts@0-6"
+   ],
+   "tag": "duplicate"
+  },
+  {
+   "q": "zebra video clip",
+   "expect": [
+    "synthetic/video/penguin_zebra_parrot_18s.mp4@5-12",
+    "traps/real-mpeg-ts/zoo clip.ts@5-12"
+   ],
+   "tag": "duplicate"
+  },
+  {
+   "q": "parrot video clip",
+   "expect": [
+    "synthetic/video/penguin_zebra_parrot_18s.mp4@11-18",
+    "traps/real-mpeg-ts/zoo clip.ts@11-18"
+   ],
+   "tag": "duplicate"
+  },
+  {
+   "q": "sunflower yellow flower",
+   "expect": [
+    "synthetic/img/Flowers-Sunflower.jpg",
+    "traps/Names with spaces & ünïcödé/Café menü — 日本語.jpg"
+   ],
+   "tag": "duplicate"
+  },
+  {
+   "q": "weather forecast rain London",
+   "expect": [
+    "synthetic/screenshots/shot_weather.png",
+    "traps/MyProject/screenshots/Screenshot 2026-10-02 at 8.15.40 AM.png"
+   ],
+   "tag": "duplicate"
+  }
+ ]
+}

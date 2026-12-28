@@ -1585,7 +1585,7 @@ public final class Indexer {
                     try store.addSegment(file: file.id, kind: code.cells == nil ? .lines : .cells, modality: .text,
                                          loc: Double(piece.first), locEnd: Double(piece.last),
                                          excerpt: CodeExtractor.summary(piece.text), text: piece.text,
-                                         vector: vector[offset])
+                                         vector: vector[offset], isCode: true)
                 }
                 var info = ["lines": "\(code.lines)"]
                 info["cells"] = code.cells.map(String.init)

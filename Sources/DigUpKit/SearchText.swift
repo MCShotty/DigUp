@@ -113,11 +113,335 @@ public enum SearchText {
         return found
     }
 
+    private static let arabicDefinitePrefix = "\u{0627}\u{0644}"
+    private static let arabicDefiniteStopwords: Set<String> = ["التي", "الذي", "الذين", "اللاتي", "اللواتي"]
+    private static let arabicAllah = "\u{0627}\u{0644}\u{0644}\u{0647}"
+
+    /// Derived FTS5 tokens for the `extra` column: CamelCase/alpha-digit subwords, Arabic orthographic (`ة→ه`, `ى→ي`)
+    /// and definite-prefix (`ال`) stems, and overlapping 2-`Character` bigrams over unspaced script runs.
+    /// Deduplicated per segment; tokens identical to their original normalized word are omitted.
+    public static func ftsExtra(for rawText: String, isCode: Bool = false) -> String {
+        _ = isCode
+        let norm = normalized(rawText)
+        guard !norm.isEmpty else { return "" }
+        var seen = Set<String>()
+        var emitted: [String] = []
+        func emit(_ candidate: String, originalLower: String) {
+            guard !candidate.isEmpty, candidate != originalLower, seen.insert(candidate).inserted else { return }
+            emitted.append(candidate)
+        }
+        // Split by Character (not scalar) so combining marks (Thai/Indic/Arabic) stay attached to their base letters.
+        var tokenStart: String.Index?
+        var index = norm.startIndex
+        func processToken(_ rawToken: Substring) {
+            let token = String(rawToken)
+            let lower = token.lowercased()
+            for part in splitIdentifierTokens(token) {
+                emit(part, originalLower: lower)
+            }
+            if lower.unicodeScalars.contains(where: { Script.arabic.contains($0.value) }) {
+                let folded = foldArabicOrthography(lower)
+                emit(folded, originalLower: lower)
+                if !arabicDefiniteStopwords.contains(lower), lower.hasPrefix(arabicDefinitePrefix) {
+                    let stem = String(String.UnicodeScalarView(lower.unicodeScalars.dropFirst(2)))
+                    if stem.unicodeScalars.count >= 3 {
+                        emit(stem, originalLower: lower)
+                        emit(foldArabicOrthography(stem), originalLower: lower)
+                    }
+                }
+            }
+            if lower.unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) {
+                for bigram in unspacedBigrams(normalized: lower) {
+                    emit(bigram, originalLower: lower)
+                }
+            }
+        }
+        while index < norm.endIndex {
+            let ch = norm[index]
+            if isWordCharacter(ch) {
+                if tokenStart == nil { tokenStart = index }
+            } else if let start = tokenStart {
+                processToken(norm[start..<index])
+                tokenStart = nil
+            }
+            index = norm.index(after: index)
+        }
+        if let start = tokenStart {
+            processToken(norm[start..<norm.endIndex])
+        }
+        return emitted.joined(separator: " ")
+    }
+
+    /// Derived FTS5 tokens for a file's name row, combining filename (`isCode: true`) and folder (`isCode: false`).
+    public static func ftsNameExtra(name: String, folder: String) -> String {
+        var seen = Set<String>()
+        var tokens: [String] = []
+        for source in [ftsExtra(for: name, isCode: true), ftsExtra(for: folder, isCode: false)] where !source.isEmpty {
+            for token in source.split(separator: " ") {
+                let word = String(token)
+                if seen.insert(word).inserted { tokens.append(word) }
+            }
+        }
+        return tokens.joined(separator: " ")
+    }
+
+    /// Overlapping 2-`Character` bigrams over contiguous runs of unspaced-script word characters (preserving combining
+    /// marks such as Thai vowels/tones). Returns empty when no unspaced run has at least 2 `Character`s.
+    /// Preserves order and duplicates so query-side callers can form exact adjacent FTS5 phrases.
+    public static func unspacedBigrams(_ word: String) -> [String] {
+        let norm = normalized(word).lowercased()
+        guard norm.unicodeScalars.contains(where: { Script.isUnspaced($0.value) }) else { return [] }
+        return unspacedBigrams(normalized: norm)
+    }
+
+    private static func unspacedBigrams(normalized norm: String) -> [String] {
+        var bigrams: [String] = []
+        var run: [Character] = []
+        func flush() {
+            if run.count >= 2 {
+                for i in 0..<(run.count - 1) {
+                    bigrams.append(String([run[i], run[i + 1]]))
+                }
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+        for ch in norm {
+            if isUnspacedWordCharacter(ch) {
+                run.append(ch)
+            } else if !run.isEmpty {
+                flush()
+            }
+        }
+        if !run.isEmpty { flush() }
+        return bigrams
+    }
+
+    /// Unique normalized query variants for bidirectional Arabic matching (`ة↔ه`, `ى↔ي`, and definite `ال` stripping
+    /// when at least 3 Unicode scalars remain, skipping stopwords).
+    public static func arabicQueryVariants(_ word: String) -> [String] {
+        let base = normalized(word).lowercased()
+        guard !base.isEmpty else { return [] }
+        guard base.unicodeScalars.contains(where: { Script.arabic.contains($0.value) }) else {
+            return [base]
+        }
+        var variants: [String] = []
+        var seen = Set<String>()
+        func add(_ value: String) {
+            if !value.isEmpty && seen.insert(value).inserted {
+                variants.append(value)
+            }
+        }
+        add(base)
+        add(foldArabicOrthography(base))
+        let isProtected = arabicDefiniteStopwords.contains(base) || base == arabicAllah
+        if !isProtected, let reversed = reverseTrailingArabicOrthography(base) {
+            add(reversed)
+        }
+        if !isProtected, base.hasPrefix(arabicDefinitePrefix) {
+            let stem = String(String.UnicodeScalarView(base.unicodeScalars.dropFirst(2)))
+            if stem.unicodeScalars.count >= 3 {
+                add(stem)
+                add(foldArabicOrthography(stem))
+                if let reversedStem = reverseTrailingArabicOrthography(stem) {
+                    add(reversedStem)
+                }
+            }
+        }
+        return variants
+    }
+
+    private static func foldArabicOrthography(_ word: String) -> String {
+        var changed = false
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(word.unicodeScalars.count)
+        for scalar in word.unicodeScalars {
+            switch scalar.value {
+            case 0x0629: out.append("\u{0647}"); changed = true   // ة → ه
+            case 0x0649: out.append("\u{064A}"); changed = true   // ى → ي
+            default: out.append(scalar)
+            }
+        }
+        return changed ? String(out) : word
+    }
+
+    private static func reverseTrailingArabicOrthography(_ word: String) -> String? {
+        let scalars = word.unicodeScalars
+        guard scalars.count >= 3, let last = scalars.last else { return nil }
+        switch last.value {
+        case 0x0647: return String(String.UnicodeScalarView(scalars.dropLast())) + "\u{0629}"   // ه → ة
+        case 0x064A: return String(String.UnicodeScalarView(scalars.dropLast())) + "\u{0649}"   // ي → ى
+        default: return nil
+        }
+    }
+
+    private static func isUnspacedWordCharacter(_ character: Character) -> Bool {
+        guard let first = character.unicodeScalars.first, Script.isUnspaced(first.value) else { return false }
+        return character.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    }
+
+    private static func splitIdentifierTokens(_ token: String) -> [String] {
+        let scalars = Array(token.unicodeScalars)
+        guard scalars.count >= 2, scalars.count <= 80 else { return [] }
+        func isLower(_ s: Unicode.Scalar) -> Bool { s.properties.isLowercase }
+        func isUpper(_ s: Unicode.Scalar) -> Bool { s.properties.isUppercase }
+        func isDigit(_ s: Unicode.Scalar) -> Bool { s.value >= 0x30 && s.value <= 0x39 }
+        func isLetter(_ s: Unicode.Scalar) -> Bool { s.properties.isAlphabetic }
+
+        // Pass 1: CamelCase & digit->letter boundaries (`lower->upper`, `upper->upper+lower`, `digit->letter`).
+        var camelParts: [String] = []
+        var start = 0
+        for i in 1..<scalars.count {
+            let prev = scalars[i - 1]
+            let curr = scalars[i]
+            let next = (i + 1 < scalars.count) ? scalars[i + 1] : nil
+            let lowerToUpper = isLower(prev) && isUpper(curr)
+            let acronymToWord = isUpper(prev) && isUpper(curr) && (next.map(isLower) ?? false)
+            let digitToLetter = isDigit(prev) && isLetter(curr)
+            if lowerToUpper || acronymToWord || digitToLetter {
+                camelParts.append(String(String.UnicodeScalarView(scalars[start..<i])))
+                start = i
+            }
+        }
+        camelParts.append(String(String.UnicodeScalarView(scalars[start..<scalars.count])))
+
+        // Guard against hashes, base64 strings, and minified identifiers.
+        if camelParts.count > 12 { return [] }
+        if camelParts.count >= 4 {
+            let totalScalars = camelParts.reduce(0) { $0 + $1.unicodeScalars.count }
+            if totalScalars <= camelParts.count * 2 { return [] }
+        }
+
+        var result: [String] = []
+        var hasSplit = camelParts.count > 1
+        for part in camelParts {
+            let partScalars = Array(part.unicodeScalars)
+            if partScalars.count >= 2 {
+                result.append(part.lowercased())
+            }
+            // Pass 2: split `letter->digit` inside a part when preceded by >= 2 letters (`Grok4` -> `grok 4`,
+            // while keeping `Q3` intact in `Q3Report` -> `q3 report`).
+            var subStart = 0
+            var letterRun = isLetter(partScalars[0]) ? 1 : 0
+            var subParts: [(text: String, allDigits: Bool)] = []
+            for i in 1..<partScalars.count {
+                let prev = partScalars[i - 1]
+                let curr = partScalars[i]
+                if isLetter(prev) && isDigit(curr) && letterRun >= 2 {
+                    let prefix = String(String.UnicodeScalarView(partScalars[subStart..<i]))
+                    subParts.append((prefix.lowercased(), false))
+                    subStart = i
+                    letterRun = 0
+                } else if isDigit(prev) && isLetter(curr) {
+                    let digits = String(String.UnicodeScalarView(partScalars[subStart..<i]))
+                    subParts.append((digits, true))
+                    subStart = i
+                    letterRun = 1
+                } else if isLetter(curr) {
+                    letterRun += 1
+                } else {
+                    letterRun = 0
+                }
+            }
+            if subStart > 0 {
+                hasSplit = true
+                let tail = partScalars[subStart..<partScalars.count]
+                let tailText = String(String.UnicodeScalarView(tail))
+                let tailAllDigits = !tail.isEmpty && tail.allSatisfy(isDigit)
+                subParts.append((tailText.lowercased(), tailAllDigits))
+                if subParts.count <= 8 {
+                    for sub in subParts where sub.allDigits || sub.text.unicodeScalars.count >= 2 {
+                        result.append(sub.text)
+                    }
+                }
+            }
+        }
+        return hasSplit ? result : []
+    }
+
+    private static func isSubwordBoundary(before: Character, at: Character, after: Character?) -> Bool {
+        if !isWordCharacter(before) { return true }
+        let beforeLower = before.unicodeScalars.last?.properties.isLowercase ?? false
+        let beforeUpper = before.unicodeScalars.last?.properties.isUppercase ?? false
+        let beforeDigit = before.unicodeScalars.last.map { $0.value >= 0x30 && $0.value <= 0x39 } ?? false
+        let beforeLetter = before.unicodeScalars.last?.properties.isAlphabetic ?? false
+        let atUpper = at.unicodeScalars.first?.properties.isUppercase ?? false
+        let atDigit = at.unicodeScalars.first.map { $0.value >= 0x30 && $0.value <= 0x39 } ?? false
+        let atLetter = at.unicodeScalars.first?.properties.isAlphabetic ?? false
+        let afterLower = after?.unicodeScalars.first?.properties.isLowercase ?? false
+        if beforeLower && atUpper { return true }
+        if beforeUpper && atUpper && afterLower { return true }
+        if (beforeLetter && atDigit) || (beforeDigit && atLetter) { return true }
+        return false
+    }
+
+    private static func relaxedMatches(of word: String, needle: String, in text: String, folded: Folded,
+                                       haystack: NSString, allowPrefix: Bool) -> [Range<String.Index>] {
+        let isArabic = needle.unicodeScalars.contains { Script.arabic.contains($0.value) }
+        let unspaced = needle.unicodeScalars.contains { Script.isUnspaced($0.value) }
+        let prefix = allowPrefix || inflects(word)
+        let needles = isArabic ? arabicQueryVariants(word) : [needle]
+        var found: [Range<String.Index>] = []
+        for candidate in needles where !candidate.isEmpty && hasBaseScalar(candidate) {
+            var searchRange = NSRange(location: 0, length: haystack.length)
+            while found.count < 500, searchRange.length > 0 {
+                let hit = haystack.range(of: candidate, options: [.caseInsensitive, .diacriticInsensitive],
+                                         range: searchRange)
+                guard hit.location != NSNotFound, hit.length > 0 else { break }
+                searchRange = NSRange(location: hit.upperBound, length: haystack.length - hit.upperBound)
+                guard var range = folded.original(hit) else { continue }
+                if !unspaced {
+                    // Left boundary: word start, optional Arabic `ال` at word start, or CamelCase/alpha-digit boundary.
+                    if range.lowerBound > text.startIndex {
+                        let prevIdx = text.index(before: range.lowerBound)
+                        let prev = text[prevIdx]
+                        let at = text[range.lowerBound]
+                        let afterIdx = text.index(after: range.lowerBound)
+                        let after = afterIdx < text.endIndex ? text[afterIdx] : nil
+                        var leftOK = isSubwordBoundary(before: prev, at: at, after: after)
+                        if !leftOK, isArabic, hit.location >= 2,
+                           haystack.substring(with: NSRange(location: hit.location - 2, length: 2)) == arabicDefinitePrefix,
+                           let withPrefix = folded.original(NSRange(location: hit.location - 2, length: hit.length + 2)) {
+                            let prefixStartOK = withPrefix.lowerBound == text.startIndex
+                                || !isWordCharacter(text[text.index(before: withPrefix.lowerBound)])
+                            if prefixStartOK {
+                                range = withPrefix.lowerBound..<range.upperBound
+                                leftOK = true
+                            }
+                        }
+                        if !leftOK { continue }
+                    }
+                    // Right boundary: word end, CamelCase/alpha-digit boundary, or inflected/prefix extension.
+                    if range.upperBound < text.endIndex, isWordCharacter(text[range.upperBound]) {
+                        let last = text[text.index(before: range.upperBound)]
+                        let next = text[range.upperBound]
+                        let afterNextIdx = text.index(after: range.upperBound)
+                        let afterNext = afterNextIdx < text.endIndex ? text[afterNextIdx] : nil
+                        if isSubwordBoundary(before: last, at: next, after: afterNext) {
+                            // Keep highlight on the subword itself (e.g. `«payment»Declined`).
+                        } else if prefix {
+                            var end = range.upperBound
+                            while end < text.endIndex, isWordCharacter(text[end]) { end = text.index(after: end) }
+                            range = range.lowerBound..<end
+                        } else {
+                            continue
+                        }
+                    }
+                }
+                if found.contains(where: { $0.overlaps(range) }) { continue }
+                found.append(range)
+            }
+        }
+        return found
+    }
+
     /// One line from `text` around the first of `terms` it has, the terms marked « » as SQLite's snippet() marks them:
     /// the excerpt of a keyword match, from the text as it's written. Nil when none of the terms is in it.
     /// Terms listed in `prefixTerms` also match as word prefixes (e.g. live typing `prefixLast` or auto-prefix terms).
+    /// When `relaxedFallback` is true and standard whole-word matching finds nothing, allows CamelCase/alpha-digit
+    /// subword boundaries (never mid-lowercase), Arabic `ة↔ه`/`ى↔ي`/optional leading `ال`, and unspaced substrings.
     public static func snippet(_ text: String, terms: [String], words: Int = 12,
-                               prefixTerms: Set<String> = []) -> String? {
+                               prefixTerms: Set<String> = [],
+                               relaxedFallback: Bool = false) -> String? {
         let prepared: [(word: String, needle: String)] = terms.compactMap { word in
             let needle = normalized(word).lowercased()
             guard !needle.isEmpty, hasBaseScalar(needle) else { return nil }
@@ -134,6 +458,13 @@ public enum SearchText {
             let allowPrefix = normalizedPrefixes.contains(entry.needle)
             marks.append(contentsOf: matches(of: entry.word, needle: entry.needle, in: text,
                                              folded: folded, haystack: haystack, allowPrefix: allowPrefix))
+        }
+        if marks.isEmpty, relaxedFallback {
+            for entry in prepared {
+                let allowPrefix = normalizedPrefixes.contains(entry.needle)
+                marks.append(contentsOf: relaxedMatches(of: entry.word, needle: entry.needle, in: text,
+                                                        folded: folded, haystack: haystack, allowPrefix: allowPrefix))
+            }
         }
         marks.sort {
             if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }

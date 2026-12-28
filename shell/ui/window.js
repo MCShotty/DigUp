@@ -241,22 +241,37 @@ function mergedFilterParams(parsed) {
     return f ? f.kinds : null;
   })();
   const kinds = kindsFromChip || (!isCode() ? parsed.filter.kinds : null);
+  const excluded_kinds = !isCode() ? (parsed.filter.excluded_kinds || null) : null;
   const ext = parsed.filter.ext || null;
+  const excluded_ext = parsed.filter.excluded_ext || null;
   const folder = parsed.filter.folder || state.filters.folder || null;
+  const excluded_folders = parsed.filter.excluded_folders || null;
   const uiAfter = state.filters.date ? parseDateOperatorValue(state.filters.date) : null;
   const modified_after = parsed.filter.modified_after != null ? parsed.filter.modified_after : uiAfter;
   const modified_before = parsed.filter.modified_before != null ? parsed.filter.modified_before : null;
+  const min_size = parsed.filter.min_size != null ? parsed.filter.min_size : null;
+  const max_size = parsed.filter.max_size != null ? parsed.filter.max_size : null;
   const sort = parsed.sort || (state.filters.sort && state.filters.sort !== "relevance" ? state.filters.sort : null);
-  const filterSig = JSON.stringify({ ext, folder, modified_after, modified_before, sort });
-  return { kinds, ext, folder, modified_after, modified_before, sort, filterSig };
+  const filterSig = JSON.stringify({
+    excluded_kinds, ext, excluded_ext, folder, excluded_folders, modified_after, modified_before, min_size, max_size, sort,
+  });
+  return {
+    kinds, excluded_kinds, ext, excluded_ext, folder, excluded_folders,
+    modified_after, modified_before, min_size, max_size, sort, filterSig,
+  };
 }
 
 function applyOptionalParams(req, params, includeKinds = true) {
   if (includeKinds && params.kinds && params.kinds.length) req.kinds = params.kinds;
+  if (params.excluded_kinds && params.excluded_kinds.length) req.excluded_kinds = params.excluded_kinds;
   if (params.ext && params.ext.length) req.ext = params.ext;
+  if (params.excluded_ext && params.excluded_ext.length) req.excluded_ext = params.excluded_ext;
   if (params.folder) req.folder = params.folder;
+  if (params.excluded_folders && params.excluded_folders.length) req.excluded_folders = params.excluded_folders;
   if (params.modified_after != null) req.modified_after = params.modified_after;
   if (params.modified_before != null) req.modified_before = params.modified_before;
+  if (params.min_size != null) req.min_size = params.min_size;
+  if (params.max_size != null) req.max_size = params.max_size;
   if (params.sort) req.sort = params.sort;
   return req;
 }
@@ -308,7 +323,9 @@ function run({ immediate = false, fromFilter = false } = {}) {
   const text = parsed.cleanQuery;
   const params = mergedFilterParams(parsed);
   const filterBrowse = !text && !state.similar && Boolean(
-    params.ext || params.folder || params.modified_after != null || params.modified_before != null
+    params.ext || params.excluded_ext || params.excluded_kinds || params.folder || params.excluded_folders
+    || params.modified_after != null || params.modified_before != null
+    || params.min_size != null || params.max_size != null
     || (!code && parsed.filter.kinds),
   );
   state.codePhase = null;
@@ -494,14 +511,17 @@ function run({ immediate = false, fromFilter = false } = {}) {
 
 function stripInlineOperators(raw, keysToStrip) {
   const targets = new Set(keysToStrip.map((k) => k.toLowerCase()));
-  const text = String(raw ?? "");
-  const tokenRe = /(?:([a-zA-Z]+):(?:"([^"]*)"|'([^']*)'|(\S*))|("[^"]*"|'[^']*'|\S+))/g;
   const kept = [];
-  let match;
-  while ((match = tokenRe.exec(text)) !== null) {
-    const [full, rawKey] = match;
-    if (rawKey && targets.has(rawKey.toLowerCase())) continue;
-    kept.push(full);
+  for (const tok of splitQueryTokens(raw)) {
+    const t = tok.text;
+    if (!t.startsWith('"') && !t.startsWith('-"')) {
+      const colon = t.indexOf(":");
+      if (colon > 0) {
+        const rawKey = t.slice(0, colon).toLowerCase();
+        if (targets.has(rawKey)) continue;
+      }
+    }
+    kept.push(t);
   }
   return kept.join(" ").trim();
 }
@@ -693,6 +713,9 @@ function toggleHelp() {
     ["after:7d", "Modified after today, 7d, 30d, 1y, YYYY-MM-DD"],
     ["before:2026-01-01", "Modified before a date"],
     ["kind:screenshot", "Match screenshot, image, pdf, doc, video, audio"],
+    ['"exact phrase"', "Match exact adjacent words"],
+    ["-word -ext:pdf", "Exclude a term, phrase, or filter (-in:, -kind:)"],
+    ["size:>10mb", "Filter by size (larger:10mb, smaller:1mb)"],
     ["sort:newest", "Sort by relevance, newest, oldest, largest, name"],
     ["code: backoff", "Search indexed code repositories"],
   ];
@@ -1051,7 +1074,12 @@ function cell(hit) {
   item.dataset.path = hit.path;
   item.setAttribute("role", "option");
   item.setAttribute("aria-selected", String(selected));
-  item.setAttribute("aria-label", `${KIND_TITLE[hit.kind] || "File"}, ${titleOf(hit)}, ${reasonOf(hit)}`);
+  const place = placeOf(hit);
+  const dupText = duplicateBadgeText(hit);
+  item.setAttribute(
+    "aria-label",
+    `${KIND_TITLE[hit.kind] || "File"}, ${titleOf(hit)}, ${reasonOf(hit)}${dupText ? `, ${dupText}` : ""}`,
+  );
   if (hit.kind === "app" && hit.info?.icon) item.dataset.thumb = hit.info.icon;
   const picture = element("div", "picture");
   picture.append(cellPicture(hit));
@@ -1069,8 +1097,17 @@ function cell(hit) {
     pin.setAttribute("aria-label", "Pinned");
     picture.append(pin);
   }
-  const place = placeOf(hit);
-  if (place) picture.append(element("span", "place on-image", place));
+  if (place || dupText) {
+    const bar = element("div", "cell-badges");
+    if (dupText) {
+      const dupCount = duplicateCountOf(hit);
+      const dup = element("span", "dup-badge on-image", dupText);
+      dup.title = `${dupCount} similar ${dupCount === 1 ? "file" : "files"} folded`;
+      bar.append(dup);
+    }
+    if (place) bar.append(element("span", "place on-image", place));
+    picture.append(bar);
+  }
   const name = element("div", "name");
   const nameBdi = document.createElement("bdi");
   nameBdi.dir = "auto";
@@ -1234,7 +1271,12 @@ function codeRow(hit, weaker) {
   item.dataset.path = hit.path;
   item.setAttribute("role", "option");
   item.setAttribute("aria-selected", String(selected));
-  item.setAttribute("aria-label", `Code, ${nameOf(hit.path)}, ${span(hit) || reasonOf(hit)}`);
+  const place = placeOf(hit);
+  const dupText = duplicateBadgeText(hit);
+  item.setAttribute(
+    "aria-label",
+    `Code, ${nameOf(hit.path)}, ${span(hit) || reasonOf(hit)}${dupText ? `, ${dupText}` : ""}`,
+  );
   const icon = element("div", "icon");
   icon.innerHTML = iconSvg("code");
   const text = element("div", "text");
@@ -1251,8 +1293,13 @@ function codeRow(hit, weaker) {
     star.setAttribute("aria-label", "Pinned");
     head.append(star);
   }
-  const place = placeOf(hit);
   if (place) head.append(element("span", "place", place));
+  if (dupText) {
+    const dupCount = duplicateCountOf(hit);
+    const dup = element("span", "dup-badge", dupText);
+    dup.title = `${dupCount} similar ${dupCount === 1 ? "file" : "files"} folded`;
+    head.append(dup);
+  }
   head.append(folderLine(folderOf(hit), "span"));
   text.append(head);
   if (hit.excerpt) {
@@ -2372,7 +2419,7 @@ function codeLines(hit, { debounceHeavy = false, forBig = false } = {}) {
       const number = element("span", "number", String(first + offset));
       number.style.width = `${width}ch`;
       const code = element("span");
-      code.innerHTML = highlighted(line || " ", state.text, found);
+      code.innerHTML = highlighted(line || " ", state.text, found, true);
       if (firstMarked == null && code.querySelector("mark")) firstMarked = offset;
       rowEl.append(number, code);
       box.append(rowEl);
@@ -2514,7 +2561,12 @@ function exactTime(seconds) {
 /// F3: Collapsible "Details" metadata disclosure backed by `ask({ op: "file_info" })`.
 function fileDetailsDisclosure(hit) {
   const detailsEl = element("details", "file-details");
+  const dupPaths = duplicatePathsOf(hit);
+  const dupText = duplicateBadgeText(hit);
   const summaryEl = element("summary", "", "Details");
+  if (dupText) {
+    summaryEl.append(element("span", "dup-summary-badge", dupText));
+  }
   const bodyEl = element("div", "details-body");
   detailsEl.append(summaryEl, bodyEl);
 
@@ -2543,6 +2595,34 @@ function fileDetailsDisclosure(hit) {
       const r = element("div", "meta-row");
       r.append(element("span", "meta-k", k), element("span", "meta-v", String(v)));
       bodyEl.append(r);
+    }
+    if (dupPaths.length) {
+      const dupRow = element("div", "meta-row dup-row");
+      dupRow.append(element("span", "meta-k", "Similar"));
+      const list = element("div", "dup-list");
+      for (const dupPath of dupPaths) {
+        const item = element("div", "dup-item");
+        const openBtn = element("button", "dup-open", nameOf(dupPath));
+        openBtn.type = "button";
+        openBtn.title = dupPath;
+        openBtn.onmousedown = (e) => e.preventDefault();
+        openBtn.onclick = () => {
+          const req = hit.kind === "code"
+            ? invoke("open_code", { path: dupPath, line: 1 })
+            : invoke("open_path", { path: dupPath });
+          req.catch(failed);
+        };
+        const revealBtn = element("button", "dup-reveal", "Show");
+        revealBtn.type = "button";
+        revealBtn.title = `Show ${nameOf(dupPath)} in ${FILE_MANAGER}`;
+        revealBtn.setAttribute("aria-label", `Show ${nameOf(dupPath)} in ${FILE_MANAGER}`);
+        revealBtn.onmousedown = (e) => e.preventDefault();
+        revealBtn.onclick = () => invoke("reveal", { path: dupPath }).catch(failed);
+        item.append(openBtn, revealBtn);
+        list.append(item);
+      }
+      dupRow.append(list);
+      bodyEl.append(dupRow);
     }
   };
 
