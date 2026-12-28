@@ -416,7 +416,7 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
 .video-inline figcaption { margin-top: 10px; text-align: center; font-size: var(--fs-sm); color: var(--ink-3); }
 .stage-shortcut { display: inline-flex; align-items: center; gap: 8px; }
 .caps { display: inline-flex; gap: 4px; }
-.cap { min-width: 2em; }
+.cap { min-width: 2em; white-space: nowrap; flex-shrink: 0; }
 
 /* ---------------------------------------------------------------- sections */
 
@@ -429,7 +429,7 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
 .section-head p { margin-top: 16px; font-size: var(--fs-lg); color: var(--ink-2); }
 
 /* the space: real points aligned to full container width, plain dark surface, colorblind-distinct hues */
-.space { width: 100%; margin: 0; }
+figure.space { width: 100%; margin: 0; }
 .space-plane {
   --sp-ink: #f4f2ea; --sp-ink-2: rgba(244, 242, 234, 0.72); --sp-ink-3: rgba(244, 242, 234, 0.60); --sp-find: #f2a22a; --sp-gold: #ffd166;
   position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-lg); overflow: hidden; container-type: inline-size; color: var(--sp-ink);

@@ -188,7 +188,7 @@ extension Data {
                 break
             }
             if attempt < 39 {
-                let delay = min(0.1, 0.01 * Double(attempt + 1))
+                let delay = Swift.min(0.1, 0.01 * Double(attempt + 1))
                 Thread.sleep(forTimeInterval: delay)
             }
         }
